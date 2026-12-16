@@ -9,6 +9,14 @@
   client that was never admitted could evict the live one.
 * Retry a failed reconnect instead of abandoning a live vif.
 * Log the backend's vif type, so an HVM's two vifs are distinguishable.
+* Let the toolstack remove a vif: a netvm change of a running client, a detach. Serving every
+  closed vif again also served a removal again, so the backend directory stayed, libxl gave up
+  after 10 s ("libxenlight failed to detach network device") and the client was left without
+  network. A close with the backend's online key at 0, which only the toolstack sets, now ends
+  the vif: its state goes to Closed and, a second later, its backend directory is removed, as
+  xl devd does for a Linux backend (libxl fails a removal whose directory vanishes before it has
+  read Closed). A guest that closes and reopens its device (Windows) keeps online at 1 and is
+  still served again.
 
 ### 0.9.5 (2025-10-29)
 

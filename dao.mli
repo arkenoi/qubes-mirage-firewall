@@ -18,6 +18,18 @@ end
 (* The backend's "type" for a vif ("vif", "vif_ioemu", or "?"). Logging only. *)
 val vif_type : ClientVif.t -> string Lwt.t
 
+val vif_detaching : ClientVif.t -> bool Lwt.t
+(** [vif_detaching vif] is true once the toolstack has started removing [vif]:
+    its backend's [online] key is 0, or its backend directory is gone. A guest
+    that closes and reopens its device leaves [online] at 1. *)
+
+val finish_vif_removal : ClientVif.t -> unit Lwt.t
+(** [finish_vif_removal vif] completes the toolstack's removal of [vif] after
+    its frontend has closed: it sets the backend's state to Closed and, a
+    second later, removes the backend directory, which libxl waits for. A
+    directory that is already gone is left alone. Errors are logged, not
+    raised. *)
+
 val watch_clients : (Ipaddr.V4.t VifMap.t -> unit Lwt.t) -> 'a Lwt.t
 (** [watch_clients fn] calls [fn clients] with the list of backend clients in
     XenStore, and again each time XenStore updates. *)

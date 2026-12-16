@@ -127,6 +127,64 @@ let vif_type { ClientVif.domid; device_id } =
           Xen_os.Xs.read h (Fmt.str "backend/vif/%d/%d/type" domid device_id)))
     (fun _ -> Lwt.return "?")
 
+(* Whether the toolstack is removing the vif. libxl sets the backend's online
+   key to 0 before it asks the frontend to close, and nothing else writes it,
+   so a guest that closes and reopens its device reads 1. A backend directory
+   that is gone is a removal too. Any other error reads as not removing, which
+   keeps the vif served. *)
+let vif_detaching ({ ClientVif.domid; device_id } as vif) =
+  Xen_os.Xs.make () >>= fun xs ->
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.immediate xs (fun h ->
+          Xen_os.Xs.read h (Fmt.str "backend/vif/%d/%d/online" domid device_id))
+      >|= fun online -> String.trim online = "0")
+    (function
+      | Xs_protocol.Enoent _ -> Lwt.return_true
+      | ex ->
+          Log.warn (fun f ->
+              f "Cannot read the online key of %a: %s" ClientVif.pp vif
+                (Printexc.to_string ex));
+          Lwt.return_false)
+
+(* The driver domain's part of a removal, once the frontend has closed: the
+   backend's state goes to Closed, then its directory goes. libxl waits for
+   Closed, then up to 10 s for the directory to disappear, and fails the
+   removal if the directory is already gone when it reads the state - so the
+   directory stays a moment after Closed, as it does while xl devd runs the
+   hotplug scripts for a Linux backend. The state is written in a transaction
+   that reads it first, so a directory removed meanwhile is not recreated.
+   The transaction's body never raises: Xs.transaction ends a transaction only
+   when its body returns, so an exception would leave it open in xenstored,
+   against this domain's transaction quota. *)
+let finish_vif_removal { ClientVif.domid; device_id } =
+  let path = Fmt.str "backend/vif/%d/%d" domid device_id in
+  let state = path ^ "/state" in
+  Xen_os.Xs.make () >>= fun xs ->
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.transaction xs (fun h ->
+          Lwt.catch
+            (fun () ->
+              Xen_os.Xs.read h state >>= fun _ ->
+              Xen_os.Xs.write h state Xen_os.Device_state.(to_string Closed)
+              >|= fun () -> Ok true)
+            (function
+              | Xs_protocol.Enoent _ -> Lwt.return (Ok false)
+              | ex -> Lwt.return (Error ex)))
+      >>= function
+      | Error ex -> Lwt.fail ex
+      | Ok false -> Lwt.return_unit (* the toolstack has removed it already *)
+      | Ok true ->
+          Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
+          Xen_os.Xs.immediate xs (fun h -> Xen_os.Xs.rm h path))
+    (function
+      | Xs_protocol.Enoent _ -> Lwt.return_unit
+      | ex ->
+          Log.warn (fun f ->
+              f "Cannot remove %s: %s" path (Printexc.to_string ex));
+          Lwt.return_unit)
+
 let watch_clients fn =
   Xen_os.Xs.make () >>= fun xs ->
   let backend_vifs = "backend/vif" in
