@@ -797,7 +797,12 @@ let connect ?(devid = 0) config =
    replaced. mirage-net-xen's netfront never notices its backend going, and
    a netvm that restarts keeps its IP, so QubesDB shows nothing: the
    restarted netvm is a new domain, so our device gets a new backend path.
-   Also when the backend is no longer Connected, or our device is gone. *)
+   Also when the backend is no longer Connected, or our device is gone. A
+   backend whose domain is gone reads as EACCES, not ENOENT: xenstored checks
+   the nearest node that still exists, the dead domain's, which we may not
+   read (seen on Xen: it escaped as an exception and ended the firewall).
+   Any other error is logged and waited out: a spurious replacement would
+   wait for a fresh device that never comes. *)
 let uplink_backend_gone uplink =
   Xen_os.Xs.make () >>= fun xs ->
   Xen_os.Xs.wait xs (fun h ->
@@ -815,8 +820,17 @@ let uplink_backend_gone uplink =
                   (Fmt.str "the backend of %s is %s" uplink.vif
                      (Xen_os.Device_state.prettyprint s)))
         (function
-          | Xs_protocol.Enoent _ -> Lwt.return (uplink.vif ^ " is gone")
-          | e -> Lwt.fail e))
+          | Xs_protocol.Eagain -> Lwt.fail Xs_protocol.Eagain (* keep waiting *)
+          | Xs_protocol.Enoent _ ->
+              Lwt.return (uplink.vif ^ " or its backend is gone")
+          | Xs_protocol.Error "EACCES" ->
+              Lwt.return
+                ("the backend of " ^ uplink.vif
+               ^ " cannot be read: its domain is gone")
+          | e ->
+              Log.warn (fun f ->
+                  f "uplink watch: %s; watching on" (Printexc.to_string e));
+              Lwt.fail Xs_protocol.Eagain))
 
 (* Waits for a network device whose backend is new, i.e. still in its
    handshake (Initialising, or InitWait for a Linux backend) and waiting for
@@ -840,7 +854,11 @@ let wait_fresh_vif () =
             match Xen_os.Device_state.of_string st with
             | Xen_os.Device_state.(Initialising | InitWait) -> Some (id, be)
             | _ -> None)
-          (function Xs_protocol.Enoent _ -> Lwt.return_none | e -> Lwt.fail e)
+          (function
+            | Xs_protocol.Enoent _ | Xs_protocol.Error _ ->
+                (* gone, or a dead domain's (EACCES): not this one *)
+                Lwt.return_none
+            | e -> Lwt.fail e)
       in
       Lwt_list.filter_map_s fresh ids >>= function
       | found :: _ -> Lwt.return found
@@ -865,9 +883,15 @@ let replace_uplink ~why qubesDB router old =
           Lwt.pick
             [
               disconnected;
-              ( Mirage_sleep.ns (Duration.of_sec 5) >|= fun () ->
+              ( Mirage_sleep.ns (Duration.of_sec 5) >>= fun () ->
                 Log.warn (fun f ->
-                    f "the old uplink did not stop in 5 s; going on") );
+                    f "the old uplink did not stop in 5 s; going on");
+                (* Netif.connect returns the device it has for an id, so
+                   drop the dead one, or the new netvm's device, often the
+                   same id, would get it back. Safe if done twice. *)
+                Lwt.catch
+                  (fun () -> Netif.disconnect old.net)
+                  (fun _ -> Lwt.return_unit) );
             ]
           >>= fun () ->
           router.uplink <- None;
@@ -901,11 +925,17 @@ let replace_uplink ~why qubesDB router old =
 (** Follow our netvm when it restarts or changes: QubesDB shows a new IP only
     for another netvm, so watch our device's backend in xenstore as well. *)
 let rec uplink_watch_backend qubesDB router =
-  (match router.uplink with
-  | Some uplink when uplink.backend <> "" ->
-      uplink_backend_gone uplink >>= fun why ->
-      replace_uplink ~why qubesDB router uplink
-  | Some _ | None -> Lwt_condition.wait router.uplink_connected)
+  Lwt.catch
+    (fun () ->
+      match router.uplink with
+      | Some uplink when uplink.backend <> "" ->
+          uplink_backend_gone uplink >>= fun why ->
+          replace_uplink ~why qubesDB router uplink
+      | Some _ | None -> Lwt_condition.wait router.uplink_connected)
+    (fun e ->
+      (* never into the main loop: an exception there ends the firewall *)
+      Log.err (fun f -> f "uplink watch failed: %s" (Printexc.to_string e));
+      Mirage_sleep.ns (Duration.of_sec 5))
   >>= fun () -> uplink_watch_backend qubesDB router
 
 (** Wait Xenstore for our uplink changes (we must have an uplink here...). *)
