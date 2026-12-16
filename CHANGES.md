@@ -17,6 +17,12 @@
   xl devd does for a Linux backend (libxl fails a removal whose directory vanishes before it has
   read Closed). A guest that closes and reopens its device (Windows) keeps online at 1 and is
   still served again.
+* Follow our netvm when it restarts. A restarted netvm keeps its IP, so QubesDB shows nothing,
+  and the netfront never notices its backend going: the uplink stayed dead until the firewall
+  was restarted. The uplink's backend is now watched in xenstore too (a new path, a state other
+  than Connected, or the device gone); then the uplink is taken down, and rebuilt on the next
+  device whose backend is still in its handshake. Changes noticed through QubesDB (another IP)
+  and through xenstore go through one replacement, one at a time, at most one per 10 s.
 
 ### 0.9.5 (2025-10-29)
 

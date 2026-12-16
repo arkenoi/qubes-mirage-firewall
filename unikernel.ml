@@ -43,6 +43,7 @@ let network dns_client dns_responses dns_servers qubesDB router =
       Dispatcher.wait_clients Mirage_mtime.elapsed_ns dns_client dns_servers
         qubesDB router;
       Dispatcher.uplink_wait_update qubesDB router;
+      Dispatcher.uplink_watch_backend qubesDB router;
       Dispatcher.uplink_listen Mirage_mtime.elapsed_ns dns_responses router;
     ]
 

@@ -100,12 +100,17 @@ type uplink = {
   mutable fragments : Fragments.Cache.t;
   ip : I.t;
   udp : U.t;
+  vif : string; (* our network device in xenstore, e.g. device/vif/0 *)
+  backend : string; (* its backend's xenstore path, in the netvm; "" unknown *)
+  since : int64; (* Mirage_mtime.elapsed_ns when it was connected *)
 }
 
 type t = {
   uplink_connected : unit Lwt_condition.t;
   uplink_disconnect : unit Lwt_condition.t;
   uplink_disconnected : unit Lwt_condition.t;
+  uplink_lock : Lwt_mutex.t; (* one uplink connection or replacement at once *)
+  mutable uplink_lost : bool; (* between losing an uplink and the next one *)
   mutable config : Dao.network_config;
   clients : Client_eth.t;
   nat : My_nat.t;
@@ -117,6 +122,8 @@ let create ~config ~clients ~nat ~uplink =
     uplink_connected = Lwt_condition.create ();
     uplink_disconnect = Lwt_condition.create ();
     uplink_disconnected = Lwt_condition.create ();
+    uplink_lock = Lwt_mutex.create ();
+    uplink_lost = false;
     config;
     clients;
     nat;
@@ -135,6 +142,10 @@ let target t buf =
   | None -> (
       (* if dest is not a client, transfer it to our uplink *)
       match t.uplink with
+      | None when t.uplink_lost ->
+          (* our netvm is restarting or changing: dropped, once per packet
+             would flood the log *)
+          None
       | None -> (
           match Client_eth.lookup t.clients t.config.netvm_ip with
           | Some uplink -> Some (uplink :> interface)
@@ -651,7 +662,8 @@ let wait_clients get_ts dns_client dns_servers qubesDB router =
 let send_dns_client_query t ~src_port ~dst ~dst_port buf =
   match t.uplink with
   | None ->
-      Log.err (fun f -> f "No uplink interface");
+      (* expected while our netvm restarts or changes *)
+      if not t.uplink_lost then Log.err (fun f -> f "No uplink interface");
       Lwt.return (Error (`Msg "failure"))
   | Some uplink ->
       Lwt.catch
@@ -742,11 +754,19 @@ let rec uplink_listen get_ts dns_responses router =
       Lwt.pick [ listen; reconnect_uplink ] >>= fun () ->
       uplink_listen get_ts dns_responses router
 
+let read_vif_backend vif =
+  Xen_os.Xs.make () >>= fun xs ->
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.immediate xs (fun h -> Xen_os.Xs.read h (vif ^ "/backend")))
+    (fun _ -> Lwt.return "")
+
 (** Connect to our uplink backend (we must have an uplink here...). *)
-let connect config =
+let connect ?(devid = 0) config =
   let my_ip = config.Dao.our_ip in
   let gateway = config.Dao.netvm_ip in
-  Netif.connect "0" >>= fun net ->
+  let vif = Fmt.str "device/vif/%d" devid in
+  Netif.connect (string_of_int devid) >>= fun net ->
   Eth.connect net >>= fun eth ->
   Arp.connect eth >>= fun arp ->
   Arp.add_ip arp my_ip >>= fun () ->
@@ -767,7 +787,126 @@ let connect config =
     new netvm_iface eth net netvm_mac ~my_ip ~other_ip:config.Dao.netvm_ip
   in
   let fragments = Fragments.Cache.empty (256 * 1024) in
-  Lwt.return { net; eth; arp; interface; fragments; ip; udp }
+  read_vif_backend vif >>= fun backend ->
+  Log.info (fun f -> f "uplink connected on %s (backend %s)" vif backend);
+  let since = Mirage_mtime.elapsed_ns () in
+  Lwt.return
+    { net; eth; arp; interface; fragments; ip; udp; vif; backend; since }
+
+(* Resolves, with the reason, once the netvm behind [uplink] is gone or
+   replaced. mirage-net-xen's netfront never notices its backend going, and
+   a netvm that restarts keeps its IP, so QubesDB shows nothing: the
+   restarted netvm is a new domain, so our device gets a new backend path.
+   Also when the backend is no longer Connected, or our device is gone. *)
+let uplink_backend_gone uplink =
+  Xen_os.Xs.make () >>= fun xs ->
+  Xen_os.Xs.wait xs (fun h ->
+      Lwt.catch
+        (fun () ->
+          Xen_os.Xs.read h (uplink.vif ^ "/backend") >>= fun be ->
+          if be <> uplink.backend then
+            Lwt.return (Fmt.str "%s has a new backend %s" uplink.vif be)
+          else
+            Xen_os.Xs.read h (be ^ "/state") >>= fun st ->
+            match Xen_os.Device_state.of_string st with
+            | Xen_os.Device_state.Connected -> Lwt.fail Xs_protocol.Eagain
+            | s ->
+                Lwt.return
+                  (Fmt.str "the backend of %s is %s" uplink.vif
+                     (Xen_os.Device_state.prettyprint s)))
+        (function
+          | Xs_protocol.Enoent _ -> Lwt.return (uplink.vif ^ " is gone")
+          | e -> Lwt.fail e))
+
+(* Waits for a network device whose backend is new, i.e. still in its
+   handshake (Initialising, or InitWait for a Linux backend) and waiting for
+   a frontend: the restarted or new netvm's. Not "a backend path other than
+   the old one": a netvm set to none and back without a restart gives the
+   same path again. A stale device of a netvm that is gone has no backend
+   state left. Its device id is read, not assumed. *)
+let wait_fresh_vif () =
+  Xen_os.Xs.make () >>= fun xs ->
+  Xen_os.Xs.wait xs (fun h ->
+      Lwt.catch
+        (fun () -> Xen_os.Xs.directory h "device/vif")
+        (function Xs_protocol.Enoent _ -> Lwt.return [] | e -> Lwt.fail e)
+      >>= fun ids ->
+      let ids = List.sort compare (List.filter_map int_of_string_opt ids) in
+      let fresh id =
+        Lwt.catch
+          (fun () ->
+            Xen_os.Xs.read h (Fmt.str "device/vif/%d/backend" id) >>= fun be ->
+            Xen_os.Xs.read h (be ^ "/state") >|= fun st ->
+            match Xen_os.Device_state.of_string st with
+            | Xen_os.Device_state.(Initialising | InitWait) -> Some (id, be)
+            | _ -> None)
+          (function Xs_protocol.Enoent _ -> Lwt.return_none | e -> Lwt.fail e)
+      in
+      Lwt_list.filter_map_s fresh ids >>= function
+      | found :: _ -> Lwt.return found
+      | [] -> Lwt.fail Xs_protocol.Eagain)
+
+(* Replaces [old], if it is still our uplink, with one to the netvm we have
+   now: uplink_listen takes the old one down (it is listening on it), then
+   we wait for the new netvm's device and QubesDB configuration, connect,
+   and uplink_listen takes the new one up. One at a time: the same change
+   can be noticed through QubesDB (another IP) and through xenstore (another
+   backend), and a second trigger mid-replacement would wait for
+   uplink_disconnected forever. At most one replacement in 10 s: each one may
+   leave the old netfront's receive pages behind. *)
+let replace_uplink ~why qubesDB router old =
+  Lwt_mutex.with_lock router.uplink_lock (fun () ->
+      match router.uplink with
+      | Some u when u == old ->
+          Log.warn (fun f -> f "uplink lost: %s; waiting for our netvm" why);
+          router.uplink_lost <- true;
+          let disconnected = Lwt_condition.wait router.uplink_disconnected in
+          Lwt_condition.broadcast router.uplink_disconnect ();
+          Lwt.pick
+            [
+              disconnected;
+              ( Mirage_sleep.ns (Duration.of_sec 5) >|= fun () ->
+                Log.warn (fun f ->
+                    f "the old uplink did not stop in 5 s; going on") );
+            ]
+          >>= fun () ->
+          router.uplink <- None;
+          let lived = Int64.sub (Mirage_mtime.elapsed_ns ()) old.since in
+          let min_life = Duration.of_sec 10 in
+          (if lived < min_life then Mirage_sleep.ns (Int64.sub min_life lived)
+           else Lwt.return_unit)
+          >>= fun () ->
+          let rec again n =
+            Lwt.catch
+              (fun () ->
+                wait_fresh_vif () >>= fun (devid, backend) ->
+                Log.info (fun f ->
+                    f "new network device %d (backend %s)" devid backend);
+                Dao.read_network_config qubesDB >>= fun config ->
+                connect ~devid config >|= fun uplink -> (config, uplink))
+              (fun e ->
+                Log.warn (fun f ->
+                    f "uplink: %s; trying again" (Printexc.to_string e));
+                Mirage_sleep.ns (Duration.of_sec (min 60 (5 * n))) >>= fun () ->
+                again (n + 1))
+          in
+          again 1 >>= fun (config, uplink) ->
+          Dao.print_network_config config;
+          update router ~config ~uplink:(Some uplink) >>= fun () ->
+          router.uplink_lost <- false;
+          Lwt_condition.broadcast router.uplink_connected ();
+          Lwt.return_unit
+      | _ -> Lwt.return_unit (* replaced meanwhile *))
+
+(** Follow our netvm when it restarts or changes: QubesDB shows a new IP only
+    for another netvm, so watch our device's backend in xenstore as well. *)
+let rec uplink_watch_backend qubesDB router =
+  (match router.uplink with
+  | Some uplink when uplink.backend <> "" ->
+      uplink_backend_gone uplink >>= fun why ->
+      replace_uplink ~why qubesDB router uplink
+  | Some _ | None -> Lwt_condition.wait router.uplink_connected)
+  >>= fun () -> uplink_watch_backend qubesDB router
 
 (** Wait Xenstore for our uplink changes (we must have an uplink here...). *)
 let uplink_wait_update qubesDB router =
@@ -780,27 +919,29 @@ let uplink_wait_update qubesDB router =
       when not
              (String.equal netvm
                 (Ipaddr.V4.to_string uplink.interface#other_ip)) ->
-        Log.info (fun f ->
-            f "Our netvm IP has changed, before it was %s, now it's: %s%!"
-              (Ipaddr.V4.to_string uplink.interface#other_ip)
-              netvm);
-        Lwt_condition.broadcast router.uplink_disconnect ();
-        (* wait for uplink disconnexion *)
-        Lwt_condition.wait router.uplink_disconnected >>= fun () ->
-        Dao.read_network_config qubesDB >>= fun config ->
-        Dao.print_network_config config;
-        connect config >>= fun uplink ->
-        update router ~config ~uplink:(Some uplink) >>= fun () ->
-        Lwt_condition.broadcast router.uplink_connected ();
-        Lwt.return_unit
+        let why =
+          Fmt.str "our netvm IP has changed, before it was %s, now it's: %s"
+            (Ipaddr.V4.to_string uplink.interface#other_ip)
+            netvm
+        in
+        replace_uplink ~why qubesDB router uplink
+    | None, Some _ when not router.uplink_lost ->
+        (* a new interface is attributed to qubes-mirage-firewall. Under the
+           lock and checked again: this runs on every QubesDB change *)
+        Lwt_mutex.with_lock router.uplink_lock (fun () ->
+            if Option.is_some router.uplink || router.uplink_lost then
+              Lwt.return_unit
+            else (
+              Log.info (fun f ->
+                  f "Going from netvm not connected to %s%!" netvm);
+              Dao.read_network_config qubesDB >>= fun config ->
+              Dao.print_network_config config;
+              connect config >>= fun uplink ->
+              update router ~config ~uplink:(Some uplink) >>= fun () ->
+              Lwt_condition.broadcast router.uplink_connected ();
+              Lwt.return_unit))
     | None, Some _ ->
-        (* a new interface is attributed to qubes-mirage-firewall *)
-        Log.info (fun f -> f "Going from netvm not connected to %s%!" netvm);
-        Dao.read_network_config qubesDB >>= fun config ->
-        Dao.print_network_config config;
-        connect config >>= fun uplink ->
-        update router ~config ~uplink:(Some uplink) >>= fun () ->
-        Lwt_condition.broadcast router.uplink_connected ();
+        (* replace_uplink is under way and connects to the netvm we have *)
         Lwt.return_unit
     | Some _, None ->
         (* This currently is never triggered :( *)
