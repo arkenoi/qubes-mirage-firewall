@@ -1,0 +1,21 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index a8b5cb1..7ce27e4 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -608,7 +608,15 @@ module Unified_RX_Ops = struct
+           Hashtbl.add rx_map id (gnt, page);
+           RX.Request.(write {RX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gnt}) slot
+         ) grants;
+-        if Ring.Rpc.Front.push_requests_and_check_notify ring then
++        (* The second test catches a backend that took these very requests
++           between our store of req_prod and our load of req_event and
++           re-armed for the next one: by ring.h no notification is due, but
++           a mirage-net-xen backend whose listen loop banks requests with
++           ack_requests has a writer waiting for exactly them, and nothing
++           else wakes it (see Ring.Rpc.Front.req_event_is_next). Against any
++           other backend it costs at most a rare spurious notification. *)
++        if Ring.Rpc.Front.push_requests_and_check_notify ring
++        || (grants <> [] && Ring.Rpc.Front.req_event_is_next ring) then
+           notify nf.t.evtchn;
+         Lwt.return_unit
+     | Back { rx_grants ; rx_ring ; _ } ->
