@@ -23,7 +23,7 @@ module St = Xen_os.Stats
 module A = Xen_os.Activations
 
 let dom_nv = 0 and dom_fw = 1 and dom_cl = 2
-let set d = St.current := d
+let set_dom d = St.current := d
 let now () = Mtime_clock.elapsed_ns ()
 
 let arg_test = ref false
@@ -157,6 +157,30 @@ let deliveries = Array.make 8 0
 let reset_acct () =
   Array.fill t_ns 0 8 0L; Array.fill mw 0 8 0.; Array.fill deliveries 0 8 0;
   Array.iter St.reset St.per_dom
+
+(* Netif.Totals counts for the whole process, and here the process is four
+   domains: each one's totals are swapped in while it runs. *)
+type totals = { f : int array; b : int array; mutable n : int; mutable g : int }
+let totals = Array.init 8 (fun _ -> { f = Array.make 5 0; b = Array.make 5 0; n = 0; g = 0 })
+let save_side (s : Netif.Totals.side) a =
+  a.(0) <- s.rx_frames; a.(1) <- s.rx_bytes; a.(2) <- s.tx_frames; a.(3) <- s.tx_bytes; a.(4) <- s.wakes
+let load_side (s : Netif.Totals.side) a =
+  s.rx_frames <- a.(0); s.rx_bytes <- a.(1); s.tx_frames <- a.(2); s.tx_bytes <- a.(3); s.wakes <- a.(4)
+let running = ref (-1)
+let swap_in d =
+  if !running <> d then begin
+    if !running >= 0 then begin
+      let t = totals.(!running) in
+      save_side Netif.Totals.frontends t.f; save_side Netif.Totals.backends t.b;
+      t.n <- !Netif.Totals.notifications; t.g <- !Netif.Totals.grant_copies
+    end;
+    let t = totals.(d) in
+    load_side Netif.Totals.frontends t.f; load_side Netif.Totals.backends t.b;
+    Netif.Totals.notifications := t.n; Netif.Totals.grant_copies := t.g;
+    running := d
+  end
+
+let set d = set_dom d; swap_in d
 
 let timed d f =
   set d;
@@ -351,7 +375,20 @@ let () =
        | [ u ] when Cstruct.get_uint8 u 23 = 17 -> Queue.push u sent
        | _ -> ());
       Lwt_list.iter_s nv_write frames in
+    let nv_frames = ref 0 in
+    let next () = (* count what the netvm sends, fragments apart *)
+      let before = St.per_dom.(dom_nv).St.gnt_copy in
+      next () >|= fun () -> nv_frames := !nv_frames + (St.per_dom.(dom_nv).St.gnt_copy - before) in
+    swap_in dom_fw;
+    let ns0 = Netstat.take ~now:0L in
     drive ~frames:total ~batch:16 (gen_of next) dom_nv;
+    swap_in dom_fw;
+    let ns1 = Netstat.take ~now:60_000_000_000L in
+    print_endline ("  " ^ Netstat.line ~prev:ns0 ~cur:ns1 ~nat:(My_nat.sizes nat));
+    check "[net] line: uplink frames received = frames the netvm sent"
+      (ns1.Netstat.uplink.rx_frames - ns0.Netstat.uplink.rx_frames = !nv_frames);
+    check "[net] line: client frames sent = frames the client received"
+      (ns1.Netstat.clients.tx_frames - ns0.Netstat.clients.tx_frames = Queue.length cl_got);
     let bad = ref 0 and n = ref 0 in
     let first_bad = ref "" in
     Queue.iter (fun f ->

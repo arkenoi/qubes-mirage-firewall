@@ -116,6 +116,8 @@ let start () =
 
   (* Report memory usage to XenStore *)
   Memory_pressure.init ();
+  (* The [net] line, once a minute *)
+  Lwt.async (fun () -> Netstat.report (fun () -> My_nat.sizes router.Dispatcher.nat));
   (* Run until something fails or we get a shutdown request. *)
   Lwt.choose
     [
