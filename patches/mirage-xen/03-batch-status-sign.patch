@@ -1,0 +1,56 @@
+diff --git a/lib/bindings/gnttab.c b/lib/bindings/gnttab.c
+index 517e3a5..4da6f5a 100644
+--- a/lib/bindings/gnttab.c
++++ b/lib/bindings/gnttab.c
+@@ -464,8 +464,11 @@ mirage_xen_gnttab_batch_op_size(value unit)
+  *     ops -> i -> local -> local_off -> domid -> gref -> remote_off -> len -> to_remote
+  *
+  * Fills operation [i] of [ops] as mirage_xen_gnttab_copy_native would fill its
+- * single one, with the same checks, and answers 0, or -GNTST_bad_copy_arg
+- * (then nothing is written) if they fail or [i] is outside [ops].
++ * single one, with the same checks, and answers 0, or GNTST_bad_copy_arg
++ * (then nothing is written) if they fail or [i] is outside [ops]. Unlike
++ * mirage_xen_gnttab_copy_native, which negates a GNTST_* status, the batch
++ * stubs answer it as Xen writes it into an operation, negative, so that a
++ * copy refused here and one Xen refused have statuses of the same sign.
+  */
+ CAMLprim value
+ mirage_xen_gnttab_batch_set_native(value v_ops, value v_i, value v_local,
+@@ -480,15 +483,15 @@ mirage_xen_gnttab_batch_set_native(value v_ops, value v_i, value v_local,
+     intnat local_size = Caml_ba_array_val(v_local)->dim[0];
+ 
+     if (i < 0 || i >= cap)
+-        return Val_int(-GNTST_bad_copy_arg);
++        return Val_int(GNTST_bad_copy_arg);
+     if (len < 0 || remote_off < 0 || local_off < 0
+         || len > PAGE_SIZE || remote_off + len > PAGE_SIZE
+         || local_off + len > local_size)
+-        return Val_int(-GNTST_bad_copy_arg);
++        return Val_int(GNTST_bad_copy_arg);
+ 
+     uint64_t addr = (uint64_t)Caml_ba_data_val(v_local) + local_off;
+     if ((addr & (PAGE_SIZE - 1)) + len > PAGE_SIZE)
+-        return Val_int(-GNTST_bad_copy_arg);
++        return Val_int(GNTST_bad_copy_arg);
+ 
+     gnttab_copy_t *op = (gnttab_copy_t *)Caml_ba_data_val(v_ops) + i;
+     memset(op, 0, sizeof(*op));
+@@ -527,7 +530,8 @@ mirage_xen_gnttab_batch_set_bytecode(value *argv, int argn)
+  * One GNTTABOP_copy hypercall for operations 0 .. n-1 of [ops]. Answers the
+  * hypercall's own return code: 0 when Xen took the batch, in which case each
+  * operation carries its own status, or a negative errno when it did not, in
+- * which case no operation can be taken to have been done.
++ * which case no operation can be taken to have been done; GNTST_bad_copy_arg
++ * for more operations than [ops] holds, with no hypercall made.
+  */
+ CAMLprim value
+ mirage_xen_gnttab_batch_run(value v_ops, value v_n)
+@@ -538,7 +542,7 @@ mirage_xen_gnttab_batch_run(value v_ops, value v_n)
+     if (n <= 0)
+         return Val_int(0);
+     if (n > cap)
+-        return Val_int(-GNTST_bad_copy_arg);
++        return Val_int(GNTST_bad_copy_arg);
+     return Val_int(hypercall__grant_table_op(GNTTABOP_copy,
+                 Caml_ba_data_val(v_ops), n));
+ }

@@ -73,12 +73,27 @@
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
+; mirage-xen's grant table stubs, as patched in duniverse/, built for the
+; host: only the checks they make before a hypercall are run
+(copy_files stubs/gnttab_host.c)
+
+(executable
+ (name gnttab_stub_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules gnttab_stub_test)
+ (foreign_stubs
+  (language c)
+  (names gnttab_host)
+  (include_dirs ../duniverse/mirage-xen/lib/bindings ../duniverse/mirage-xen/lib/bindings/include))
+ (libraries io-page))
+
 (rule
  (alias runtest)
  (enabled_if (= %{context_name} "default"))
  (action
   (progn
    (run ./ring_test.exe)
+   (run ./gnttab_stub_test.exe)
    (run ./netif_test.exe)
    (run ./nat_test.exe)
    (run ./fast_path_test.exe)
