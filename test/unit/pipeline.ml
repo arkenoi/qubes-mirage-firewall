@@ -435,6 +435,29 @@ let () =
         | Some g when Cstruct.equal g e -> ()
         | _ -> incr bad) sent;
     check (Printf.sprintf "reference model, ACKs: %d frames, %d differ" !n !bad) (!bad = 0 && !n > 0);
+    (* 5a. aggregated frames from the netvm, for a client that takes GSO
+       frames: carried whole (the fast path's limit is the link's frame
+       size), checked against the reference model *)
+    if !arg_gso && not !arg_clnogso then begin
+      Queue.clear cl_got;
+      let sent = Queue.create () in
+      let next () =
+        let payload = Cstruct.of_string (String.init (1449 + Random.int 60000) (fun _ -> Char.chr (Random.int 256))) in
+        let f = tcp_frame ~tos:(Random.int 4) ~flags:(0x10 lor (Random.int 2 * 0x08) lor (Random.int 4 * 0x40))
+            ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip ~sport:(server_port 0) ~dport:ports.(0)
+            ~seq:(Int32.of_int (Random.bits ())) ~ackn:1001l payload in
+        Queue.push f sent; nv_write f in
+      drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
+      let bad = ref 0 in
+      Queue.iter (fun f ->
+          let e = expected ~smac:mac_fcb ~dmac:mac_cl ~src:(server 0) ~dst:client_ip ~sport:(server_port 0)
+              ~dport:(client_port 0) f in
+          match Queue.take_opt cl_got with
+          | Some g when Cstruct.equal g e -> ()
+          | _ -> incr bad) sent;
+      check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ" (Queue.length sent) !bad)
+        (!bad = 0 && Queue.is_empty cl_got)
+    end;
     (* 5. aggregated frames from the netvm, for a client that takes no GSO
        frames: cut into segments, never a header-only frame *)
     if !arg_gso && !arg_clnogso then begin

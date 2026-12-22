@@ -19,3 +19,6 @@ val lookup_tcp :
 
 val sizes : t -> int * int * int
 (** Entries in the TCP, UDP and ICMP tables. *)
+
+val hash_ports : Ipaddr.V4.t * Ipaddr.V4.t * (int * int) -> int
+(** The TCP and UDP tables' hash, for the tests. *)

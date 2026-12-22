@@ -17,15 +17,21 @@ module PortsH = struct
   type t = (Mirage_nat.port * Mirage_nat.port) channel
   let equal ((a1, b1, (c1, d1)) : t) ((a2, b2, (c2, d2)) : t) =
     c1 = c2 && d1 = d2 && Ipaddr.V4.compare a1 a2 = 0 && Ipaddr.V4.compare b1 b2 = 0
+  (* Hashtbl picks a bucket from the hash's low bits, so every field has to
+     reach them: Hashtbl.hash of an int is a full mix (MurmurHash3's
+     finaliser), here of an address with its port in one int each. Mixing
+     the fields with shifts and multiplications alone left the source port
+     out of the low bits, and a client's connections to one server all fell
+     into one bucket. *)
   let hash ((a, b, (c, d)) : t) =
-    let h = i32 a * 0x9e3779b1 + i32 b in
-    (h * 0x85ebca6b + (c lsl 16) + d) land max_int
+    Hashtbl.hash (i32 a lor (c lsl 32)) lxor (Hashtbl.hash (i32 b lor (d lsl 32)) * 0x9e3779b1)
 end
 module IdH = struct
   type t = Cstruct.uint16 channel
   let equal ((a1, b1, c1) : t) ((a2, b2, c2) : t) =
     c1 = c2 && Ipaddr.V4.compare a1 a2 = 0 && Ipaddr.V4.compare b1 b2 = 0
-  let hash ((a, b, c) : t) = ((i32 a * 0x9e3779b1 + i32 b) * 0x85ebca6b + c) land max_int
+  let hash ((a, b, c) : t) =
+    Hashtbl.hash (i32 a lor (c lsl 32)) lxor (Hashtbl.hash (i32 b) * 0x9e3779b1)
 end
 
 module Port_cache = Lru.M.Make (PortsH) (W (PortsH))
@@ -102,6 +108,9 @@ include Nat_rewrite.Make (Storage)
 let empty = Storage.empty
 let pp_summary = Storage.pp_summary
 let lookup_tcp t ch = Storage.TCP.lookup t ch
+
+(* the keys' hashes, for the tests *)
+let hash_ports = PortsH.hash
 
 (* entries, for the log *)
 let sizes t = Storage.(Port_cache.size t.tcp, Port_cache.size t.udp, Id_cache.size t.icmp)
