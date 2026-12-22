@@ -1,0 +1,76 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index d15c47b..705965a 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -268,11 +268,11 @@ module Copies = struct
+      response's flags, the copy's index in [batch]; the first [nfix]
+      entries. In arrays, so that a frame allocates nothing here but the
+      option. bound: capacity (one copy each). *)
+-  let fix_t : transport option array = Array.make capacity None
+-  let fix_slot = Array.make capacity 0
+-  let fix_id = Array.make capacity 0
+-  let fix_flags = Array.make capacity Flags.empty
+-  let fix_k = Array.make capacity 0
++  let fix_t : transport option array = Array.make capacity None (* bound: capacity *)
++  let fix_slot = Array.make capacity 0 (* bound: capacity *)
++  let fix_id = Array.make capacity 0 (* bound: capacity *)
++  let fix_flags = Array.make capacity Flags.empty (* bound: capacity *)
++  let fix_k = Array.make capacity 0 (* bound: capacity *)
+   let nfix = ref 0
+ 
+   let add_fix t ~slot ~req_id ~flags ~k =
+@@ -286,9 +286,9 @@ module Copies = struct
+ 
+   (* Source pages for deferred frames: each holds one frame until the
+      batch has run, the first [used] of the [made] in [pages]. bound:
+-     capacity pages, since a page is only taken with a copy slot free and
+-     all are given back with the batch. *)
+-  let pages : Io_page.t option array = Array.make capacity None
++     max_deferred (16) pages, since take_page flushes first when that many
++     are taken, and all are given back with the batch. *)
++  let pages : Io_page.t option array = Array.make capacity None (* bound: capacity *)
+   let made = ref 0
+   let used = ref 0
+ 
+@@ -351,7 +351,7 @@ module Copies = struct
+      of a chunk to the k-th page, at the offset it has in the peer's page.
+      Only used between a run and the next yield. bound: capacity pages,
+      made as needed. *)
+-  let rx_pages : Io_page.t option array = Array.make capacity None
++  let rx_pages : Io_page.t option array = Array.make capacity None (* bound: capacity *)
+   let rx_page k =
+     match rx_pages.(k) with
+     | Some p -> p
+@@ -359,8 +359,14 @@ module Copies = struct
+ 
+   (* A copy slot, and with it a source page, for a frame about to be
+      deferred. *)
++  (* At most this many deferred frames, and so source pages, at once: the
++     pages are touched again when the batch runs, and 16 keeps them in
++     cache where 64 did not (a large frame cut into 44 segments for a
++     client ran 10% slower), for a hypercall every 16 frames at most. *)
++  let max_deferred = 16
++
+   let take_page () =
+-    if room () < 1 then flush ();
++    if room () < 1 || !used >= max_deferred then flush ();
+     if !used = !made then begin
+       pages.(!made) <- Some (Io_page.get 1);
+       incr made
+@@ -376,6 +382,7 @@ module Copies = struct
+   let touch t =
+     if not t.copies_pending then begin
+       t.copies_pending <- true;
++      (* bound: each device once (copies_pending), emptied by finish *)
+       touched := t :: !touched
+     end
+ 
+@@ -1340,6 +1347,8 @@ module Make(C: S.CONFIGURATION) = struct
+                 packet.Assemble.extra_ids;
+               if not !ok then None
+               else begin
++                (* bound: a transmit request's 16-bit size, one packet at a
++                   time handed up and dropped by the callback *)
+                 let data = Cstruct.create packet.Assemble.total_size in
+                 let at = ref 0 in
+                 List.iter (fun (frag, page, _) ->

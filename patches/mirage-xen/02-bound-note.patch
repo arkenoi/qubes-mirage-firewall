@@ -1,0 +1,13 @@
+diff --git a/lib/xen.ml b/lib/xen.ml
+index 8d79424..c6417fd 100644
+--- a/lib/xen.ml
++++ b/lib/xen.ml
+@@ -167,6 +167,8 @@ module Import = struct
+       mutable hypercalls : int;
+     }
+ 
++    (* bound: [capacity] operations, pages and statuses, made once here
++       and never grown *)
+     let create capacity =
+       if capacity < 1 then invalid_arg "Batch.create";
+       let ops = Bigarray.Array1.create Bigarray.char Bigarray.c_layout (capacity * op_size ()) in

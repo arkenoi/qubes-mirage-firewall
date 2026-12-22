@@ -854,6 +854,7 @@ let rec uplink_listen get_ts dns_responses router =
                   let len = Cstruct.length frame in
                   if len > 4096 then frame
                   else begin
+                    (* bound: a page, one frame at a time *)
                     let c = Cstruct.create len in
                     Cstruct.blit frame 0 c 0 len;
                     c

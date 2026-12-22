@@ -255,6 +255,14 @@ let () =
   check (Printf.sprintf "batch: the client gets the other four, in order (%s)"
            (String.concat "" (List.rev_map (fun s -> String.sub s 0 1) !got)))
     (List.rev_map (fun s -> String.sub s 0 1) !got = [ "a"; "b"; "d"; "e" ]);
+  (* at most 16 frames wait: twenty in a drain, two hypercalls *)
+  let cl20, fc20 = batch_pair () in
+  let c0 = calls () in
+  N.test_drain (fun () -> for _ = 1 to 20 do write_s fc20 (frame 60 'z') done);
+  drain ();
+  check (Printf.sprintf "batch: twenty frames in a drain, at most 16 waiting: %d hypercalls" (calls () - c0))
+    (calls () - c0 = 2 && List.length !got = 20);
+  ignore cl20;
   (* outside a drain a frame goes at once *)
   let c0 = calls () in
   write_s fc (frame 60 'f');
