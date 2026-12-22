@@ -27,6 +27,10 @@ module Stats = struct
   let cur () = per_dom.(!current)
   (* a grant reference whose copies fail (GNTST_general_error), or -1 *)
   let fail_gref = ref (-1)
+  (* the end_access calls to let through before one waits for
+     [end_access_gate], as for a grant the peer still has mapped; -1 none *)
+  let end_access_after = ref (-1)
+  let end_access_gate = ref Lwt.return_unit
 end
 
 module Device_state = struct
@@ -244,7 +248,14 @@ module Xen = struct
     let try_end_access ~release_ref g =
       (Stats.cur ()).Stats.end_access <- (Stats.cur ()).Stats.end_access + 1;
       table.(g) <- None; if release_ref then put g; Ok ()
-    let end_access ~release_ref g = ignore (try_end_access ~release_ref g); Lwt.return_unit
+    let end_access ~release_ref g =
+      if !Stats.end_access_after = 0 then begin
+        Stats.end_access_after := -1;
+        Lwt.map (fun () -> ignore (try_end_access ~release_ref g)) !Stats.end_access_gate
+      end else begin
+        if !Stats.end_access_after > 0 then decr Stats.end_access_after;
+        ignore (try_end_access ~release_ref g); Lwt.return_unit
+      end
     let share_pages_exn ~domid ~count ~writable =
       let block = Io_page.get count in
       let pages = Io_page.to_pages block in

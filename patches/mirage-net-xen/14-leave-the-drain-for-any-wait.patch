@@ -1,0 +1,77 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 3a14da5..d15c47b 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -338,7 +338,12 @@ module Copies = struct
+     end;
+     match !touched with
+     | [] -> ()
+-    | ts -> touched := []; List.iter push ts
++    | ts ->
++      touched := [];
++      (* every device pushed, whatever one of them does *)
++      List.iter (fun t ->
++          try push t with ex ->
++            Log.err (fun m -> m "[Backend-TX] push failed: %s" (Printexc.to_string ex))) ts
+ 
+   let flush () = run (); finish ()
+ 
+@@ -1382,6 +1387,9 @@ module Make(C: S.CONFIGURATION) = struct
+         Lwt.return_unit
+       | Some (gref, page) ->
+         Hashtbl.remove rx_map id;
++        (* end_access waits while the backend still has the page mapped:
++           the drain is left for that wait too *)
++        Copies.around (
+         Xen_os.Xen.Export.end_access ~release_ref:true gref >>= fun () ->
+         if frag.Assemble.offset + frag.Assemble.size > Io_page.page_size then begin
+           Unified_RX_Ops.return_page nf page;
+@@ -1401,18 +1409,16 @@ module Make(C: S.CONFIGURATION) = struct
+                   Log.err (fun f -> f "[Frontend-RX] Callback FAILED with exception: %s" (Printexc.to_string ex));
+                   Lwt.return_unit)
+           in
+-          if Lwt.is_sleeping p then begin
+-            Copies.leave ();
++          if Lwt.is_sleeping p then
+             Lwt.finalize (fun () -> p) (fun () ->
+-                Copies.enter ();
+                 (* after a teardown too: the page is ours *)
+                 Unified_RX_Ops.return_page nf page;
+                 Lwt.return_unit)
+-          end else begin
++          else begin
+             Unified_RX_Ops.return_page nf page;
+             p
+           end
+-        end
++        end)
+ 
+   let rx_poll ?(in_place_ok = false) nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+@@ -1435,9 +1441,12 @@ module Make(C: S.CONFIGURATION) = struct
+       | Error frags ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+-        Unified_RX_Ops.discard_fragments nf frags
++        (* end_access, there and below, waits while the backend still has
++           a page mapped: the drain is left for any wait, not only the
++           callback's *)
++        Copies.around (Unified_RX_Ops.discard_fragments nf frags)
+       | Ok packet ->
+-        Lwt.catch (fun () ->
++        Copies.around @@ Lwt.catch (fun () ->
+           assemble_packet packet (Unified_RX_Ops.with_page nf) >>= fun data ->
+           Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+           >>= fun () ->
+@@ -1446,9 +1455,8 @@ module Make(C: S.CONFIGURATION) = struct
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+-          Copies.around
+-            (callback data ~csum:(Csum.of_flags ~back:(is_back nf.t) packet.Assemble.flags)
+-               ~gso_size:packet.Assemble.gso_size)
++          callback data ~csum:(Csum.of_flags ~back:(is_back nf.t) packet.Assemble.flags)
++            ~gso_size:packet.Assemble.gso_size
+         ) (function
+           (* Teardown raced this frame; listen's outer catch makes it a clean stop. *)
+           | Netback_shutdown as e -> Lwt.fail e
