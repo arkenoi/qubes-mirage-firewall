@@ -85,6 +85,7 @@ let random_packet ~src ~dst ~sport ~dport =
 
 let () =
   Random.init 1;
+  Nat_table.seed_hash 0x2545f491;
   let table = Nat_table.empty ~tcp_size:100 ~udp_size:10 ~icmp_size:10 in
   let syn = `IPv4 ({ Ipv4_packet.src = client; dst = server; id = 0; off = 0; ttl = 64; proto = 6; options = Cstruct.empty },
                    `TCP ({ Tcp.Tcp_packet.urg = false; ack = false; psh = false; rst = false; syn = true; fin = false;

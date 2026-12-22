@@ -36,6 +36,7 @@ let same_result a b =
 
 let () =
   Random.init 7;
+  T.seed_hash 0x2545f491;
   let r = R.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6
   and t = T.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6 in
   let disagree = ref 0 and translated = ref 0 and evicted_seen = ref false and removed = ref 0 in
@@ -110,4 +111,21 @@ let () =
   check (Printf.sprintf "nat table: keys differing in one field spread over buckets (%d, %d, %d of 2000 in 4096)"
            (spread by_sport) (spread by_dport) (spread by_client))
     (spread by_sport > 1200 && spread by_dport > 1200 && spread by_client > 1200);
+  (* Keys whose fields cancel each other out: a client can connect from one
+     source port to 203.0.x.y port x*256+y with ordinary sockets. Folding a
+     field into another with xor, as Hashtbl.hash does with the two halves
+     of a 64-bit int, gives all of them one hash. 65536 keys over 8192
+     buckets: 8 on average, and with a good hash the fullest bucket holds
+     about 20. *)
+  let fullest hash keys =
+    let counts = Array.make 8192 0 in
+    List.iter (fun k -> let b = hash k land 8191 in counts.(b) <- counts.(b) + 1) keys;
+    Array.fold_left max 0 counts in
+  let base = Ipaddr.V4.to_int32 (ip "203.0.0.0") in
+  let x k = Ipaddr.V4.of_int32 (Int32.logxor base (Int32.of_int k)) in
+  let ports = List.init 65536 (fun k -> (clients.(0), x k, (40000, k))) in
+  let ids = List.init 65536 (fun k -> (x k, fw, k)) in
+  let fp = fullest T.hash_ports ports and fi = fullest T.hash_id ids in
+  check (Printf.sprintf "nat table: keys whose fields cancel out spread over buckets (fullest of 8192: %d ports, %d ids)" fp fi)
+    (fp <= 40 && fi <= 40);
   exit (if !failures = 0 then 0 else 1)
