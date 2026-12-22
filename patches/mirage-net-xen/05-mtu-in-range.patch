@@ -1,8 +1,8 @@
 diff --git a/lib/xenstore.ml b/lib/xenstore.ml
-index 6bccc8b..12ceb50 100644
+index 6bccc8b..ed709d6 100644
 --- a/lib/xenstore.ml
 +++ b/lib/xenstore.ml
-@@ -30,6 +30,18 @@ let (/) a b =
+@@ -30,6 +30,19 @@ let (/) a b =
      else a ^ "/" ^ b
    )
  
@@ -10,9 +10,10 @@ index 6bccc8b..12ceb50 100644
 +   directory, so a backend reads whatever its peer chose to write there.
 +   An MTU below IPv4's 576-byte minimum datagram made the firewall cut or
 +   fragment every larger packet for that peer into pieces of a few bytes
-+   (thousands for one 64 KB packet), and one below 68 failed an assertion
-+   in the fragmenter. Outside 576..65535 (an IPv4 total length is 16
-+   bits), or not a number, the MTU is the default 1500. *)
++   (thousands for one 64 KB packet), and one smaller than a packet's
++   headers failed an assertion in the fragmenter. Outside 576..65535 (an
++   IPv4 total length is 16 bits), or not a number, the MTU is the default
++   1500. *)
 +let mtu_of_string s =
 +  match int_of_string_opt s with
 +  | Some mtu when mtu >= 576 && mtu <= 65535 -> Some mtu
@@ -21,7 +22,7 @@ index 6bccc8b..12ceb50 100644
  module Make(Xs: Xs_client_lwt.S) = struct
    open S
  
-@@ -91,8 +103,17 @@ module Make(Xs: Xs_client_lwt.S) = struct
+@@ -91,8 +104,17 @@ module Make(Xs: Xs_client_lwt.S) = struct
      Lwt.catch
        (fun () ->
           Xs.(immediate xsc (fun h -> read h (frontend / "mtu")))
