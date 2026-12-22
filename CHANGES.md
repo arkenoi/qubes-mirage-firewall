@@ -40,6 +40,12 @@
   pushed, so exactly the frames whose copies failed are refused, as before (a client's frame
   whose copy failed left the rest of its fragments unanswered). A client packet of more than
   64 fragments (Linux sends at most 18) is refused. The [net] line counts the hypercalls.
+* A frame from the netvm that came in one page is handed to the firewall in that page, not
+  in a copy (patches/mirage-net-xen/12): the netvm's access to the page has ended first, and
+  the page is zeroed and offered again only once the frame is done with. The fast path
+  rewrites it there; the slow path, whose reassembly cache keeps fragments, still gets a copy.
+  The copy batch keeps its bookkeeping in arrays, so a forwarded frame allocates about a
+  quarter less.
 * The uplink's frontend read a receive response's status as unsigned, so an error
   (NETIF_RSP_ERROR) was a 65535-byte fragment whose copy raised; that, or any fragment running
   past its page, left the fragment's page and grant, and those of the rest of the frame, out of
