@@ -1,0 +1,550 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 46d663e..2c46edb 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -54,9 +54,6 @@ type ending =
+          cleared: the marshallers expect zeroed memory. Only touched under
+          tx_mutex. *)
+       tx_scratch: Io_page.t ;
+-      (* The mirror of tx_scratch, where a received fragment lands. It needs no
+-         clearing: frag.size bytes go in and exactly those come out. *)
+-      rx_scratch: Io_page.t ;
+     }
+ 
+ type transport = {
+@@ -95,6 +92,10 @@ type transport = {
+   (* What ring_broken does after closing the device: a backend tears
+      itself down (create_backend_device sets it), a frontend nothing. *)
+   mutable on_broken: unit -> unit;
++
++  (* PATCH (qubes-mirage-firewall): a backend whose receive ring holds
++     responses for copies still in Copies' batch, to push once it has run. *)
++  mutable copies_pending: bool;
+ }
+ 
+ type t = {
+@@ -207,6 +208,7 @@ module Totals = struct
+   let backends = side ()
+   let notifications = ref 0
+   let grant_copies = ref 0
++  let copy_hypercalls = ref 0
+ end
+ 
+ let notify evtchn =
+@@ -225,6 +227,154 @@ let count_tx t bytes =
+   s.Totals.tx_frames <- s.Totals.tx_frames + 1;
+   s.Totals.tx_bytes <- s.Totals.tx_bytes + bytes
+ 
++(* PATCH (qubes-mirage-firewall): grant copies in batches.
++
++   A backend moves every byte with grant copies, and one copy per
++   hypercall made the hypercalls, not the bytes, the cost: a frame each way
++   and a page of a large frame each. Here copies go into one batch, made by
++   one GNTTABOP_copy hypercall, as Linux's netback does:
++   - the pages of a frame written through write_locked, together, and
++     whatever was waiting in the batch (flushed before write_locked
++     returns, since its source page is reused for the next frame);
++   - the frames written without Lwt (backend_write_now) while a listen
++     loop drains its ring (a frame from the uplink for a client is one),
++     until the drain ends or is about to wait: each holds a source page of
++     its own until then;
++   - the fragments a backend's listen loop reads from its transmit ring,
++     a chunk at a time, before any of them is handed up.
++
++   What makes the deferred frames safe:
++   - a response for a copy still to run is written at once, with the size
++     the copy will give; if the copy then fails its status is corrected to
++     NETIF_RSP_ERROR before anything is pushed, so the peer sees exactly
++     the frames whose copies failed as failed, as before;
++   - nothing pushes a backend's receive ring while it holds such a
++     response: its frames are counted out with copies_pending, and the
++     pushes and notifications they owe are made by [flush], after the
++     hypercall;
++   - [flush] runs whenever a drain ends or is about to wait (a callback
++     that did not finish at once), when the batch or its pages run out,
++     and at once for a frame written outside any drain;
++   - a device closed before the flush has its responses left alone and is
++     not pushed: its rings may already be unmapped. *)
++module Copies = struct
++  (* A frame of 64 KB from a mirage-net-xen frontend, in 2 KB blocks, is 33
++     fragments; Linux's netfront sends at most 18 slots. *)
++  let capacity = 64
++  let batch = Xen_os.Xen.Import.Batch.create capacity (* bound: capacity copies *)
++
++  (* The receive-ring responses written for copies in [batch], to correct
++     if their copy fails: the device, the slot and the request's id, the
++     copy's index in [batch]. bound: capacity (one copy each). *)
++  type fix = { t : transport; slot : int; req_id : int; flags : Flags.t; k : int }
++  let fixes : fix list ref = ref []
++
++  (* The devices with copies_pending set. bound: the backends. *)
++  let touched : transport list ref = ref []
++
++  (* Source pages for deferred frames: each holds one frame until the
++     batch has run. bound: capacity pages, since a page is only taken with
++     a copy slot free and given back with the batch. *)
++  let free_pages : Io_page.t list ref = ref []
++  let used_pages : Io_page.t list ref = ref []
++
++  (* How many listen loops are draining their rings right now, on this
++     stack; deferring is only done above 0. *)
++  let depth = ref 0
++
++  let room () = capacity - Xen_os.Xen.Import.Batch.length batch
++
++  let push t =
++    t.copies_pending <- false;
++    match t.ending with
++    | Back { rx_ring ; _ } when not t.closed ->
++      if Ring.Rpc.Back.push_responses_and_check_notify rx_ring then notify t.evtchn
++    | _ -> ()
++
++  (* Makes the copies in the batch and corrects the responses of those that
++     failed; their statuses can be read until [finish]. *)
++  let run () =
++    let b = batch in
++    if Xen_os.Xen.Import.Batch.length b > 0 then begin
++      let h = Xen_os.Xen.Import.Batch.hypercalls b in
++      Xen_os.Xen.Import.Batch.run b;
++      Totals.copy_hypercalls := !Totals.copy_hypercalls + Xen_os.Xen.Import.Batch.hypercalls b - h;
++      List.iter (fun f ->
++          let st = Xen_os.Xen.Import.Batch.status b f.k in
++          if st <> 0 then begin
++            Log.err (fun m -> m "[Backend-TX] grant copy failed for id %d: status %d" f.req_id st);
++            match f.t.ending with
++            | Back { rx_ring ; _ } when not f.t.closed ->
++              RX.Response.write { RX.Response.id = f.req_id; offset = 0; flags = f.flags;
++                                  size = Error netif_rsp_error; extras = [] }
++                (Ring.Rpc.Back.slot rx_ring f.slot)
++            | _ -> ()
++          end) !fixes;
++      fixes := []
++    end
++
++  (* Empties the batch, takes its source pages back and makes the pushes
++     and notifications its frames owe. *)
++  let finish () =
++    if Xen_os.Xen.Import.Batch.length batch > 0 then begin
++      Xen_os.Xen.Import.Batch.clear batch;
++      free_pages := List.rev_append !used_pages !free_pages;
++      used_pages := []
++    end;
++    match !touched with
++    | [] -> ()
++    | ts -> touched := []; List.iter push ts
++
++  let flush () = run (); finish ()
++
++  (* Where a backend's listen loop copies the fragments it reads, the k-th
++     of a chunk to the k-th page, at the offset it has in the peer's page.
++     Only used between a run and the next yield. bound: capacity pages,
++     made as needed. *)
++  let rx_pages : Io_page.t option array = Array.make capacity None
++  let rx_page k =
++    match rx_pages.(k) with
++    | Some p -> p
++    | None -> let p = Io_page.get 1 in rx_pages.(k) <- Some p; p
++
++  (* A copy slot, and with it a source page, for a frame about to be
++     deferred. *)
++  let take_page () =
++    if room () < 1 then flush ();
++    let page =
++      match !free_pages with
++      | p :: rest -> free_pages := rest; p
++      | [] -> Io_page.get 1
++    in
++    used_pages := page :: !used_pages;
++    page
++
++  (* A frame taken a page with take_page that will not be written after
++     all: the page goes back unused. *)
++  let give_back page =
++    used_pages := List.filter (fun p -> p != page) !used_pages;
++    free_pages := page :: !free_pages
++
++  let touch t =
++    if not t.copies_pending then begin
++      t.copies_pending <- true;
++      touched := t :: !touched
++    end
++
++  let enter () = incr depth
++  let leave () =
++    if !depth > 0 then decr depth;
++    if !depth = 0 then flush ()
++
++  (* [p] from a callback in a drain: if it waits, the drain no longer
++     counts while it does. *)
++  let around p =
++    if Lwt.is_sleeping p then begin
++      leave ();
++      Lwt.finalize (fun () -> p) (fun () -> enter (); Lwt.return_unit)
++    end else p
++end
++
+ let frontend_allocate_ring ~domid =
+   let page = Io_page.get 1 in
+   let x = Io_page.to_cstruct page in
+@@ -420,33 +570,31 @@ module Unified_TX_Ops = struct
+           else reqs
+         in
+ 
++        (* PATCH (qubes-mirage-firewall): every page of the frame in one
++           batch (see Copies), with whatever was waiting in it; room is made
++           first, so that no flush can push half a frame. *)
++        let npages = List.length reqs in
++        if Copies.room () < npages then Copies.flush ();
+         let rec copy_to_peer offset acc_frags = function
+           | [] -> Lwt.return (List.rev acc_frags)
+           | req :: rest ->
+               let to_copy = min Io_page.page_size (size - offset) in
+-              (* One hypercall where map, copy and unmap took two plus the page
+-                 table work. Both endpoints stay inside one page: the source is
+-                 aligned and offset advances a page at a time. *)
+-              let copied =
++              (* Both endpoints stay inside one page: the source is aligned and
++                 offset advances a page at a time. *)
++              let k =
+                 incr Totals.grant_copies;
+-                Xen_os.Xen.Import.copy_to
++                Xen_os.Xen.Import.Batch.copy_to Copies.batch
+                   ~src:src_page ~src_off:(data.Cstruct.off + offset)
+                   ~domid:t.peer_domid
+                   ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref)
+                   ~dst_off:0 ~len:to_copy
+               in
+               (* A refused copy leaves the peer's page holding whatever was
+-                 there, so announcing to_copy bytes would hand it a stale frame.
+-                 Report the failure instead. *)
+-              let resp_size =
+-                match copied with
+-                | Ok () -> Ok to_copy
+-                | Error (`Msg m) ->
+-                    Log.err (fun f ->
+-                        f "[Backend-TX] grant copy failed for id %d: %s"
+-                          req.RX.Request.id m);
+-                    Error netif_rsp_error
+-              in
++                 there, so announcing to_copy bytes would hand it a stale frame:
++                 the response says to_copy now, and Copies.flush corrects it to
++                 an error if the copy fails (before anything is pushed). *)
++              let slot_id = Ring.Rpc.Back.next_res_id rx_ring in
++              let resp_size = Ok to_copy in
+ 
+               let frag = Assemble.{
+                 id = req.RX.Request.id; offset = 0; size = to_copy;
+@@ -459,7 +607,8 @@ module Unified_TX_Ops = struct
+                        ++ (if is_first && use_gso then extra_info else empty)
+                        ++ (if is_first then csum_flags else empty))
+               in
+-              let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
++              Copies.fixes := { Copies.t; slot = slot_id; req_id = req.RX.Request.id; flags; k } :: !Copies.fixes;
++              let slot = Ring.Rpc.Back.slot rx_ring slot_id in
+               (* Each RX response carries the size of its own fragment. *)
+               let resp = { RX.Response.id = req.RX.Request.id; offset = 0;
+                            flags; size = resp_size; extras = [] } in
+@@ -471,7 +620,12 @@ module Unified_TX_Ops = struct
+               copy_to_peer (offset + to_copy)
+                 ((frag, Lwt.return_unit) :: acc_frags) rest
+         in
+-        copy_to_peer 0 [] reqs
++        copy_to_peer 0 [] reqs >|= fun frags ->
++        (* the source is reused for the next frame: made now, with whatever
++           else waited, and pushed *)
++        Copies.touch t;
++        Copies.flush ();
++        frags
+ 
+   (* Fast path for a frame that fits in a single pool block: let the caller fill
+      the shared block rather than fill a private buffer and copy it in. At an
+@@ -506,9 +660,9 @@ module Unified_TX_Ops = struct
+     match t.ending with
+     | Front { tx_ring = _, client ; _ } -> (* Frontend *)
+       Lwt_ring.Front.push client (fun () -> notify t.evtchn)
+-    | Back { rx_ring ; _ } -> (* Backend *)
+-      if Ring.Rpc.Back.push_responses_and_check_notify rx_ring then
+-        notify t.evtchn
++    | Back _ -> (* Backend: Copies pushes, once the copies have run *)
++      Copies.touch t;
++      if !Copies.depth = 0 then Copies.flush ()
+ 
+ end
+ 
+@@ -609,29 +763,9 @@ module Unified_RX_Ops = struct
+          Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+          return_page nf page)
+ 
+-    | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
+-      (* Only frag.size bytes move, where the mapping cost a whole page plus the
+-         page table work. It lands at the offset it had in the peer's page, so
+-         the caller reads it exactly where it would have. *)
+-      let copied =
+-        incr Totals.grant_copies;
+-        Xen_os.Xen.Import.copy_from ~domid:nf.t.peer_domid
+-          ~gref:(Xen_os.Xen.Gntref.of_int32 frag.Assemble.gref)
+-          ~src_off:frag.Assemble.offset ~dst:rx_scratch
+-          ~dst_off:frag.Assemble.offset ~len:frag.Assemble.size
+-      in
+-      (match copied with
+-        | Ok () -> read (Io_page.to_cstruct rx_scratch)
+-        | Error _ -> ());
+-      (* Answer either way, so the peer can reuse the block whether or not we
+-         managed to read it. *)
+-      let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
+-      let status =
+-        match copied with Ok () -> TX.Response.OKAY | Error _ -> TX.Response.ERROR in
+-      TX.Response.write {TX.Response.id = frag.Assemble.id; status} slot;
+-      (match copied with
+-        | Error (`Msg m) -> Lwt.fail_with m
+-        | Ok () -> Lwt.return_unit)
++    | Back _ ->
++      (* rx_poll copies a backend's fragments in batches instead *)
++      invalid_arg "Netif.with_page: a frontend's"
+ 
+   let notify_if_needed nf =
+     check_open nf.t;
+@@ -728,6 +862,7 @@ module Make(C: S.CONFIGURATION) = struct
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+       peer_takes_csum_blank;
+       on_broken = ignore;
++      copies_pending = false;
+     }
+ 
+   let create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
+@@ -748,7 +883,7 @@ module Make(C: S.CONFIGURATION) = struct
+     Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
+-                        tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 } in
++                        tx_scratch = Io_page.get 1 } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+       mac; mtu;
+@@ -763,6 +898,7 @@ module Make(C: S.CONFIGURATION) = struct
+       accepts_gso_v4;
+       peer_takes_csum_blank;
+       on_broken = ignore;
++      copies_pending = false;
+     }
+ 
+   let plug_frontend vif_id =
+@@ -1004,29 +1140,40 @@ module Make(C: S.CONFIGURATION) = struct
+   let backend_write_now nf ~csum ~size fillf =
+     match nf.t.ending with
+     | Front _ -> assert false
+-    | Back { rx_grants ; rx_ring ; tx_scratch ; _ } ->
+-      let cs = Cstruct.sub (Io_page.to_cstruct tx_scratch) 0 size in
++    | Back { rx_grants ; rx_ring ; _ } ->
++      (* PATCH (qubes-mirage-firewall): the copy waits in Copies' batch,
++         from a page of its own, until the drain this write is part of ends
++         (at once outside a drain); the response is written now, corrected
++         if the copy fails, and pushed after it. *)
++      let page = Copies.take_page () in
++      let cs = Cstruct.sub (Io_page.to_cstruct page) 0 size in
+       Cstruct.memset cs 0;
+       match fillf cs with
+-      | exception ex -> Lwt.fail ex
+-      | len when len > size -> Lwt.fail (Failure "length exceeds total size")
++      | exception ex -> Copies.give_back page; Lwt.fail ex
++      | len when len > size -> Copies.give_back page; Lwt.fail (Failure "length exceeds total size")
++      | len when len <= 0 ->
++        (* Nothing to send (a fill that failed): the request is answered
++           with an error, as RX.Response.write cannot say 0 bytes, and the
++           slot it claimed would otherwise go out stale. *)
++        Copies.give_back page;
++        let req = Lwt_dllist.take_l rx_grants in
++        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags = Flags.empty;
++                            size = Error netif_rsp_error; extras = [] }
++          Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring));
++        Unified_TX_Ops.notify_if_needed nf.t;
++        ok_unit
+       | len ->
+         let req = Lwt_dllist.take_l rx_grants in
+-        let resp_size =
+-          match
+-            (incr Totals.grant_copies;
+-             Xen_os.Xen.Import.copy_to ~src:tx_scratch ~src_off:0 ~domid:nf.t.peer_domid
+-              ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len)
+-          with
+-          | Ok () -> Ok len
+-          | Error (`Msg m) ->
+-            Log.err (fun f -> f "[Backend-TX] grant copy failed for id %d: %s" req.RX.Request.id m);
+-            Error netif_rsp_error
++        let k =
++          incr Totals.grant_copies;
++          Xen_os.Xen.Import.Batch.copy_to Copies.batch ~src:page ~src_off:0 ~domid:nf.t.peer_domid
++            ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len
+         in
+-        let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+-        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0;
+-                            flags = Csum.to_flags ~back:true csum;
+-                            size = resp_size; extras = [] } slot;
++        let flags = Csum.to_flags ~back:true csum in
++        let slot_id = Ring.Rpc.Back.next_res_id rx_ring in
++        Copies.fixes := { Copies.t = nf.t; slot = slot_id; req_id = req.RX.Request.id; flags; k } :: !Copies.fixes;
++        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags;
++                            size = Ok len; extras = [] } (Ring.Rpc.Back.slot rx_ring slot_id);
+         Unified_TX_Ops.notify_if_needed nf.t;
+         Stats.tx nf.t.stats (Int64.of_int len);
+         count_tx nf.t len;
+@@ -1092,6 +1239,109 @@ module Make(C: S.CONFIGURATION) = struct
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
++  (* PATCH (qubes-mirage-firewall): a backend's packets, their fragments
++     copied out of the peer's pages in batches (see Copies), a chunk of at
++     most Copies.capacity fragments at a time: each fragment answered with
++     its own copy's status, a packet delivered only if all of its copies
++     were made, then the chunk's packets handed up in order. A packet of
++     more fragments than that is dropped, every fragment answered with an
++     error (Linux's netback takes at most 18 slots). *)
++  let backend_rx nf tx_ring packets callback =
++    let nfrags = function Ok p -> List.length p.Assemble.fragments | Error fs -> List.length fs in
++    (* the chunk to copy next, and what is left *)
++    let rec take room acc = function
++      | p :: rest when nfrags p <= room || acc = [] -> take (room - nfrags p) (p :: acc) rest
++      | rest -> (List.rev acc, rest)
++    in
++    let answer frag status =
++      let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
++      TX.Response.write { TX.Response.id = frag.Assemble.id; status } slot
++    in
++    let copy_chunk chunk =
++      check_open nf.t;
++      let total = List.fold_left (fun n p -> n + nfrags p) 0 chunk in
++      if Copies.room () < total then Copies.flush ();
++      let next = ref 0 in
++      let planned =
++        List.map (function
++            | Ok packet when List.length packet.Assemble.fragments <= Copies.capacity ->
++              let ops = List.map (fun frag ->
++                  let page = Copies.rx_page !next in
++                  incr next;
++                  incr Totals.grant_copies;
++                  let k =
++                    Xen_os.Xen.Import.Batch.copy_from Copies.batch ~domid:nf.t.peer_domid
++                      ~gref:(Xen_os.Xen.Gntref.of_int32 frag.Assemble.gref)
++                      ~src_off:frag.Assemble.offset ~dst:page ~dst_off:frag.Assemble.offset
++                      ~len:frag.Assemble.size
++                  in
++                  (frag, page, k)) packet.Assemble.fragments
++              in
++              Ok (packet, ops)
++            | Ok packet -> Error (`Too_many packet)
++            | Error frags -> Error (`Unassembled frags)) chunk
++      in
++      Copies.run ();
++      let ready =
++        List.filter_map (function
++            | Error (`Unassembled frags) ->
++              Log.warn (fun f -> f "[Backend-RX] Dropping unassembled packet (%d fragments)"
++                (List.length frags));
++              List.iter (fun frag -> answer frag TX.Response.ERROR) frags;
++              None
++            | Error (`Too_many packet) ->
++              Log.warn (fun f -> f "[Backend-RX] Dropping a packet of %d fragments"
++                (List.length packet.Assemble.fragments));
++              List.iter (fun frag -> answer frag TX.Response.ERROR) packet.Assemble.fragments;
++              None
++            | Ok (packet, ops) ->
++              let ok = ref true in
++              List.iter (fun (frag, _, k) ->
++                  let st = Xen_os.Xen.Import.Batch.status Copies.batch k in
++                  if st <> 0 then begin
++                    ok := false;
++                    Log.err (fun f -> f "[Backend-RX] grant copy failed for id %d: status %d"
++                      frag.Assemble.id st)
++                  end;
++                  (* answered either way, so the peer can reuse the block *)
++                  answer frag (if st = 0 then TX.Response.OKAY else TX.Response.ERROR)) ops;
++              List.iter (fun _id ->
++                  let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
++                  TX.Response.write { TX.Response.id = 0; status = TX.Response.NULL } slot)
++                packet.Assemble.extra_ids;
++              if not !ok then None
++              else begin
++                let data = Cstruct.create packet.Assemble.total_size in
++                let at = ref 0 in
++                List.iter (fun (frag, page, _) ->
++                    Cstruct.blit (Io_page.to_cstruct page) frag.Assemble.offset data !at frag.Assemble.size;
++                    at := !at + frag.Assemble.size) ops;
++                Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
++                count_rx nf.t packet.Assemble.total_size;
++                Some (data, Csum.of_flags ~back:true packet.Assemble.flags, packet.Assemble.gso_size)
++              end) planned
++      in
++      Copies.finish ();
++      ready
++    in
++    let rec go = function
++      | [] -> Lwt.return_unit
++      | packets ->
++        let chunk, rest = take Copies.capacity [] packets in
++        let ready = copy_chunk chunk in
++        Lwt_list.iter_s (fun (data, csum, gso_size) ->
++            Lwt.catch
++              (fun () -> Copies.around (callback data ~csum ~gso_size))
++              (function
++                | Netback_shutdown as e -> Lwt.fail e
++                | ex ->
++                  Log.err (fun f -> f "[Backend-RX] Callback FAILED with exception: %s"
++                    (Printexc.to_string ex));
++                  Lwt.return_unit)) ready
++        >>= fun () -> go rest
++    in
++    go packets
++
+   let rx_poll nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+@@ -1103,6 +1353,9 @@ module Make(C: S.CONFIGURATION) = struct
+         (direction nf) (Printexc.to_string ex));
+       Lwt.return_unit
+     | packets ->
++    match nf.t.ending with
++    | Back { tx_ring ; _ } -> backend_rx nf tx_ring packets callback
++    | Front _ ->
+     packets |> Lwt_list.iter_s (function
+       | Error frags ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+@@ -1118,8 +1371,9 @@ module Make(C: S.CONFIGURATION) = struct
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+-          callback data ~csum:(Csum.of_flags ~back:(is_back nf.t) packet.Assemble.flags)
+-            ~gso_size:packet.Assemble.gso_size
++          Copies.around
++            (callback data ~csum:(Csum.of_flags ~back:(is_back nf.t) packet.Assemble.flags)
++               ~gso_size:packet.Assemble.gso_size)
+         ) (function
+           (* Teardown raced this frame; listen's outer catch makes it a clean stop. *)
+           | Netback_shutdown as e -> Lwt.fail e
+@@ -1133,7 +1387,11 @@ module Make(C: S.CONFIGURATION) = struct
+     let side = side nf.t in
+     let rec loop after =
+       side.Totals.wakes <- side.Totals.wakes + 1;
+-      rx_poll nf callback >>= fun () ->
++      (* the drain: frames it writes to backends wait in Copies' batch
++         until it ends (or waits) *)
++      Copies.enter ();
++      Lwt.finalize (fun () -> rx_poll nf callback) (fun () -> Copies.leave (); Lwt.return_unit)
++      >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;
+       (match nf.t.ending with
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 8c4f19c..7db3104 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -15,6 +15,10 @@ module Totals : sig
+   val backends : side
+   val notifications : int ref
+   val grant_copies : int ref
++
++  val copy_hypercalls : int ref
++  (** PATCH (qubes-mirage-firewall): the GNTTABOP_copy hypercalls that made
++      the [grant_copies], several copies each. *)
+ end
+ 
+ (** PATCH (qubes-mirage-firewall): what the sender of a frame says about

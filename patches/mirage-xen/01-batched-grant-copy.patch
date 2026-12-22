@@ -1,0 +1,284 @@
+diff --git a/lib/bindings/gnttab.c b/lib/bindings/gnttab.c
+index 8de95c2..517e3a5 100644
+--- a/lib/bindings/gnttab.c
++++ b/lib/bindings/gnttab.c
+@@ -439,6 +439,122 @@ mirage_xen_gnttab_copy_bytecode(value *argv, int argn)
+             argv[4], argv[5], argv[6]);
+ }
+ 
++/*
++ * PATCH (qubes-mirage-firewall): batched grant copies (OS.Xen.Import.Batch).
++ *
++ * A batch is an OCaml bigarray holding an array of gnttab_copy_t, filled one
++ * operation at a time by mirage_xen_gnttab_batch_set and handed to Xen in one
++ * GNTTABOP_copy hypercall by mirage_xen_gnttab_batch_run, after which each
++ * operation's own status is read back with mirage_xen_gnttab_batch_status.
++ * This is how Linux's netback moves packet data: one hypercall for all the
++ * copies of a batch of frames, where one copy at a time cost a hypercall each.
++ *
++ * None of these allocate or raise, so they are declared [@@noalloc].
++ */
++
++CAMLprim value
++mirage_xen_gnttab_batch_op_size(value unit)
++{
++    return Val_int(sizeof(gnttab_copy_t));
++}
++
++/*
++ * external batch_set:
++ *     ops -> int -> Io_page.t -> int -> int -> Gntref.t -> int -> int -> bool -> int
++ *     ops -> i -> local -> local_off -> domid -> gref -> remote_off -> len -> to_remote
++ *
++ * Fills operation [i] of [ops] as mirage_xen_gnttab_copy_native would fill its
++ * single one, with the same checks, and answers 0, or -GNTST_bad_copy_arg
++ * (then nothing is written) if they fail or [i] is outside [ops].
++ */
++CAMLprim value
++mirage_xen_gnttab_batch_set_native(value v_ops, value v_i, value v_local,
++        value v_local_off, value v_domid, value v_gref, value v_remote_off,
++        value v_len, value v_to_remote)
++{
++    intnat i = Int_val(v_i);
++    intnat cap = Caml_ba_array_val(v_ops)->dim[0] / sizeof(gnttab_copy_t);
++    intnat local_off = Int_val(v_local_off);
++    intnat len = Int_val(v_len);
++    intnat remote_off = Int_val(v_remote_off);
++    intnat local_size = Caml_ba_array_val(v_local)->dim[0];
++
++    if (i < 0 || i >= cap)
++        return Val_int(-GNTST_bad_copy_arg);
++    if (len < 0 || remote_off < 0 || local_off < 0
++        || len > PAGE_SIZE || remote_off + len > PAGE_SIZE
++        || local_off + len > local_size)
++        return Val_int(-GNTST_bad_copy_arg);
++
++    uint64_t addr = (uint64_t)Caml_ba_data_val(v_local) + local_off;
++    if ((addr & (PAGE_SIZE - 1)) + len > PAGE_SIZE)
++        return Val_int(-GNTST_bad_copy_arg);
++
++    gnttab_copy_t *op = (gnttab_copy_t *)Caml_ba_data_val(v_ops) + i;
++    memset(op, 0, sizeof(*op));
++    if (Bool_val(v_to_remote)) {
++        op->source.u.gmfn = addr >> PAGE_SHIFT;
++        op->source.domid = DOMID_SELF;
++        op->source.offset = addr & (PAGE_SIZE - 1);
++        op->dest.u.ref = Int_val(v_gref);
++        op->dest.domid = Int_val(v_domid);
++        op->dest.offset = remote_off;
++        op->flags = GNTCOPY_dest_gref;
++    } else {
++        op->source.u.ref = Int_val(v_gref);
++        op->source.domid = Int_val(v_domid);
++        op->source.offset = remote_off;
++        op->dest.u.gmfn = addr >> PAGE_SHIFT;
++        op->dest.domid = DOMID_SELF;
++        op->dest.offset = addr & (PAGE_SIZE - 1);
++        op->flags = GNTCOPY_source_gref;
++    }
++    op->len = len;
++    return Val_int(0);
++}
++
++CAMLprim value
++mirage_xen_gnttab_batch_set_bytecode(value *argv, int argn)
++{
++    assert(argn == 9);
++    return mirage_xen_gnttab_batch_set_native(argv[0], argv[1], argv[2],
++            argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
++}
++
++/*
++ * external batch_run: ops -> int -> int
++ *
++ * One GNTTABOP_copy hypercall for operations 0 .. n-1 of [ops]. Answers the
++ * hypercall's own return code: 0 when Xen took the batch, in which case each
++ * operation carries its own status, or a negative errno when it did not, in
++ * which case no operation can be taken to have been done.
++ */
++CAMLprim value
++mirage_xen_gnttab_batch_run(value v_ops, value v_n)
++{
++    intnat n = Int_val(v_n);
++    intnat cap = Caml_ba_array_val(v_ops)->dim[0] / sizeof(gnttab_copy_t);
++
++    if (n <= 0)
++        return Val_int(0);
++    if (n > cap)
++        return Val_int(-GNTST_bad_copy_arg);
++    return Val_int(hypercall__grant_table_op(GNTTABOP_copy,
++                Caml_ba_data_val(v_ops), n));
++}
++
++/* external batch_status: ops -> int -> int, operation [i]'s GNTST_* status */
++CAMLprim value
++mirage_xen_gnttab_batch_status(value v_ops, value v_i)
++{
++    intnat i = Int_val(v_i);
++    intnat cap = Caml_ba_array_val(v_ops)->dim[0] / sizeof(gnttab_copy_t);
++
++    if (i < 0 || i >= cap)
++        return Val_int(GNTST_general_error);
++    return Val_int(((gnttab_copy_t *)Caml_ba_data_val(v_ops))[i].status);
++}
++
+ CAMLprim value
+ mirage_xen_gnttab_get_nr_reserved(value unit)
+ {
+diff --git a/lib/xen.ml b/lib/xen.ml
+index fd2415b..8d79424 100644
+--- a/lib/xen.ml
++++ b/lib/xen.ml
+@@ -136,6 +136,95 @@ module Import = struct
+ 
+   let copy_to ~src ~src_off ~domid ~gref ~dst_off ~len =
+     copy_result (copy_stub src src_off domid gref dst_off len true)
++
++  (* PATCH (qubes-mirage-firewall): many copies, one hypercall. See
++     xen_os.mli. *)
++  module Batch = struct
++    type ops = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
++
++    external op_size : unit -> int = "mirage_xen_gnttab_batch_op_size" [@@noalloc]
++
++    external set_stub :
++      ops -> int -> Io_page.t -> int -> int -> Gntref.t -> int -> int -> bool -> int
++      = "mirage_xen_gnttab_batch_set_bytecode" "mirage_xen_gnttab_batch_set_native"
++      [@@noalloc]
++
++    external run_stub : ops -> int -> int = "mirage_xen_gnttab_batch_run" [@@noalloc]
++    external status_stub : ops -> int -> int = "mirage_xen_gnttab_batch_status" [@@noalloc]
++
++    type t = {
++      ops : ops; (* capacity operations, as Xen reads them *)
++      (* The local page of each operation in [ops], kept alive until it has
++         run: [ops] holds only its address. bound: capacity. *)
++      pages : Io_page.t array;
++      none : Io_page.t; (* what [pages] holds where there is nothing *)
++      (* By copy, in the order added: its operation in [ops], or -1 for one
++         refused before the hypercall; and its status. bound: capacity. *)
++      slot : int array;
++      status : int array;
++      mutable n : int; (* copies added *)
++      mutable m : int; (* operations in [ops] *)
++      mutable hypercalls : int;
++    }
++
++    let create capacity =
++      if capacity < 1 then invalid_arg "Batch.create";
++      let ops = Bigarray.Array1.create Bigarray.char Bigarray.c_layout (capacity * op_size ()) in
++      let none = Io_page.get 1 in
++      { ops; pages = Array.make capacity none; none; slot = Array.make capacity (-1);
++        status = Array.make capacity 0; n = 0; m = 0; hypercalls = 0 }
++
++    let capacity t = Array.length t.slot
++    let length t = t.n
++    let hypercalls t = t.hypercalls
++
++    let add t page off ~domid ~gref ~remote_off ~len ~to_remote =
++      let k = t.n in
++      if k >= Array.length t.slot then invalid_arg "Batch: full";
++      let rc = set_stub t.ops t.m page off domid gref remote_off len to_remote in
++      if rc = 0 then begin
++        t.slot.(k) <- t.m;
++        t.status.(k) <- 0;
++        t.pages.(t.m) <- page;
++        t.m <- t.m + 1
++      end else begin
++        t.slot.(k) <- -1;
++        t.status.(k) <- rc
++      end;
++      t.n <- k + 1;
++      k
++
++    let copy_to t ~src ~src_off ~domid ~gref ~dst_off ~len =
++      add t src src_off ~domid ~gref ~remote_off:dst_off ~len ~to_remote:true
++
++    let copy_from t ~domid ~gref ~src_off ~dst ~dst_off ~len =
++      add t dst dst_off ~domid ~gref ~remote_off:src_off ~len ~to_remote:false
++
++    let run t =
++      if t.m > 0 then begin
++        t.hypercalls <- t.hypercalls + 1;
++        let rc = run_stub t.ops t.m in
++        for k = 0 to t.n - 1 do
++          let i = t.slot.(k) in
++          if i >= 0 then begin
++            t.status.(k) <- (if rc <> 0 then rc else status_stub t.ops i);
++            t.slot.(k) <- -1 (* made: [ops] is free for the next ones *)
++          end
++        done;
++        (* the pages may go now *)
++        Array.fill t.pages 0 t.m t.none;
++        t.m <- 0
++      end
++
++    let status t k =
++      if k < 0 || k >= t.n then invalid_arg "Batch.status";
++      t.status.(k)
++
++    let clear t =
++      Array.fill t.pages 0 t.m t.none;
++      t.n <- 0;
++      t.m <- 0
++  end
+ end
+ 
+ module Export = struct
+diff --git a/lib/xen_os.mli b/lib/xen_os.mli
+index cc03d38..f7d582b 100644
+--- a/lib/xen_os.mli
++++ b/lib/xen_os.mli
+@@ -318,6 +318,52 @@ module Xen : sig
+         Only those [len] bytes reach the foreign page; the rest of it is left as
+         it was. The same alignment and page-crossing rules as {!copy_from}
+         apply. *)
++
++    (** PATCH (qubes-mirage-firewall): {3 Copying in batches}
++
++        The copies of a batch are made by one hypercall, where {!copy_from}
++        and {!copy_to} cost one each; each copy still has a status of its
++        own. *)
++    module Batch : sig
++      type t
++
++      val create : int -> t
++      (** [create n] is an empty batch that holds up to [n] copies: [n]
++          operations as Xen reads them, allocated once. *)
++
++      val capacity : t -> int
++      val length : t -> int
++      (** The copies added since the last {!clear}. *)
++
++      val hypercalls : t -> int
++      (** The hypercalls {!run} made, since {!create}. *)
++
++      val copy_to :
++        t -> src:Io_page.t -> src_off:int -> domid:int -> gref:Gntref.t -> dst_off:int -> len:int -> int
++      (** Adds the copy {!copy_to} would make and returns its index, by
++          which {!status} answers for it. Nothing is copied until {!run}, so
++          [src] must hold the data until then (the batch keeps it alive).
++          A copy whose arguments {!copy_to} would refuse is not sent: its
++          status is already [-10] (GNTST_bad_copy_arg). Raises
++          Invalid_argument if the batch is full. *)
++
++      val copy_from :
++        t -> domid:int -> gref:Gntref.t -> src_off:int -> dst:Io_page.t -> dst_off:int -> len:int -> int
++      (** {!copy_to} in the other direction; [dst] holds the data once
++          {!run} has returned. *)
++
++      val run : t -> unit
++      (** Makes the copies added since the last [run] (or {!clear}), in one
++          hypercall, if there are any. *)
++
++      val status : t -> int -> int
++      (** [status t i] is, once {!run} has made copy [i], 0 if it was made,
++          or the negative Xen GNTST_* status (or errno, if the hypercall
++          itself failed) that says why not. *)
++
++      val clear : t -> unit
++      (** Forgets every copy added, made or not, and the pages they held. *)
++    end
+   end
+ 
+   (** {2 Offering pages to foreign domains} *)

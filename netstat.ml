@@ -1,7 +1,8 @@
 (* The [net] line, once a minute: frames a second, bytes a second and the
    average frame each way on the uplink and with the clients (all of them
    summed); the listen loops' wake-ups and the frames received per wake-up;
-   the event-channel notifications sent and the grant copies made; minor
+   the event-channel notifications sent, the grant copies made and the
+   hypercalls that made them (patches/mirage-net-xen/10 batches them); minor
    and major collections; the NAT table's entries; and the packets dropped
    because memory was short. From counters mirage-net-xen keeps for it
    (Netif.Totals, patches/mirage-net-xen/03) and others the firewall keeps
@@ -20,6 +21,7 @@ type t = {
   clients : side;
   notifications : int;
   grant_copies : int;
+  copy_hypercalls : int;
   minor : int;
   major : int;
   memory_drops : int;
@@ -36,6 +38,7 @@ let take ~now =
     clients = side Netif.Totals.backends;
     notifications = !Netif.Totals.notifications;
     grant_copies = !Netif.Totals.grant_copies;
+    copy_hypercalls = !Netif.Totals.copy_hypercalls;
     minor = gc.Gc.minor_collections;
     major = gc.Gc.major_collections;
     memory_drops = !Memory_pressure.critical_drops;
@@ -59,7 +62,7 @@ let line ~prev:p ~cur:c ~nat:(tcp, udp, icmp) =
   let rate a b = float (a - b) /. secs in
   Printf.sprintf
     "[net] %s, %s; %s, %s; wakes uplink=%.0f/s clients=%.0f/s frames/wake=%.2f; \
-     notifications=%.0f/s grant-copies=%.0f/s; gc minor=%d major=%d; nat tcp=%d udp=%d \
+     notifications=%.0f/s grant-copies=%.0f/s in %.0f/s hypercalls; gc minor=%d major=%d; nat tcp=%d udp=%d \
      icmp=%d; memory-drops=%d"
     (part "uplink-rx" secs (c.uplink.rx_frames - p.uplink.rx_frames) (c.uplink.rx_bytes - p.uplink.rx_bytes))
     (part "uplink-tx" secs (c.uplink.tx_frames - p.uplink.tx_frames) (c.uplink.tx_bytes - p.uplink.tx_bytes))
@@ -68,6 +71,7 @@ let line ~prev:p ~cur:c ~nat:(tcp, udp, icmp) =
     (rate c.uplink.wakes p.uplink.wakes) (rate c.clients.wakes p.clients.wakes)
     (per_wake c p)
     (rate c.notifications p.notifications) (rate c.grant_copies p.grant_copies)
+    (rate c.copy_hypercalls p.copy_hypercalls)
     (c.minor - p.minor) (c.major - p.major) tcp udp icmp (c.memory_drops - p.memory_drops)
 
 (* Log the line every [interval] for ever. Nothing in here may end or fail:
