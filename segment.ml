@@ -13,7 +13,17 @@
    and the IPv4 id counts up from the packet's. Both checksums are
    computed when each segment is marshalled (which, as for every packet
    the firewall marshals, clears CWR and ECE). SYN, RST and URG packets
-   are never aggregated and are not cut. *)
+   are never aggregated and are not cut.
+
+   Nor is anything for a link narrower than 576 bytes, IPv4's minimum
+   datagram size: a client sets its own link's MTU (the mtu key in its
+   frontend directory), and at 48 one 64 KB packet made over 8000
+   segments, holding the uplink's listen loop for milliseconds.
+   mirage-net-xen's read_mtu (patches/mirage-net-xen) refuses such an MTU
+   in the first place; this bounds the work to about 120 segments a packet
+   whatever the link says. *)
+
+let min_max_len = 576
 
 let tcp (`IPv4 (ip, transport) : Nat_packet.t) ~max_len =
   match transport with
@@ -22,7 +32,7 @@ let tcp (`IPv4 (ip, transport) : Nat_packet.t) ~max_len =
       let header = Nat_packet.length (`IPv4 (ip, `TCP (tcp, Cstruct.empty))) in
       let mss = max_len - header in
       let total = Cstruct.length payload in
-      if mss < 8 || total <= mss then None
+      if max_len < min_max_len || total <= mss then None
       else
         let rec go off k acc =
           if off >= total then List.rev acc

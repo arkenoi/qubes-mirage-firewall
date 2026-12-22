@@ -1,5 +1,6 @@
 (* mirage-net-xen, as patched in duniverse/, at the level of one vif over
-   the simulated Xen: when a frontend's refill notifies its backend. *)
+   the simulated Xen: when a frontend's refill notifies its backend; which
+   MTU a peer may set. *)
 
 module N = Dispatcher.Netif
 module St = Xen_os.Stats
@@ -48,4 +49,10 @@ let () =
   check "refill: the backend consumed this push and armed for the next, one notification"
     (refill_notifies 257 = 1);
   check "refill: req_event beyond that, none" (refill_notifies 258 = 0);
+  (* the mtu a peer wrote into its frontend directory *)
+  let mtu s = Net_xenstore.mtu_of_string s in
+  check "mtu: 576, 1500, 9000 and 65535 are taken"
+    (List.for_all (fun m -> mtu (string_of_int m) = Some m) [ 576; 1500; 9000; 65535 ]);
+  check "mtu: 575, 68, 48, 0, -1, 65536 and junk are refused"
+    (List.for_all (fun s -> mtu s = None) [ "575"; "68"; "48"; "0"; "-1"; "65536"; "1500x"; "" ]);
   exit (if !failures = 0 then 0 else 1)
