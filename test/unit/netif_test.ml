@@ -315,6 +315,27 @@ let () =
   check (Printf.sprintf "batch: the other two are delivered (%s)" (String.concat "" (List.rev_map (fun s -> String.sub s 0 1) !rx)))
     (List.rev_map (fun s -> String.sub s 0 1) !rx = [ "u"; "v" ]);
   ignore cl;
+  (* a frontend given an error response (NETIF_RSP_ERROR, -1), or one
+     whose offset and size run past the page: the frame is dropped, the
+     page is not lost, nothing raises out of the callback *)
+  let cl, fc = client () in
+  let delivered = ref 0 in
+  St.current := dom_cl;
+  ignore (N.listen cl ~header_size:14 (fun _ -> incr delivered; Lwt.return_unit));
+  drain ();
+  let pages0 = N.test_rx_pages cl in
+  let errors0 = !errors in
+  let respond ~offset ~status =
+    St.current := dom_fw;
+    let id = N.test_next_rx_request fc in
+    N.test_rx_response fc ~id ~offset ~flags:0 ~status;
+    drain ();
+    id in
+  let ids = [ respond ~offset:0 ~status:(-1); respond ~offset:4000 ~status:200; respond ~offset:0 ~status:60 ] in
+  let held = List.filter (N.test_rx_holds cl) ids in
+  check (Printf.sprintf "frontend: an error response and one past its page are dropped, their pages back (%d held, %d of %d), one delivered (%d), %d errors logged"
+           (List.length held) (N.test_rx_pages cl) pages0 !delivered (!errors - errors0))
+    (held = [] && N.test_rx_pages cl = pages0 && !delivered = 1 && !errors - errors0 <= 1);
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

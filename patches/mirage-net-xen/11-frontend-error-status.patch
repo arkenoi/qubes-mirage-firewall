@@ -1,0 +1,61 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 2c46edb..d7a1af3 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -758,10 +758,14 @@ module Unified_RX_Ops = struct
+          Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
+          Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
+        | Some (gref, page) ->
+-         read (Io_page.to_cstruct page);
++         (* PATCH (qubes-mirage-firewall): the page goes back whatever
++            [read] does: a response whose offset and size run past the page
++            made it raise, and the page and its grant were lost. *)
++         let r = match read (Io_page.to_cstruct page) with () -> None | exception ex -> Some ex in
+          Hashtbl.remove rx_map id;
+-         Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+-         return_page nf page)
++         Xen_os.Xen.Export.end_access ~release_ref:true gref >>= fun () ->
++         return_page nf page;
++         match r with None -> Lwt.return_unit | Some ex -> Lwt.fail ex)
+ 
+     | Back _ ->
+       (* rx_poll copies a backend's fragments in batches instead *)
+@@ -1230,12 +1234,19 @@ module Make(C: S.CONFIGURATION) = struct
+     let open Assemble in
+     let data = Cstruct.create packet.total_size in
+     let next = ref 0 in
++    (* PATCH (qubes-mirage-firewall): a fragment that does not fit its page
++       or the packet fails the packet once every fragment's page is back,
++       where the blit raised and left the later fragments' pages behind. *)
++    let bad = ref false in
+     packet.fragments |> Lwt_list.iter_s (fun frag ->
+       with_page_fn frag (fun buf ->
+-        Cstruct.blit buf frag.offset data !next frag.size;
++        if frag.offset + frag.size <= Cstruct.length buf && !next + frag.size <= packet.total_size
++        then Cstruct.blit buf frag.offset data !next frag.size
++        else bad := true;
+         next := !next + frag.size)
+-    ) >|= fun () ->
+-    data
++    ) >>= fun () ->
++    if !bad then Lwt.fail_with "Netif: a received fragment runs past its page or the packet"
++    else Lwt.return data
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
+diff --git a/lib/rX.ml b/lib/rX.ml
+index 5038f2c..4a2bf73 100644
+--- a/lib/rX.ml
++++ b/lib/rX.ml
+@@ -69,8 +69,11 @@ module Response = struct
+     let offset = get_resp_offset slot in
+     let* offset = within_page "RX.Response.offset" offset in
+     let flags = Flags.of_int (get_resp_flags slot) in
++    (* PATCH (qubes-mirage-firewall): status is an int16_t (io/netif.h):
++       read as unsigned, NETIF_RSP_ERROR (-1) was a 65535-byte fragment. *)
+     let size =
+       match get_resp_status slot with
++      | status when status >= 0x8000 -> Error (status - 0x10000)
+       | status when status > 0 -> Ok status
+       | status -> Error status in
+     Ok { id; offset; flags; size; extras = [] }

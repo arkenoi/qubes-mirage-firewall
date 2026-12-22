@@ -29,6 +29,19 @@
   val test_close : t -> unit
   (** Marks the device closed, as a teardown does first. *)
 
+  val test_rx_pages : t -> int
+  (** A frontend's receive pages, free or posted to its backend. *)
+
+  val test_rx_holds : t -> int -> bool
+  (** Whether a frontend still holds the page of receive request [id]. *)
+
+  val test_rx_response : t -> id:int -> offset:int -> flags:int -> status:int -> unit
+  (** A backend writes, pushes and notifies a receive response of its own
+      making. *)
+
+  val test_next_rx_request : t -> int
+  (** Takes the next receive request a backend has, and gives its id. *)
+
   val test_closed : t -> bool
 
   val test_overrun_rx : t -> int -> unit
