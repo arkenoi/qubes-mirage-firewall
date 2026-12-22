@@ -1,0 +1,67 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 117255b..b010deb 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -539,9 +539,7 @@ module Unified_RX_Ops = struct
+   let notify_if_needed nf =
+     check_open nf.t;
+     match nf.t.ending with
+-    | Front { rx_ring = ring, _ ; _ } -> (* Frontend pushes its refilled RX requests *)
+-      if Ring.Rpc.Front.push_requests_and_check_notify ring then
+-        Xen_os.Eventchn.notify h nf.t.evtchn
++    | Front _ -> () (* post_receive pushes, it knows if anything was added (2.1.9, #124) *)
+     | Back { tx_ring ; _ } -> (* Backend pushes the TX responses it just wrote *)
+       if Ring.Rpc.Back.push_responses_and_check_notify tx_ring then
+         Xen_os.Eventchn.notify h nf.t.evtchn
+@@ -572,11 +570,16 @@ module Unified_RX_Ops = struct
+           Hashtbl.add rx_map id (gnt, page);
+           RX.Request.(write {RX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gnt}) slot
+         ) grants;
++        if Ring.Rpc.Front.push_requests_and_check_notify ring then
++          Xen_os.Eventchn.notify h nf.t.evtchn;
+         Lwt.return_unit
+     | Back { rx_grants ; rx_ring ; _ } ->
+       (* backend_get_n_grefs drains the same way before it waits, so this only
+-         moves the work to the wake-up. The list is bounded by the ring. *)
+-      Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
++         moves the work to the wake-up. The list is bounded by the ring.
++         Taken without re-arming req_event: only backend_get_n_grefs, about
++         to wait for more, asks the frontend to tell us about its refills.
++         Arming it here made every refill wake us up for nothing. *)
++      Ring.Rpc.Back.take_requests rx_ring (fun slot ->
+         let req = RX.Request.read slot in
+         ignore(Lwt_dllist.add_r req rx_grants)
+       );
+@@ -862,6 +865,7 @@ module Make(C: S.CONFIGURATION) = struct
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+     | exception Netback_shutdown -> Lwt.fail Netback_shutdown
++    | exception (Ring.Ring_overflow _ as e) -> Lwt.fail e
+     | exception ex ->
+       Log.err (fun f -> f "[%s-RX] Failed to read the ring: %s"
+         (direction nf) (Printexc.to_string ex));
+@@ -890,6 +894,16 @@ module Make(C: S.CONFIGURATION) = struct
+               (direction nf) (Printexc.to_string ex));
+             Lwt.return_unit))
+ 
++  (* The peer broke the ring protocol (Ring.Ring_overflow, from the
++     shared-memory-ring patch): nothing on the ring can be trusted from then
++     on. Stop listening and treat the device as closed, so writers fail fast
++     instead of looping. *)
++  let ring_broken nf msg =
++    Log.err (fun f -> f "[%s] the peer broke the ring protocol (%s); closing the device"
++                (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") msg);
++    nf.t.closed <- true;
++    Lwt.return (Ok ())
++
+   let listen nf ~header_size:_ callback =
+     let rec loop after =
+       rx_poll nf callback >>= fun () ->
+@@ -907,6 +921,7 @@ module Make(C: S.CONFIGURATION) = struct
+       (fun () -> loop Xen_os.Activations.program_start)
+       (function
+         | Netback_shutdown -> Lwt.return (Ok ())
++        | Ring.Ring_overflow msg -> ring_broken nf msg
+         | ex -> Lwt.fail ex)
+ 
+   let frontend_mac nf =

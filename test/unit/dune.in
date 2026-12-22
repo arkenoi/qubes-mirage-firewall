@@ -1,0 +1,64 @@
+; Unit tests of the packet path, built in the default (host) context of a
+; configured build tree. run.sh installs this file as test-unit/dune there;
+; it is not named dune here so that the unikernel build never sees it.
+
+; mirage-net-xen, as patched in duniverse/, over the simulated Xen
+(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,s,shared_page_pool,stats,tX}.ml)
+(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,shared_page_pool,stats,tX}.mli)
+
+(rule
+ (target netif.ml)
+ (deps ../duniverse/mirage-net-xen/lib/netif.ml netif_tail.ml)
+ (action
+  (with-stdout-to %{target}
+   (progn
+    (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.ml)
+    (cat netif_tail.ml)))))
+
+(library
+ (name netif_sim)
+ (enabled_if (= %{context_name} "default"))
+ (wrapped false)
+ (flags (:standard -w -a))
+ (modules xen_os s stats flags rX tX features extra shared_page_pool assemble netif)
+ (libraries cstruct io-page lwt lwt-dllist logs fmt macaddr mirage-net
+   shared-memory-ring shared-memory-ring-lwt))
+
+; the firewall's own modules
+(copy_files# ../{cleanup,client_eth,dispatcher,fw_utils,my_nat,packet,rules}.ml)
+(copy_files# ../{cleanup,client_eth,my_nat,packet}.mli)
+(copy_files# stubs/qubes.ml)
+
+(rule
+ (target dao.ml)
+ (deps stubs/dao_head.ml ../dao.ml)
+ (action
+  (with-stdout-to %{target}
+   (progn
+    (cat stubs/dao_head.ml)
+    (run sed -n "/^let db_root/p;/^let read_rules/,/^let vifs/{/^let vifs/!p}" ../dao.ml)))))
+
+(library
+ (name firewall_sim)
+ (enabled_if (= %{context_name} "default"))
+ (wrapped false)
+ (flags (:standard -w -a))
+ (modules qubes dao xenstore cleanup client_eth dispatcher fw_utils my_nat packet rules)
+ (libraries netif_sim mirage-nat pf-qubes tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4
+   tcpip.checksum arp.mirage ethernet lwt logs fmt ipaddr macaddr cstruct duration domain-name
+   mirage-mtime mirage-sleep xenstore))
+
+(executables
+ (names pipeline ring_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules pipeline ring_test)
+ (ocamlopt_flags (:standard -O3))
+ (libraries firewall_sim netif_sim mtime.clock.os logs.fmt ohex))
+
+(rule
+ (alias runtest)
+ (enabled_if (= %{context_name} "default"))
+ (action
+  (progn
+   (run ./ring_test.exe)
+   (run ./pipeline.exe -test))))

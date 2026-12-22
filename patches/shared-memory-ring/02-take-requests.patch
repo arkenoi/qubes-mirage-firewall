@@ -1,0 +1,52 @@
+diff --git a/lib/ring.ml b/lib/ring.ml
+index dac816b..0c28800 100644
+--- a/lib/ring.ml
++++ b/lib/ring.ml
+@@ -302,7 +302,7 @@ module Rpc = struct
+        Ring_overflow with nothing consumed; the caller closes the ring. So
+        one call consumes at most nr_ents, and what a caller keeps per
+        consumed request until it answers it is at most nr_ents. *)
+-    let rec ack_requests t fn =
++    let consume_requests t fn =
+       let req_prod = sring_req_prod t.sring in
+       let unanswered = dist req_prod t.rsp_prod_pvt in
+       if unanswered > t.sring.nr_ents then
+@@ -322,8 +322,20 @@ module Rpc = struct
+         let slot = slot t slot_id in
+         t.req_cons <- (t.req_cons + 1) land idx_mask;
+         fn slot;
+-      done;
++      done
++
++    let rec ack_requests t fn =
++      consume_requests t fn;
+       if check_for_requests t then ack_requests t fn
++
++    (* PATCH (qubes-mirage-firewall): take what the peer has posted, with
++       the same bounds, but leave req_event alone: a backend that banks
++       receive requests it does not need yet must not ask the frontend to
++       interrupt it for every refill. Only a consumer about to wait arms
++       the event, with [ack_requests]. Linux's netback does the same
++       (xenvif_rx_ring_slots_available sets req_event only when it lacks
++       slots). *)
++    let take_requests = consume_requests
+   end
+ end
+ 
+diff --git a/lib/ring.mli b/lib/ring.mli
+index 8610c00..08f1681 100644
+--- a/lib/ring.mli
++++ b/lib/ring.mli
+@@ -140,6 +140,12 @@ module Rpc : sig
+     (** [ack_requests t fn] applies [fn slot] to each [slot] containing
+         a new request. *)
+ 
++    val take_requests : ('a, 'b) t -> (Cstruct.t -> unit) -> unit
++    (** PATCH (qubes-mirage-firewall): [take_requests t fn] is
++        [ack_requests t fn] without re-arming req_event afterwards: the
++        frontend is not asked to notify us of further requests. Raises
++        [Ring_overflow] as [ack_requests] does. *)
++
+     val to_string : ('a, 'b) t -> string
+     (** [to_string backend] pretty-prints the ring metadata. *)
+   end
