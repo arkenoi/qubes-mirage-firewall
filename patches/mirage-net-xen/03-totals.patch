@@ -1,0 +1,140 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 94ff002..a8b5cb1 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -136,6 +136,42 @@ end
+ 
+ let h = Xen_os.Eventchn.init ()
+ 
++(* Totals over every device since boot, for a periodic log line: frames and
++   bytes each way and listen-loop wake-ups, frontends (an uplink) and
++   backends (clients) apart, and the notifications sent and grant copies
++   made. A few additions a frame. *)
++module Totals = struct
++  type side = {
++    mutable rx_frames : int;
++    mutable rx_bytes : int;
++    mutable tx_frames : int;
++    mutable tx_bytes : int;
++    mutable wakes : int;
++  }
++
++  let side () = { rx_frames = 0; rx_bytes = 0; tx_frames = 0; tx_bytes = 0; wakes = 0 }
++  let frontends = side ()
++  let backends = side ()
++  let notifications = ref 0
++  let grant_copies = ref 0
++end
++
++let notify evtchn =
++  incr Totals.notifications;
++  Xen_os.Eventchn.notify h evtchn
++
++let side t = match t.ending with Front _ -> Totals.frontends | Back _ -> Totals.backends
++
++let count_rx t bytes =
++  let s = side t in
++  s.Totals.rx_frames <- s.Totals.rx_frames + 1;
++  s.Totals.rx_bytes <- s.Totals.rx_bytes + bytes
++
++let count_tx t bytes =
++  let s = side t in
++  s.Totals.tx_frames <- s.Totals.tx_frames + 1;
++  s.Totals.tx_bytes <- s.Totals.tx_bytes + bytes
++
+ let frontend_allocate_ring ~domid =
+   let page = Io_page.get 1 in
+   let x = Io_page.to_cstruct page in
+@@ -334,6 +370,7 @@ module Unified_TX_Ops = struct
+                  table work. Both endpoints stay inside one page: the source is
+                  aligned and offset advances a page at a time. *)
+               let copied =
++                incr Totals.grant_copies;
+                 Xen_os.Xen.Import.copy_to
+                   ~src:src_page ~src_off:(data.Cstruct.off + offset)
+                   ~domid:t.peer_domid
+@@ -409,10 +446,10 @@ module Unified_TX_Ops = struct
+   let notify_if_needed t =
+     match t.ending with
+     | Front { tx_ring = _, client ; _ } -> (* Frontend *)
+-      Lwt_ring.Front.push client (fun () -> Xen_os.Eventchn.notify h t.evtchn)
++      Lwt_ring.Front.push client (fun () -> notify t.evtchn)
+     | Back { rx_ring ; _ } -> (* Backend *)
+       if Ring.Rpc.Back.push_responses_and_check_notify rx_ring then
+-        Xen_os.Eventchn.notify h t.evtchn
++        notify t.evtchn
+ 
+ end
+ 
+@@ -518,6 +555,7 @@ module Unified_RX_Ops = struct
+          page table work. It lands at the offset it had in the peer's page, so
+          the caller reads it exactly where it would have. *)
+       let copied =
++        incr Totals.grant_copies;
+         Xen_os.Xen.Import.copy_from ~domid:nf.t.peer_domid
+           ~gref:(Xen_os.Xen.Gntref.of_int32 frag.Assemble.gref)
+           ~src_off:frag.Assemble.offset ~dst:rx_scratch
+@@ -542,7 +580,7 @@ module Unified_RX_Ops = struct
+     | Front _ -> () (* post_receive pushes, it knows if anything was added (2.1.9, #124) *)
+     | Back { tx_ring ; _ } -> (* Backend pushes the TX responses it just wrote *)
+       if Ring.Rpc.Back.push_responses_and_check_notify tx_ring then
+-        Xen_os.Eventchn.notify h nf.t.evtchn
++        notify nf.t.evtchn
+ 
+   (* Frontend: hand the peer more pages to fill. Backend: bank the requests the
+      peer has posted, so a later write has grants to copy into. *)
+@@ -571,7 +609,7 @@ module Unified_RX_Ops = struct
+           RX.Request.(write {RX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gnt}) slot
+         ) grants;
+         if Ring.Rpc.Front.push_requests_and_check_notify ring then
+-          Xen_os.Eventchn.notify h nf.t.evtchn;
++          notify nf.t.evtchn;
+         Lwt.return_unit
+     | Back { rx_grants ; rx_ring ; _ } ->
+       (* backend_get_n_grefs drains the same way before it waits, so this only
+@@ -822,6 +860,7 @@ module Make(C: S.CONFIGURATION) = struct
+          >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
+       Unified_TX_Ops.notify_if_needed nf.t;
+       Stats.tx nf.t.stats (Int64.of_int total_size);
++      count_tx nf.t total_size;
+       Lwt.join (List.map snd fragments))
+ 
+   (* Whether a backend frame of [size] bytes can go out at once, without
+@@ -863,8 +902,9 @@ module Make(C: S.CONFIGURATION) = struct
+         let req = Lwt_dllist.take_l rx_grants in
+         let resp_size =
+           match
+-            Xen_os.Xen.Import.copy_to ~src:tx_scratch ~src_off:0 ~domid:nf.t.peer_domid
+-              ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len
++            (incr Totals.grant_copies;
++             Xen_os.Xen.Import.copy_to ~src:tx_scratch ~src_off:0 ~domid:nf.t.peer_domid
++              ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len)
+           with
+           | Ok () -> Ok len
+           | Error (`Msg m) ->
+@@ -876,6 +916,7 @@ module Make(C: S.CONFIGURATION) = struct
+                             size = resp_size; extras = [] } slot;
+         Unified_TX_Ops.notify_if_needed nf.t;
+         Stats.tx nf.t.stats (Int64.of_int len);
++        count_tx nf.t len;
+         ok_unit
+ 
+   let rec write nf ~size fillf =
+@@ -937,6 +978,7 @@ module Make(C: S.CONFIGURATION) = struct
+           Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+           >>= fun () ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
++          count_rx nf.t packet.Assemble.total_size;
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+@@ -960,7 +1002,9 @@ module Make(C: S.CONFIGURATION) = struct
+     Lwt.return (Ok ())
+ 
+   let listen nf ~header_size:_ callback =
++    let side = side nf.t in
+     let rec loop after =
++      side.Totals.wakes <- side.Totals.wakes + 1;
+       rx_poll nf callback >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;

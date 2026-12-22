@@ -26,6 +26,10 @@
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
   packet. It now runs at most one a second; packets in between get the last one's verdict
   (dropped if it did not free enough).
+* Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
+  and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
+  sent, grant copies, minor and major collections, NAT entries and packets dropped for want of
+  memory.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.
