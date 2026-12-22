@@ -9,6 +9,19 @@
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int -> front:t ->
     peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
+  val test_back_rings :
+    ?peer_takes_csum_blank:bool ->
+    domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int ->
+    tx_ring_ref:int32 -> rx_ring_ref:int32 -> event_channel:string -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
+  (** A backend for a frontend the test plays: its granted ring pages and
+      its event channel port. *)
+
+  val test_rx_write_raw : t -> (string * string) list -> bool
+  (** A backend writes one frame's receive slots as recorded (see
+      netif_tail.ml): the bytes of each slot, the id of a data slot set to
+      its request's, and each data slot's page bytes. Pushed once; false if
+      too few requests are posted. *)
+
   val test_takes_blank : no_csum_offload:bool -> ipv6_csum_offload:bool -> bool
   (** Whether a peer that wrote these features is sent blank checksums. *)
 

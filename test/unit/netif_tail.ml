@@ -31,6 +31,51 @@
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
                  get_rx_grants = (fun _t _n -> Lwt.return []) }
 
+  (* A backend for a frontend this test plays itself, which granted the
+     two ring pages and bound [event_channel]. *)
+  let test_back_rings ?(peer_takes_csum_blank = false) ~domid ~device_id ~frontend_mac ~mac ~mtu
+      ~tx_ring_ref ~rx_ring_ref ~event_channel ~peer_accepts_gso_v4 () =
+    let cleanup = Cleanup.create () in
+    create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu ~tx_ring_ref ~rx_ring_ref
+      ~event_channel ~peer_accepts_gso_v4 ~accepts_gso_v4:false ~peer_takes_csum_blank
+    >>= fun transport ->
+    Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
+                 get_rx_grants = (fun _t _n -> Lwt.return []) }
+
+  (* A backend writes one frame on the receive ring as recorded elsewhere:
+     [slots] in ring order, each the 8 bytes of a response or of a
+     descriptor as some backend wrote them, with the bytes a data slot's
+     response names in its page. Of a data slot only the id is changed,
+     to the id of the request it answers (the frontend chose it); a
+     descriptor (the slots after a data slot flagged extra_info, while
+     XEN_NETIF_EXTRA_FLAG_MORE says more follow) goes as it was, its
+     request spent. The bytes go into the request's page at the
+     response's offset. Pushed and notified once, when the frame is whole;
+     false, writing nothing, if fewer requests are posted than [slots]. *)
+  let test_rx_write_raw nf (slots : (string * string) list) =
+    match nf.t.ending with
+    | Front _ -> invalid_arg "test_rx_write_raw: a backend"
+    | Back { rx_grants ; rx_ring ; _ } ->
+      Ring.Rpc.Back.take_requests rx_ring (fun slot -> ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants));
+      if Lwt_dllist.length rx_grants < List.length slots then false
+      else begin
+        let u16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8) in
+        ignore (List.fold_left (fun extras (raw, data) ->
+            let req = Lwt_dllist.take_l rx_grants in
+            let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+            Cstruct.blit_from_string raw 0 slot 0 8;
+            if extras then u16 raw 0 land 0x100 <> 0 (* type, then flags: MORE *)
+            else begin
+              Cstruct.LE.set_uint16 slot 0 req.RX.Request.id;
+              (match Xen_os.Xen.table.(Int32.to_int req.RX.Request.gref) with
+               | Some page -> Cstruct.blit_from_string data 0 (Io_page.to_cstruct page) (u16 raw 2) (String.length data)
+               | None -> failwith "test_rx_write_raw: a request with no page granted");
+              u16 raw 4 land Flags.to_int Flags.extra_info <> 0
+            end) false slots);
+        if Ring.Rpc.Back.push_responses_and_check_notify rx_ring then Xen_os.Eventchn.notify h nf.t.evtchn;
+        true
+      end
+
   (* The shared page of the receive ring, as either end sees it (the
      backend maps the frontend's grant): req_prod at 0, req_event at 4. *)
   let test_rx_sring nf =
