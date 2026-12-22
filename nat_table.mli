@@ -2,10 +2,15 @@
 
 include Mirage_nat.S
 
+val seed_hash : int -> unit
+(** [seed_hash s] seeds the keys' hash with [s], which must be secret and
+    random (Mirage_crypto_rng's, at boot). Only the first call counts: the
+    tables made since would no longer find their entries otherwise. *)
+
 val empty : tcp_size:int -> udp_size:int -> icmp_size:int -> t
 (** [empty ~tcp_size ~udp_size ~icmp_size] is a fresh, empty table with the
     given limits on the number of entries (the least recently used are
-    evicted). *)
+    evicted). Raises [Invalid_argument] before [seed_hash]. *)
 
 val pp_summary : t Fmt.t
 
@@ -22,3 +27,6 @@ val sizes : t -> int * int * int
 
 val hash_ports : Ipaddr.V4.t * Ipaddr.V4.t * (int * int) -> int
 (** The TCP and UDP tables' hash, for the tests. *)
+
+val hash_id : Ipaddr.V4.t * Ipaddr.V4.t * int -> int
+(** The ICMP table's hash, for the tests. *)

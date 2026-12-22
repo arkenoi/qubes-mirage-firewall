@@ -13,25 +13,40 @@ module W (T : sig type t end) = struct type t = T.t let weight _ = 1 end
 
 let i32 x = Int32.to_int (Ipaddr.V4.to_int32 x) land 0xffff_ffff
 
+(* The keys' hash. Hashtbl picks a bucket from the hash's low bits, so
+   every field has to reach them, and no field may cancel another out:
+   each field is hashed in turn, with the hash so far as the seed, and the
+   first with a secret drawn at boot. Hashtbl.hash of one int holding two
+   fields is no such mix: on 64-bit, caml_hash folds the int's high half
+   into its low half with xor before mixing, so a key's hash depended only
+   on (address xor port) for each end, and a client connecting from one
+   source port to 203.0.x.y, port x*256+y, put all its flows into one
+   bucket. The secret keeps a client from predicting which keys share a
+   bucket under this hash (a fixed seed would not); it does nothing about
+   folding, which hashing each field apart does. *)
+let seed = ref 0
+let seeded = ref false
+
+let seed_hash s =
+  if not !seeded then begin
+    seed := s;
+    seeded := true
+  end
+
+let hash3 a b c = Hashtbl.seeded_hash (Hashtbl.seeded_hash (Hashtbl.seeded_hash !seed a) b) c
+
 module PortsH = struct
   type t = (Mirage_nat.port * Mirage_nat.port) channel
   let equal ((a1, b1, (c1, d1)) : t) ((a2, b2, (c2, d2)) : t) =
     c1 = c2 && d1 = d2 && Ipaddr.V4.compare a1 a2 = 0 && Ipaddr.V4.compare b1 b2 = 0
-  (* Hashtbl picks a bucket from the hash's low bits, so every field has to
-     reach them: Hashtbl.hash of an int is a full mix (MurmurHash3's
-     finaliser), here of an address with its port in one int each. Mixing
-     the fields with shifts and multiplications alone left the source port
-     out of the low bits, and a client's connections to one server all fell
-     into one bucket. *)
-  let hash ((a, b, (c, d)) : t) =
-    Hashtbl.hash (i32 a lor (c lsl 32)) lxor (Hashtbl.hash (i32 b lor (d lsl 32)) * 0x9e3779b1)
+  (* both ports, 16 bits each, in one 32-bit int: nothing to fold *)
+  let hash ((a, b, (c, d)) : t) = hash3 (i32 a) (i32 b) ((c lsl 16) lor d)
 end
 module IdH = struct
   type t = Cstruct.uint16 channel
   let equal ((a1, b1, c1) : t) ((a2, b2, c2) : t) =
     c1 = c2 && Ipaddr.V4.compare a1 a2 = 0 && Ipaddr.V4.compare b1 b2 = 0
-  let hash ((a, b, c) : t) =
-    Hashtbl.hash (i32 a lor (c lsl 32)) lxor (Hashtbl.hash (i32 b) * 0x9e3779b1)
+  let hash ((a, b, c) : t) = hash3 (i32 a) (i32 b) c
 end
 
 module Port_cache = Lru.M.Make (PortsH) (W (PortsH))
@@ -92,6 +107,7 @@ module Storage = struct
     Mirage_nat.{ tcp; udp; icmp }
 
   let empty ~tcp_size ~udp_size ~icmp_size =
+    if not !seeded then invalid_arg "Nat_table.empty: no seed_hash yet";
     { tcp_size; udp_size; icmp_size; tcp = Port_cache.create tcp_size;
       udp = Port_cache.create udp_size; icmp = Id_cache.create icmp_size }
 
@@ -111,6 +127,7 @@ let lookup_tcp t ch = Storage.TCP.lookup t ch
 
 (* the keys' hashes, for the tests *)
 let hash_ports = PortsH.hash
+let hash_id = IdH.hash
 
 (* entries, for the log *)
 let sizes t = Storage.(Port_cache.size t.tcp, Port_cache.size t.udp, Id_cache.size t.icmp)

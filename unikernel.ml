@@ -63,6 +63,10 @@ let start () =
       f "QubesDB and qrexec agents connected in %.3f s" startup_time);
 
   (* Set up networking *)
+  (* A secret seed for the NAT table's hash, before the first table; main.ml
+     has initialised Mirage_crypto_rng by now. *)
+  Nat_table.seed_hash
+    (Int64.to_int (String.get_int64_le (Mirage_crypto_rng.generate 8) 0));
   let nat = My_nat.create ~max_entries:(nat_table_size ()) in
 
   let netvm_ip = Ipaddr.V4.of_string_exn (ipv4_gw ()) in

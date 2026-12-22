@@ -236,6 +236,7 @@ let () =
   (* the firewall, as unikernel.ml and Dispatcher build it *)
   let config = { Dao.from_cmdline = true; netvm_ip; our_ip = fw_ip; dns = ip "10.139.1.1"; dns2 = ip "10.139.1.2" } in
   let clients = poll (Client_eth.create config) in
+  Nat_table.seed_hash 0x2545f491;
   let nat = My_nat.create ~max_entries:5000 in
   let eth_fu = poll (Eth.connect fu) in
   let interface = new Dispatcher.netvm_iface eth_fu fu (Lwt.return mac_nvb) ~my_ip:fw_ip ~other_ip:netvm_ip in
