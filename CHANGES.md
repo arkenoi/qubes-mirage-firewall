@@ -15,6 +15,8 @@
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
   CWR/ECE and the urgent pointer still cleared, both checksums recomputed in full); anything
   unusual still takes the slow path.
+* Netback: write a frame that fits one page, when the client has posted a receive request for
+  it, without going through Lwt (the mutex, the fragment list, the joins).
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

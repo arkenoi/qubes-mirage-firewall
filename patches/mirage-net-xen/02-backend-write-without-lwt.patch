@@ -1,0 +1,68 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index b010deb..94ff002 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -824,8 +824,63 @@ module Make(C: S.CONFIGURATION) = struct
+       Stats.tx nf.t.stats (Int64.of_int total_size);
+       Lwt.join (List.map snd fragments))
+ 
++  (* Whether a backend frame of [size] bytes can go out at once, without
++     Lwt: it fits in one page, needs no GSO descriptor, nobody else is
++     writing, and the client has posted a receive request for it (taken
++     from the ring if need be). *)
++  let backend_can_write_now nf ~size =
++    match nf.t.ending with
++    | Front _ -> false
++    | Back { rx_grants ; rx_ring ; _ } ->
++      not nf.t.closed && size <= Io_page.page_size
++      && not (Lwt_mutex.is_locked nf.t.tx_mutex)
++      && not (may_aggregate nf.t && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size)
++      && (Lwt_dllist.is_empty rx_grants = false
++          || (match
++                Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
++                    ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants))
++              with
++              | () -> not (Lwt_dllist.is_empty rx_grants)
++              | exception Ring.Ring_overflow _ -> false (* write_locked reports it *)))
++
++  let ok_unit = Lwt.return (Ok ())
++
++  (* The same steps as write_locked and fragment_data take for such a
++     frame, in the same order: clear the scratch, fillf, take the request,
++     copy, respond, push, count. It is where every forwarded frame of the
++     download direction goes, and the Lwt machinery around write_locked
++     (the mutex, the fragment list, the joins) cost more than the copy. *)
++  let backend_write_now nf ~size fillf =
++    match nf.t.ending with
++    | Front _ -> assert false
++    | Back { rx_grants ; rx_ring ; tx_scratch ; _ } ->
++      let cs = Cstruct.sub (Io_page.to_cstruct tx_scratch) 0 size in
++      Cstruct.memset cs 0;
++      match fillf cs with
++      | exception ex -> Lwt.fail ex
++      | len when len > size -> Lwt.fail (Failure "length exceeds total size")
++      | len ->
++        let req = Lwt_dllist.take_l rx_grants in
++        let resp_size =
++          match
++            Xen_os.Xen.Import.copy_to ~src:tx_scratch ~src_off:0 ~domid:nf.t.peer_domid
++              ~gref:(Xen_os.Xen.Gntref.of_int32 req.RX.Request.gref) ~dst_off:0 ~len
++          with
++          | Ok () -> Ok len
++          | Error (`Msg m) ->
++            Log.err (fun f -> f "[Backend-TX] grant copy failed for id %d: %s" req.RX.Request.id m);
++            Error netif_rsp_error
++        in
++        let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
++        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags = Flags.empty;
++                            size = resp_size; extras = [] } slot;
++        Unified_TX_Ops.notify_if_needed nf.t;
++        Stats.tx nf.t.stats (Int64.of_int len);
++        ok_unit
++
+   let rec write nf ~size fillf =
+     match nf.t.ending with
++    | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~size fillf
+     | Back _ ->
+       (* The backend has already answered its peer by the time write_locked
+          returns, so there is nothing to wait for. *)
