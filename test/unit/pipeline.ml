@@ -581,9 +581,10 @@ let () =
         (* a Linux netvm's GRO frames come blank, a mirage netvm's full *)
         let c = if !arg_blank && Random.bool () then c_blank else c_none in
         (* the netvm's segment size, which the client's descriptor carries
-           on (not above what its link takes: 1448 with these options) *)
-        let g = [| 0; 536; 1000; 1448; 9000 |].(Random.int 5) in
-        Queue.push (as_sent c f, c, (if g > 0 && g < 1448 then g else 1448)) sent; nv_write ~csum:c ~gso_size:g f in
+           on (not above what its link takes: 1448 with these options, and
+           not below 536: a smaller one gives the link's own) *)
+        let g = [| 0; 1; 87; 535; 536; 1000; 1448; 9000 |].(Random.int 8) in
+        Queue.push (as_sent c f, c, (if g >= 536 && g < 1448 then g else 1448)) sent; nv_write ~csum:c ~gso_size:g f in
       drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
       let bad = ref 0 and flag_bad = ref 0 and gso_bad = ref 0 in
       Queue.iter (fun (f, c, g) ->
@@ -598,7 +599,7 @@ let () =
       check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ, %d wrong flags"
                (Queue.length sent) !bad !flag_bad)
         (!bad = 0 && !flag_bad = 0 && !blank_at_wrong_peer = 0 && Queue.is_empty cl_got);
-      check (Printf.sprintf "GSO frames for a client with GSO: the netvm's segment size passed on, capped by the link (%d wrong)" !gso_bad)
+      check (Printf.sprintf "GSO frames for a client with GSO: the netvm's segment size passed on, between 536 and the link's (%d wrong)" !gso_bad)
         (!gso_bad = 0)
     end;
     (* 5. aggregated frames from the netvm, for a client that takes no GSO
