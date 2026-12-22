@@ -19,25 +19,25 @@
     in
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create (); get_rx_grants }
 
-  let test_back ?(peer_takes_csum_blank = false) ~domid ~device_id ~frontend_mac ~mac ~mtu ~front
-      ~peer_accepts_gso_v4 () =
+  let test_back ?(peer_takes_csum_blank = false) ?(accepts_gso_v4 = false) ~domid ~device_id ~frontend_mac
+      ~mac ~mtu ~front ~peer_accepts_gso_v4 () =
     let cleanup = Cleanup.create () in
     create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
       ~tx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.tx_gnt)
       ~rx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.rx_gnt)
       ~event_channel:(string_of_int (Xen_os.Eventchn.to_int front.t.evtchn))
-      ~peer_accepts_gso_v4 ~accepts_gso_v4:false ~peer_takes_csum_blank
+      ~peer_accepts_gso_v4 ~accepts_gso_v4 ~peer_takes_csum_blank
     >>= fun transport ->
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
                  get_rx_grants = (fun _t _n -> Lwt.return []) }
 
   (* A backend for a frontend this test plays itself, which granted the
      two ring pages and bound [event_channel]. *)
-  let test_back_rings ?(peer_takes_csum_blank = false) ~domid ~device_id ~frontend_mac ~mac ~mtu
-      ~tx_ring_ref ~rx_ring_ref ~event_channel ~peer_accepts_gso_v4 () =
+  let test_back_rings ?(peer_takes_csum_blank = false) ?(accepts_gso_v4 = false) ~domid ~device_id
+      ~frontend_mac ~mac ~mtu ~tx_ring_ref ~rx_ring_ref ~event_channel ~peer_accepts_gso_v4 () =
     let cleanup = Cleanup.create () in
     create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu ~tx_ring_ref ~rx_ring_ref
-      ~event_channel ~peer_accepts_gso_v4 ~accepts_gso_v4:false ~peer_takes_csum_blank
+      ~event_channel ~peer_accepts_gso_v4 ~accepts_gso_v4 ~peer_takes_csum_blank
     >>= fun transport ->
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
                  get_rx_grants = (fun _t _n -> Lwt.return []) }

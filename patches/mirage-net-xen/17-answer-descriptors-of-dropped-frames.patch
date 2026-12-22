@@ -1,0 +1,236 @@
+diff --git a/lib/assemble.ml b/lib/assemble.ml
+index 51c5fb6..3e9bee3 100644
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -43,9 +43,16 @@ type packet = {
+   gso_size: int;
+ }
+ 
+-(* [Error frags] reports the fragments of a packet that could not be assembled,
+-   so the caller can release their pages and grants rather than leak them. *)
+-type assembled = (packet, fragment list) result
++(* PATCH (qubes-mirage-firewall): [Error d] reports what a packet that could
++   not be assembled took from the ring, so the caller can release the pages
++   and grants of its fragments and give back the slots of its descriptors,
++   rather than leak them. *)
++type dropped = {
++  dropped_fragments: fragment list;
++  dropped_extra_ids: int list; (* as [packet.extra_ids] *)
++}
++
++type assembled = (packet, dropped) result
+ 
+ (* The rings differ in the first message only. A transmit request announces the
+    whole packet, since the sender knows it; a receive response cannot, being
+@@ -181,6 +188,15 @@ module Make_Reader(C : CHANNEL) = struct
+   let fragment_of_msg msg =
+     { id = C.id msg; offset = C.offset msg; size = 0; gref = C.gref msg }
+ 
++  (* PATCH (qubes-mirage-firewall): the slots of the descriptors that came
++     with a message, wherever in a packet it stands. *)
++  let extra_ids_of_msg msg =
++    List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) (C.extras msg)
++
++  let dropped msgs =
++    Error { dropped_fragments = List.map fragment_of_msg msgs;
++            dropped_extra_ids = List.concat_map extra_ids_of_msg msgs }
++
+   let rec group_into_packets = function
+     | [] -> []
+     | msg :: rest ->
+@@ -192,7 +208,7 @@ module Make_Reader(C : CHANNEL) = struct
+               (* Nothing left to resynchronise on: report what we hold and stop. *)
+               Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+                 C.name (1 + List.length frags));
+-              [ Error (List.map fragment_of_msg (msg :: frags)) ]
++              [ dropped (msg :: frags) ]
+         end else
+           make_packet msg [] :: group_into_packets rest
+ 
+@@ -216,13 +232,9 @@ module Make_Reader(C : CHANNEL) = struct
+         C.name
+         (List.length es + if Result.is_error declared_size then 1 else 0)
+         (List.length rest_sizes + 1));
+-      Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
++      dropped (first_msg :: continuation_msgs)
+     | Ok declared_size, (rest_sizes, []) ->
+-      let extra_ids =
+-        List.mapi
+-          (fun k _ -> (C.id first_msg + k + 1) land 0xffff)
+-          (C.extras first_msg)
+-      in
++      let extra_ids = List.concat_map extra_ids_of_msg (first_msg :: continuation_msgs) in
+       let total_size, first_fragment_size =
+         C.compute_sizes_read ~declared_size ~rest_sizes in
+       (* The TX subtraction goes negative if the peer announces sizes that do
+@@ -230,7 +242,7 @@ module Make_Reader(C : CHANNEL) = struct
+       if total_size < 0 || first_fragment_size < 0 then begin
+         Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+           C.name total_size first_fragment_size);
+-        Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
++        dropped (first_msg :: continuation_msgs)
+       end else
+         let first_fragment = {
+           id = C.id first_msg;
+diff --git a/lib/assemble.mli b/lib/assemble.mli
+index 97b6b1e..7526e23 100644
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -46,9 +46,16 @@ type packet = {
+           that came with the first message, or 0. *)
+ }
+ 
+-type assembled = (packet, fragment list) result
+-(** [Error frags] reports the fragments of a packet that could not be assembled,
+-    so the caller can release their pages and grants rather than leak them.
++type dropped = {
++  dropped_fragments: fragment list;
++  dropped_extra_ids: int list;
++      (** Ring ids of the descriptors' slots, as [extra_ids] of a packet. *)
++}
++
++type assembled = (packet, dropped) result
++(** [Error dropped] reports every slot of a packet that could not be
++    assembled, so the caller can release the pages and grants of its
++    fragments, and what its descriptors' slots cost, rather than leak them.
+     Reading never raises on peer-controlled data. *)
+ 
+ module type IO = sig
+diff --git a/lib/netif.ml b/lib/netif.ml
+index eebe85f..9a0201a 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -779,6 +779,25 @@ module Unified_RX_Ops = struct
+           { TX.Response.id = 0; status = TX.Response.NULL } slot) ids ;
+       Lwt.return_unit
+ 
++  (* PATCH (qubes-mirage-firewall): the backend's answers to a client's
++     transmit slots: a request's by its id, a descriptor's with NULL. *)
++  let answer tx_ring id status =
++    let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
++    TX.Response.write { TX.Response.id = id; status } slot
++
++  let rec answer_extras tx_ring = function
++    | [] -> ()
++    | _id :: ids -> answer tx_ring 0 TX.Response.NULL; answer_extras tx_ring ids
++
++  (* A packet dropped before any copy, in the order of its slots. *)
++  let refuse tx_ring frags extra_ids =
++    match frags with
++    | [] -> answer_extras tx_ring extra_ids
++    | first :: rest ->
++      answer tx_ring first.Assemble.id TX.Response.ERROR;
++      answer_extras tx_ring extra_ids;
++      List.iter (fun frag -> answer tx_ring frag.Assemble.id TX.Response.ERROR) rest
++
+   (* [read] is handed the page the fragment sits in and must take what it needs
+      before this returns, since the page goes back to the pool or the mapping is
+      torn down straight after. That is what keeps the fragment from having to be
+@@ -1291,18 +1310,19 @@ module Make(C: S.CONFIGURATION) = struct
+      its own copy's status, a packet delivered only if all of its copies
+      were made, then the chunk's packets handed up in order. A packet of
+      more fragments than that is dropped, every fragment answered with an
+-     error (Linux's netback takes at most 18 slots). *)
++     error (Linux's netback takes at most 18 slots). A descriptor's slot is
++     answered with NULL whatever becomes of its packet: the peer has the
++     slot back only once a response has passed it. *)
+   let backend_rx nf tx_ring packets callback =
+-    let nfrags = function Ok p -> List.length p.Assemble.fragments | Error fs -> List.length fs in
++    let nfrags = function
++      | Ok p -> List.length p.Assemble.fragments
++      | Error d -> List.length d.Assemble.dropped_fragments
++    in
+     (* the chunk to copy next, and what is left *)
+     let rec take room acc = function
+       | p :: rest when nfrags p <= room || acc = [] -> take (room - nfrags p) (p :: acc) rest
+       | rest -> (List.rev acc, rest)
+     in
+-    let answer frag status =
+-      let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
+-      TX.Response.write { TX.Response.id = frag.Assemble.id; status } slot
+-    in
+     let copy_chunk chunk =
+       check_open nf.t;
+       let total = List.fold_left (fun n p -> n + nfrags p) 0 chunk in
+@@ -1325,20 +1345,20 @@ module Make(C: S.CONFIGURATION) = struct
+               in
+               Ok (packet, ops)
+             | Ok packet -> Error (`Too_many packet)
+-            | Error frags -> Error (`Unassembled frags)) chunk
++            | Error dropped -> Error (`Unassembled dropped)) chunk
+       in
+       Copies.run ();
+       let ready =
+         List.filter_map (function
+-            | Error (`Unassembled frags) ->
++            | Error (`Unassembled { Assemble.dropped_fragments = frags; dropped_extra_ids }) ->
+               Log.warn (fun f -> f "[Backend-RX] Dropping unassembled packet (%d fragments)"
+                 (List.length frags));
+-              List.iter (fun frag -> answer frag TX.Response.ERROR) frags;
++              Unified_RX_Ops.refuse tx_ring frags dropped_extra_ids;
+               None
+             | Error (`Too_many packet) ->
+               Log.warn (fun f -> f "[Backend-RX] Dropping a packet of %d fragments"
+                 (List.length packet.Assemble.fragments));
+-              List.iter (fun frag -> answer frag TX.Response.ERROR) packet.Assemble.fragments;
++              Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
+               None
+             | Ok (packet, ops) ->
+               let ok = ref true in
+@@ -1350,11 +1370,9 @@ module Make(C: S.CONFIGURATION) = struct
+                       frag.Assemble.id st)
+                   end;
+                   (* answered either way, so the peer can reuse the block *)
+-                  answer frag (if st = 0 then TX.Response.OKAY else TX.Response.ERROR)) ops;
+-              List.iter (fun _id ->
+-                  let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
+-                  TX.Response.write { TX.Response.id = 0; status = TX.Response.NULL } slot)
+-                packet.Assemble.extra_ids;
++                  Unified_RX_Ops.answer tx_ring frag.Assemble.id
++                    (if st = 0 then TX.Response.OKAY else TX.Response.ERROR)) ops;
++              Unified_RX_Ops.answer_extras tx_ring packet.Assemble.extra_ids;
+               if not !ok then None
+               else begin
+                 (* bound: a transmit request's 16-bit size, one packet at a
+@@ -1439,6 +1457,17 @@ module Make(C: S.CONFIGURATION) = struct
+           end
+         end)
+ 
++  (* PATCH (qubes-mirage-firewall): a frame that cannot be put together
++     (a fragment past its page) gives back the page behind its descriptor's
++     slot too. *)
++  let assemble_or_release nf packet =
++    let assemble () = assemble_packet packet (Unified_RX_Ops.with_page nf) in
++    match packet.Assemble.extra_ids with
++    | [] -> assemble ()
++    | ids ->
++      Lwt.catch assemble (fun ex ->
++          Unified_RX_Ops.release_extra_slots nf ids >>= fun () -> Lwt.fail ex)
++
+   let rx_poll ?(in_place_ok = false) nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+@@ -1457,16 +1486,20 @@ module Make(C: S.CONFIGURATION) = struct
+       | Ok ({ Assemble.fragments = [ frag ]; extra_ids = []; _ } as packet) when in_place_ok ->
+         check_open nf.t;
+         in_place nf packet frag callback
+-      | Error frags ->
++      | Error { Assemble.dropped_fragments = frags; dropped_extra_ids } ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+         (* end_access, there and below, waits while the backend still has
+            a page mapped: the drain is left for any wait, not only the
+            callback's *)
+-        Copies.around (Unified_RX_Ops.discard_fragments nf frags)
++        Copies.around (
++          Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
++          (* the page behind each descriptor's slot, as for a packet that
++             is handed up *)
++          Unified_RX_Ops.release_extra_slots nf dropped_extra_ids)
+       | Ok packet ->
+         Copies.around @@ Lwt.catch (fun () ->
+-          assemble_packet packet (Unified_RX_Ops.with_page nf) >>= fun data ->
++          assemble_or_release nf packet >>= fun data ->
+           Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+           >>= fun () ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);

@@ -50,6 +50,10 @@
   (NETIF_RSP_ERROR) was a 65535-byte fragment whose copy raised; that, or any fragment running
   past its page, left the fragment's page and grant, and those of the rest of the frame, out of
   the ring for good. Such a frame is now dropped and every page goes back (patch 11).
+* An aggregated frame that is dropped gives back its descriptor's slot too: the page behind it
+  on the uplink's receive ring, where some 250 frames with an error response or a piece past its
+  page stopped the uplink, and a client's transmit slot, once clients may send such frames
+  (patch 17).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is

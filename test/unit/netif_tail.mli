@@ -5,12 +5,12 @@
     vif_id:int -> backend_id:int -> mac:Macaddr.t -> mtu:int -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
   val test_back :
-    ?peer_takes_csum_blank:bool ->
+    ?peer_takes_csum_blank:bool -> ?accepts_gso_v4:bool ->
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int -> front:t ->
     peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
   val test_back_rings :
-    ?peer_takes_csum_blank:bool ->
+    ?peer_takes_csum_blank:bool -> ?accepts_gso_v4:bool ->
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int ->
     tx_ring_ref:int32 -> rx_ring_ref:int32 -> event_channel:string -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
   (** A backend for a frontend the test plays: its granted ring pages and
