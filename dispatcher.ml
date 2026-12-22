@@ -56,6 +56,15 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
   client_link =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
   let failures = limited () in
+  (* made once: a handler that refers to [failures] would otherwise be a
+     closure allocated for every frame *)
+  let uncaught ex =
+    (* usually Netback_shutdown, because the client disconnected *)
+    send_failed failures (fun f ->
+        Fmt.pf f "uncaught exception trying to send to client: @[%s@]"
+          (Printexc.to_string ex));
+    Lwt.return_unit
+  in
   object
     val mutable rules = []
     method get_rules = rules
@@ -72,17 +81,19 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
         (fun () ->
           write_frame eth netif ~failures ~where:"error trying to send to client"
             ~dst:client_mac ~proto ?size fillfn)
-        (fun ex ->
-          send_failed failures (fun f ->
-              Fmt.pf f "uncaught exception trying to send to client: @[%s@]"
-                (Printexc.to_string ex));
-          Lwt.return_unit)
+        uncaught
 
     method log_header = log_header
   end
 
 class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
   let failures = limited () in
+  let uncaught ex =
+    send_failed failures (fun f ->
+        Fmt.pf f "uncaught exception trying to send to uplink: @[%s@]"
+          (Printexc.to_string ex));
+    Lwt.return_unit
+  in
   object
     method my_mac = Eth.mac eth
     method max_frame_size = Netif.max_frame_size netif
@@ -96,11 +107,7 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
           mac >>= fun dst ->
           write_frame eth netif ~failures ~where:"Write to uplink" ~dst
             ~proto:ethertype ?size fillfn)
-        (fun ex ->
-          send_failed failures (fun f ->
-              Fmt.pf f "uncaught exception trying to send to uplink: @[%s@]"
-                (Printexc.to_string ex));
-          Lwt.return_unit)
+        uncaught
   end
 
 type uplink = {
