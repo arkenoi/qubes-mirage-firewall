@@ -54,6 +54,12 @@
   on the uplink's receive ring, where some 250 frames with an error response or a piece past its
   page stopped the uplink, and a client's transmit slot, once clients may send such frames
   (patch 17).
+* The netback can take aggregated (GSO) TCP frames from a client, up to 65,535 bytes in one
+  frame, when its caller asks for them (make_backend ~accept_gso; nothing does yet): it then
+  writes feature-gso-tcpv4 = 1 and holds the client's transmit ring to what Linux's netback
+  takes (19 requests a frame, no piece past its page, a TCP over IPv4 descriptor with a
+  segment size), dropping a frame that is not so and answering its every slot, where Linux
+  disables the device for some of them (patch 18).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
