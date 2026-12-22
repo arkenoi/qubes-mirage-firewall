@@ -1,0 +1,20 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index e4aa999..3a14da5 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1465,7 +1465,14 @@ module Make(C: S.CONFIGURATION) = struct
+       (* the drain: frames it writes to backends wait in Copies' batch
+          until it ends (or waits) *)
+       Copies.enter ();
+-      Lwt.finalize (fun () -> rx_poll ~in_place_ok:in_place nf callback) (fun () -> Copies.leave (); Lwt.return_unit)
++      (match rx_poll ~in_place_ok:in_place nf callback with
++       | exception ex -> Copies.leave (); Lwt.fail ex
++       | p ->
++         (* allocation free unless a callback waited (Copies.around has
++            left the drain then, and comes back to it before p resolves) *)
++         if Lwt.is_sleeping p then
++           Lwt.finalize (fun () -> p) (fun () -> Copies.leave (); Lwt.return_unit)
++         else (Copies.leave (); p))
+       >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;

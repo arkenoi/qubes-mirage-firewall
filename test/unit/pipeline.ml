@@ -421,6 +421,12 @@ let () =
     check "counts: firewall notifies at most 3 per data frame" (per fw.St.notify <= 3.0);
     check "counts: firewall wakes at most 2 per data frame" (per deliveries.(dom_fw) <= 2.0);
     check "counts: the netvm is woken at most 1.5 times per data frame" (per deliveries.(dom_nv) <= 1.5);
+    (* what the firewall allocates for a data frame and half an ACK, one
+       frame a wake-up: deterministic for a given compiler; 1525 words at
+       the start of this work, 1564 with a Lwt.finalize per drain *)
+    let words = mw.(dom_fw) /. float frames in
+    check (Printf.sprintf "allocation: %.0f words per data frame at one frame a wake-up (at most 1400)" words)
+      (words <= 1400.);
     arg_ack_every := 0;
     Queue.clear nv_got; Queue.clear cl_got;
     (* 3. reference model, download: random lengths and payloads, odd
