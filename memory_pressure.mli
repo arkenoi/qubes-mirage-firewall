@@ -10,3 +10,22 @@ val status : unit -> [ `Ok | `Memory_critical ]
     extra space to run finalisers). Returns [`Memory_critical] if memory is
     still low - caller should take action to reduce memory use. After GC,
     updates meminfo in XenStore. *)
+
+val check_packet : unit -> [ `Ok | `Memory_critical ]
+(** The check for each forwarded packet: [`Memory_critical] (drop it) when
+    less than 20% of the heap is free and a full collection did not free
+    more. The collection runs at most once a second; in between, a packet
+    gets the verdict of the last one. *)
+
+val critical_drops : int ref
+(** Packets [check_packet] condemned. *)
+
+val checker :
+  fraction:int ->
+  interval:int64 ->
+  now:(unit -> int64) ->
+  stat:(unit -> Xen_os.Memory.stat) ->
+  collect:(unit -> unit) ->
+  unit ->
+  [ `Ok | `Memory_critical ]
+(** [check_packet] with its parameters, for the tests. *)
