@@ -11,6 +11,10 @@
 * NAT table: keep it in a hash table with an LRU list (Lru.M) instead of mirage-nat's
   functional priority search queue, whose lookup compared tuples with Stdlib.compare and whose
   promote copied a path of the tree for every packet. Same entries kept and evicted.
+* Forward an established TCP flow's segments without parsing them into packet records and
+  marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
+  CWR/ECE and the urgent pointer still cleared, both checksums recomputed in full); anything
+  unusual still takes the slow path.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.
