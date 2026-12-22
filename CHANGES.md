@@ -33,8 +33,8 @@
   checksum flags and takes them on write (patches/mirage-net-xen/09).
 * Grant copies in batches, one GNTTABOP_copy hypercall for many, as Linux's netback makes
   them (mirage-xen's Import.Batch, patches/mirage-xen/01; patches/mirage-net-xen/10): the
-  frames a drain of the uplink writes to clients wait in a batch, each from a page of its own,
-  until the drain ends or is about to wait; the pages of a large frame go together; and a
+  frames a drain of the uplink writes to clients wait in a batch, each from a page of its own
+  (16 at most), until the drain ends or is about to wait; the pages of a large frame go together; and a
   client's frames are copied in a chunk before they are handed up. A response for a copy still
   to run is written at once and corrected to an error if the copy fails, before anything is
   pushed, so exactly the frames whose copies failed are refused, as before (a client's frame
