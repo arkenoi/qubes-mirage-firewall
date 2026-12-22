@@ -24,12 +24,21 @@
     (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.mli)
     (cat netif_tail.mli)))))
 
+; mirage-net-xen's check of the mtu a peer wrote; the rest of its
+; xenstore.ml needs a xenstore, which is not simulated
+(rule
+ (target net_xenstore.ml)
+ (deps ../duniverse/mirage-net-xen/lib/xenstore.ml)
+ (action
+  (with-stdout-to %{target}
+   (run sed -n "/^let mtu_of_string/,/^$/p" ../duniverse/mirage-net-xen/lib/xenstore.ml))))
+
 (library
  (name netif_sim)
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
  (flags (:standard -w -a))
- (modules xen_os s stats flags rX tX features extra shared_page_pool assemble netif)
+ (modules xen_os s stats flags rX tX features extra shared_page_pool assemble netif net_xenstore)
  (libraries cstruct io-page lwt lwt-dllist logs fmt macaddr mirage-net
    shared-memory-ring shared-memory-ring-lwt))
 
