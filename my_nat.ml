@@ -7,7 +7,7 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 type action = [ `NAT | `Redirect of Mirage_nat.endpoint ]
 
-module Nat = Mirage_nat_lru
+module Nat = Nat_table
 
 module S = Set.Make (struct
   type t = int
@@ -84,3 +84,6 @@ let add_nat_rule_and_translate t ~xl_host action packet =
       Log.debug (fun f -> f "Updated NAT table: %a" Nat.pp_summary t.table);
       Option.to_result ~none:"No NAT entry, even after adding one!"
         (translate t packet)
+
+let lookup_tcp t ch = Nat.lookup_tcp t.table ch
+let sizes t = Nat.sizes t.table

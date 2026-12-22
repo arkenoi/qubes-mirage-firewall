@@ -25,8 +25,8 @@
    shared-memory-ring shared-memory-ring-lwt))
 
 ; the firewall's own modules
-(copy_files# ../{cleanup,client_eth,dispatcher,fw_utils,my_nat,packet,rules}.ml)
-(copy_files# ../{cleanup,client_eth,my_nat,packet}.mli)
+(copy_files# ../{cleanup,client_eth,dispatcher,fw_utils,my_nat,nat_table,packet,rules}.ml)
+(copy_files# ../{cleanup,client_eth,my_nat,nat_table,packet}.mli)
 (copy_files# stubs/qubes.ml)
 
 (rule
@@ -43,15 +43,15 @@
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
  (flags (:standard -w -a))
- (modules qubes dao xenstore cleanup client_eth dispatcher fw_utils my_nat packet rules)
- (libraries netif_sim mirage-nat pf-qubes tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4
+ (modules qubes dao xenstore cleanup client_eth dispatcher fw_utils my_nat nat_table packet rules)
+ (libraries netif_sim mirage-nat lru pf-qubes tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4
    tcpip.checksum arp.mirage ethernet lwt logs fmt ipaddr macaddr cstruct duration domain-name
    mirage-mtime mirage-sleep xenstore))
 
 (executables
- (names pipeline ring_test)
+ (names pipeline ring_test nat_test)
  (enabled_if (= %{context_name} "default"))
- (modules pipeline ring_test)
+ (modules pipeline ring_test nat_test)
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim mtime.clock.os logs.fmt ohex))
 
@@ -61,4 +61,5 @@
  (action
   (progn
    (run ./ring_test.exe)
+   (run ./nat_test.exe)
    (run ./pipeline.exe -test))))

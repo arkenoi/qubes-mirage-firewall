@@ -24,3 +24,13 @@ val add_nat_rule_and_translate :
   action ->
   Nat_packet.t ->
   (Nat_packet.t, string) result
+
+val lookup_tcp :
+  t ->
+  Ipaddr.V4.t * Ipaddr.V4.t * (int * int) ->
+  (Ipaddr.V4.t * Ipaddr.V4.t * (int * int)) option
+(** [lookup_tcp t (src, dst, (src_port, dst_port))] is the NAT translation for
+    a TCP packet on that channel, if any (see [Nat_table.lookup_tcp]). *)
+
+val sizes : t -> int * int * int
+(** Entries in the TCP, UDP and ICMP tables. *)
