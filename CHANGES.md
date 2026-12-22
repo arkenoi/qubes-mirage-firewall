@@ -1,31 +1,38 @@
 ## unreleased
 
 * Library patches are carried in patches/ and applied to the fetched sources by
-  scripts/patch-libs.sh (make unikernel runs it); test/unit/run.sh runs the packet path's
-  unit tests against a configured build tree.
+  scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz); test/unit/run.sh runs the
+  packet path's unit tests against a configured build tree.
 * Rings: count the shared indices modulo 2^32 (a ring stopped, looping, after 2^32 slots),
   notify the peer only when something was pushed (each wake-up sent the netvm or the client a
   notification for nothing, and woke it), and arm a backend's req_event only when it is about
-  to wait for receive requests (every refill by the client woke the firewall). A peer that
-  breaks the ring protocol closes that device instead of looping.
+  to wait for receive requests (every refill by the client woke the firewall). The uplink's
+  refill also notifies a netvm that took the new requests and re-armed before we looked (a
+  mirage netvm's writer waiting for them was never woken). A client that breaks the ring
+  protocol has its device closed and torn down, and the vif served again, instead of looping;
+  failed sends to a link are logged at most once a minute.
 * NAT table: keep it in a hash table with an LRU list (Lru.M) instead of mirage-nat's
   functional priority search queue, whose lookup compared tuples with Stdlib.compare and whose
-  promote copied a path of the tree for every packet. Same entries kept and evicted.
+  promote copied a path of the tree for every packet. Same entries kept and evicted. Each key
+  field is hashed apart from a secret seed drawn at boot, so that a client cannot put its flows
+  into one bucket.
 * Forward an established TCP flow's segments without parsing them into packet records and
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
   CWR/ECE and the urgent pointer still cleared, both checksums recomputed in full); anything
-  unusual still takes the slow path.
+  unusual still takes the slow path, which also drops what it cannot parse (an MSS below 88).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
   cut into segments for it; it was dropped with a warning for each one, and a header-only
   frame went to the client in its place. Other packets too big for don't-fragment are still
-  dropped, with the warning limited to one a minute.
+  dropped, with the warning limited to one a minute. An MTU a client sets outside 576..65535
+  is taken as 1500, and nothing is cut for a link below 576 bytes.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
   packet. It now runs at most one a second; packets in between get the last one's verdict
-  (dropped if it did not free enough).
+  (dropped if it did not free enough), a verdict to forward only while more than 10% is free
+  (below that, another collection, at most one every 10 ms).
 * Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
   and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
   sent, grant copies, minor and major collections, NAT entries and packets dropped for want of
