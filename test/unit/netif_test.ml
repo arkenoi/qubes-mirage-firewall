@@ -1,6 +1,6 @@
 (* mirage-net-xen, as patched in duniverse/, at the level of one vif over
-   the simulated Xen: when a frontend's refill notifies its backend; which
-   MTU a peer may set. *)
+   the simulated Xen: when a frontend's refill notifies its backend; what a
+   backend's write without Lwt does to the ring; which MTU a peer may set. *)
 
 module N = Dispatcher.Netif
 module St = Xen_os.Stats
@@ -49,6 +49,25 @@ let () =
   check "refill: the backend consumed this push and armed for the next, one notification"
     (refill_notifies 257 = 1);
   check "refill: req_event beyond that, none" (refill_notifies 258 = 0);
+  (* A client backend's write without Lwt takes the receive requests the
+     client posted, and must not re-arm req_event while doing so: nobody
+     waits for them (a writer that does holds tx_mutex, and syncwrite is
+     not tried then), and arming makes the client notify us of every
+     refill. *)
+  let cl = front ~dom:dom_cl ~backend:dom_fw in
+  St.current := dom_fw;
+  let fc = now (N.test_back ~domid:dom_cl ~device_id:0 ~frontend_mac:(mac "00:16:3e:5e:6c:14")
+                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false) in
+  St.current := dom_cl;
+  now (N.test_post_receive cl);
+  let sring = N.test_rx_sring cl in
+  let armed = get sring 4 in
+  St.current := dom_fw;
+  let w = N.write fc ~size:60 (fun b -> Cstruct.memset b 0x55; 60) in
+  check "syncwrite: the frame goes out at once, answered"
+    (Lwt.state w = Lwt.Return (Ok ()) && get sring 8 = 1);
+  check (Printf.sprintf "syncwrite: req_event left alone (%d, was %d)" (get sring 4) armed)
+    (get sring 4 = armed);
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

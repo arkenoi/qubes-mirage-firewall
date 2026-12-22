@@ -1,0 +1,25 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 7ce27e4..59053c7 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -874,7 +874,10 @@ module Make(C: S.CONFIGURATION) = struct
+   (* Whether a backend frame of [size] bytes can go out at once, without
+      Lwt: it fits in one page, needs no GSO descriptor, nobody else is
+      writing, and the client has posted a receive request for it (taken
+-     from the ring if need be). *)
++     from the ring if need be). Taken without arming req_event, as
++     post_receive does: no writer waits for requests now (one that does
++     holds tx_mutex), and when there are none, write_locked's
++     backend_get_n_grefs arms the event and looks again before it waits. *)
+   let backend_can_write_now nf ~size =
+     match nf.t.ending with
+     | Front _ -> false
+@@ -884,7 +887,7 @@ module Make(C: S.CONFIGURATION) = struct
+       && not (may_aggregate nf.t && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size)
+       && (Lwt_dllist.is_empty rx_grants = false
+           || (match
+-                Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
++                Ring.Rpc.Back.take_requests rx_ring (fun slot ->
+                     ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants))
+               with
+               | () -> not (Lwt_dllist.is_empty rx_grants)
