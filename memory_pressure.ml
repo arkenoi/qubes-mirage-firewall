@@ -25,28 +25,41 @@ let status () =
    Misc.check_memory), so a firewall short of memory spent its time in
    full collections. A collection now runs at most once per [interval]; in
    between, a packet gets the verdict of the last one: dropped if it did not
-   free enough, forwarded if it did. *)
+   free enough, forwarded if it did - but forwarded only while free memory
+   stays above half of [fraction]. Below that floor the earlier collection
+   says nothing about now: collect again, at most once per [recheck], and
+   drop in between. *)
 let critical_drops = ref 0
 
-let checker ~fraction ~interval ~now ~stat ~collect =
-  let enough () =
-    let { Xen_os.Memory.free_words; heap_words; _ } = stat () in
-    free_words * 100 > heap_words * fraction
+let checker ~fraction ~interval ~recheck ~now ~stat ~collect =
+  let above percent { Xen_os.Memory.free_words; heap_words; _ } =
+    free_words * 100 > heap_words * percent
   in
+  let floor = fraction / 2 in
   let last = ref None and verdict = ref `Ok in
   fun () ->
-    if enough () then `Ok
+    let s = stat () in
+    if above fraction s then `Ok
     else begin
-      (match !last with
-       | Some t when Int64.sub (now ()) t < interval -> ()
-       | _ ->
-           collect ();
-           last := Some (now ());
-           verdict := if enough () then `Ok else `Memory_critical);
-      (match !verdict with `Memory_critical -> incr critical_drops | `Ok -> ());
-      !verdict
+      let t = now () in
+      let since = match !last with Some l -> Int64.sub t l | None -> Int64.max_int in
+      let v =
+        if since >= interval || (!verdict = `Ok && since >= recheck && not (above floor s))
+        then begin
+          collect ();
+          last := Some t;
+          verdict := if above fraction (stat ()) then `Ok else `Memory_critical;
+          !verdict
+        end
+        else
+          match !verdict with
+          | `Ok when not (above floor s) -> `Memory_critical
+          | v -> v
+      in
+      (match v with `Memory_critical -> incr critical_drops | `Ok -> ());
+      v
     end
 
 let check_packet =
-  checker ~fraction:20 ~interval:1_000_000_000L ~now:Mirage_mtime.elapsed_ns
-    ~stat:Xen_os.Memory.quick_stat ~collect:Gc.full_major
+  checker ~fraction:20 ~interval:1_000_000_000L ~recheck:10_000_000L
+    ~now:Mirage_mtime.elapsed_ns ~stat:Xen_os.Memory.quick_stat ~collect:Gc.full_major
