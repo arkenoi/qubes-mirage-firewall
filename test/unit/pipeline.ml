@@ -125,8 +125,10 @@ let as_sent ?(wrong = false) c f =
   f
 
 (* Frames received with what they were flagged, and blank ones completed;
-   a blank checksum at a peer that does not take one is counted. *)
+   a blank checksum at a peer that does not take one is counted. The
+   client's GSO descriptors' segment sizes, in order. *)
 let blank_at_wrong_peer = ref 0
+let cl_gso = Queue.create ()
 let receive q ~takes_blank frame csum =
   let g = Cstruct.of_string (Cstruct.to_string frame) in
   if csum = c_blank then begin
@@ -350,15 +352,18 @@ let () =
   let cl_write ?(csum = c_none) f =
     let len = Cstruct.length f in
     N.write_csum cl ~csum ~gso_size:0 ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
-  let nv_write ?(csum = c_none) f =
+  let nv_write ?(csum = c_none) ?(gso_size = 0) f =
     let len = Cstruct.length f in
-    N.write_csum nv ~csum ~gso_size:0 ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
+    N.write_csum nv ~csum ~gso_size ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
   let acks = Array.init !arg_flows (fun i -> Array.init 16 (fun k ->
       tcp_frame ~smac:mac_cl ~dmac:mac_fcb ~src:client_ip ~dst:(server i) ~sport:(client_port i)
         ~dport:(server_port i) ~seq:1001l ~ackn:(Int32.of_int (k * 2896)) (Cstruct.create 0))) in
   let ackc = ref 0 and pend = ref 0 in
-  set dom_cl; ignore (N.listen_csum cl (fun frame ~csum ~gso_size:_ ->
-      if !keep then receive cl_got ~takes_blank:cl_takes_blank frame csum;
+  set dom_cl; ignore (N.listen_csum cl (fun frame ~csum ~gso_size ->
+      if !keep then begin
+        receive cl_got ~takes_blank:cl_takes_blank frame csum;
+        Queue.push gso_size cl_gso
+      end;
       if !arg_ack_every > 0 then begin
         incr pend;
         if !pend >= !arg_ack_every then begin
@@ -560,7 +565,7 @@ let () =
        frames: carried whole (the fast path's limit is the link's frame
        size), checked against the reference model *)
     if !arg_gso && not !arg_clnogso then begin
-      Queue.clear cl_got;
+      Queue.clear cl_got; Queue.clear cl_gso;
       let sent = Queue.create () in
       let next () =
         let payload = Cstruct.of_string (String.init (1449 + Random.int 60000) (fun _ -> Char.chr (Random.int 256))) in
@@ -569,10 +574,14 @@ let () =
             ~seq:(Int32.of_int (Random.bits ())) ~ackn:1001l payload in
         (* a Linux netvm's GRO frames come blank, a mirage netvm's full *)
         let c = if !arg_blank && Random.bool () then c_blank else c_none in
-        Queue.push (as_sent c f, c) sent; nv_write ~csum:c f in
+        (* the netvm's segment size, which the client's descriptor carries
+           on (not above what its link takes: 1448 with these options) *)
+        let g = [| 0; 536; 1000; 1448; 9000 |].(Random.int 5) in
+        Queue.push (as_sent c f, c, (if g > 0 && g < 1448 then g else 1448)) sent; nv_write ~csum:c ~gso_size:g f in
       drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
-      let bad = ref 0 and flag_bad = ref 0 in
-      Queue.iter (fun (f, c) ->
+      let bad = ref 0 and flag_bad = ref 0 and gso_bad = ref 0 in
+      Queue.iter (fun (f, c, g) ->
+          if Queue.take_opt cl_gso <> Some g then incr gso_bad;
           let e = expected ~smac:mac_fcb ~dmac:mac_cl ~src:(server 0) ~dst:client_ip ~sport:(server_port 0)
               ~dport:(client_port 0) f in
           match Queue.take_opt cl_got with
@@ -582,7 +591,9 @@ let () =
           | _ -> incr bad) sent;
       check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ, %d wrong flags"
                (Queue.length sent) !bad !flag_bad)
-        (!bad = 0 && !flag_bad = 0 && !blank_at_wrong_peer = 0 && Queue.is_empty cl_got)
+        (!bad = 0 && !flag_bad = 0 && !blank_at_wrong_peer = 0 && Queue.is_empty cl_got);
+      check (Printf.sprintf "GSO frames for a client with GSO: the netvm's segment size passed on, capped by the link (%d wrong)" !gso_bad)
+        (!gso_bad = 0)
     end;
     (* 5. aggregated frames from the netvm, for a client that takes no GSO
        frames: cut into segments, never a header-only frame *)
