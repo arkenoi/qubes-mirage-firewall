@@ -32,6 +32,11 @@ let option_layouts = [|
   "\001\001\001\008";
   "\001\002\003\004";
   "\005\012LEFTRGHTXY";
+  (* MSS below mirage-tcpip's floor of 88, which the slow path's parser
+     rejects, and the floor itself *)
+  "\002\004\000\087";
+  "\002\004\000\000";
+  "\002\004\000\088";
 |]
 
 let rand_string n = String.init n (fun _ -> Char.chr (Random.int 256))
@@ -167,4 +172,25 @@ let () =
   done;
   check (Printf.sprintf "fast path: ordinary segments with TOS/ECN, CWR/ECE, an urgent pointer: all taken (%d missed), identical (%d differ)" !missed !differ)
     (!missed = 0 && !differ = 0);
+  (* a SYN-ACK from the server of a known flow, with an MSS option *)
+  let syn_ack mss =
+    let tot = 20 + 24 in
+    let p = Cstruct.create tot in
+    Cstruct.set_uint8 p 0 0x45; Cstruct.BE.set_uint16 p 2 tot; Cstruct.BE.set_uint16 p 6 0x4000;
+    Cstruct.set_uint8 p 8 64; Cstruct.set_uint8 p 9 6;
+    Cstruct.BE.set_uint32 p 12 (Ipaddr.V4.to_int32 server); Cstruct.BE.set_uint32 p 16 (Ipaddr.V4.to_int32 fw);
+    Cstruct.BE.set_uint16 p 10 (Tcpip_checksum.ones_complement (Cstruct.sub p 0 20));
+    let t = Cstruct.shift p 20 in
+    Cstruct.BE.set_uint16 t 0 443; Cstruct.BE.set_uint16 t 2 51234;
+    Cstruct.BE.set_uint32 t 4 7l; Cstruct.BE.set_uint32 t 8 1l;
+    Cstruct.set_uint8 t 12 0x60; Cstruct.set_uint8 t 13 0x12; Cstruct.BE.set_uint16 t 14 64240;
+    Cstruct.set_uint8 t 20 2; Cstruct.set_uint8 t 21 4; Cstruct.BE.set_uint16 t 22 mss;
+    Cstruct.BE.set_uint16 t 16
+      (Tcpip_checksum.ones_complement_list
+         [ Ipv4_packet.Marshal.pseudoheader ~src:server ~dst:fw ~proto:`TCP 24; Cstruct.sub t 0 24 ]);
+    p in
+  check "fast path: a SYN-ACK with MSS 48 is left to the slow path" (compare_one (syn_ack 48) = `Slow);
+  check "fast path: a SYN-ACK with MSS 87 is left to the slow path" (compare_one (syn_ack 87) = `Slow);
+  check "fast path: a SYN-ACK with MSS 88 is taken, identical" (compare_one (syn_ack 88) = `Equal);
+  check "fast path: a SYN-ACK with MSS 1460 is taken, identical" (compare_one (syn_ack 1460) = `Equal);
   exit (if !failures = 0 then 0 else 1)

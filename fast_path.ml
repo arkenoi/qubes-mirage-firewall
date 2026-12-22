@@ -15,7 +15,9 @@
 
    Anything the slow path would treat differently goes to the slow path:
    IP options, fragments, TTL 0, the URG flag, and TCP options that the
-   slow path would not marshal back exactly as they came (see
+   slow path would not marshal back exactly as they came, or would not
+   parse at all: an MSS option below 88, mirage-tcpip's floor, makes its
+   parser reject the segment, which the slow path then drops (see
    [options_round_trip]). test/unit/fast_path_test.ml compares the two on
    random packets. *)
 
@@ -29,13 +31,15 @@ type candidate = {
 
 (* Whether Tcp.Options.unmarshal then Tcp.Options.marshal reproduce the
    option bytes [opts] exactly, with the same length (so the same data
-   offset). Accepted: NOP; MSS, window scale and SACK-permitted with their
-   fixed lengths; a timestamp; a SACK option with no block or one (two or
-   more come back in reverse order); any other option kind with a length
-   of at least 2 (kept as Unknown); and an end-of-options byte followed by
-   zeros only, where the marshaller's padding to a 4-byte boundary gives
-   the same length. Everything else is the slow path's business: options
-   it rejects, a truncated one, bytes after an end of options. *)
+   offset). Accepted: NOP; an MSS of at least 88 (Tcp.Options.unmarshal
+   refuses a smaller one, and with it the whole segment); window scale
+   and SACK-permitted with their fixed lengths; a timestamp; a SACK option
+   with no block or one (two or more come back in reverse order); any
+   other option kind with a length of at least 2 (kept as Unknown); and an
+   end-of-options byte followed by zeros only, where the marshaller's
+   padding to a 4-byte boundary gives the same length. Everything else is
+   the slow path's business: options it rejects, a truncated one, bytes
+   after an end of options. *)
 let options_round_trip opts =
   let n = Cstruct.length opts in
   let rec go i =
@@ -54,7 +58,7 @@ let options_round_trip opts =
             else
               let ok =
                 match kind with
-                | 2 -> l = 4
+                | 2 -> l = 4 && Cstruct.BE.get_uint16 opts (i + 2) >= 88
                 | 3 -> l = 3
                 | 4 -> l = 2
                 | 5 -> l = 2 || l = 10
