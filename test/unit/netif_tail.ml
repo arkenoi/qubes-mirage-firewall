@@ -47,6 +47,14 @@
     | Some page -> Io_page.to_cstruct page
     | None -> failwith "test_tx_sring: no grant"
 
+  (* [f ()] as a listen loop's drain runs it: frames written to backends
+     wait in the copy batch until it ends. *)
+  let test_drain f =
+    Copies.enter ();
+    Fun.protect ~finally:Copies.leave f
+
+  let test_close nf = nf.t.closed <- true
+
   let test_post_receive nf = Unified_RX_Ops.post_receive nf
 
   let test_closed nf = nf.t.closed

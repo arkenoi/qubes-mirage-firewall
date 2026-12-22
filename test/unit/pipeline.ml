@@ -230,8 +230,8 @@ let reset_acct () =
 
 (* Netif.Totals counts for the whole process, and here the process is four
    domains: each one's totals are swapped in while it runs. *)
-type totals = { f : int array; b : int array; mutable n : int; mutable g : int }
-let totals = Array.init 8 (fun _ -> { f = Array.make 5 0; b = Array.make 5 0; n = 0; g = 0 })
+type totals = { f : int array; b : int array; mutable n : int; mutable g : int; mutable h : int }
+let totals = Array.init 8 (fun _ -> { f = Array.make 5 0; b = Array.make 5 0; n = 0; g = 0; h = 0 })
 let save_side (s : Netif.Totals.side) a =
   a.(0) <- s.rx_frames; a.(1) <- s.rx_bytes; a.(2) <- s.tx_frames; a.(3) <- s.tx_bytes; a.(4) <- s.wakes
 let load_side (s : Netif.Totals.side) a =
@@ -242,11 +242,13 @@ let swap_in d =
     if !running >= 0 then begin
       let t = totals.(!running) in
       save_side Netif.Totals.frontends t.f; save_side Netif.Totals.backends t.b;
-      t.n <- !Netif.Totals.notifications; t.g <- !Netif.Totals.grant_copies
+      t.n <- !Netif.Totals.notifications; t.g <- !Netif.Totals.grant_copies;
+      t.h <- !Netif.Totals.copy_hypercalls
     end;
     let t = totals.(d) in
     load_side Netif.Totals.frontends t.f; load_side Netif.Totals.backends t.b;
     Netif.Totals.notifications := t.n; Netif.Totals.grant_copies := t.g;
+    Netif.Totals.copy_hypercalls := t.h;
     running := d
   end
 
@@ -408,8 +410,8 @@ let () =
     drive ~frames ~batch:1 (gen_of (fun () -> incr c; nv_write down.(!c land 15))) dom_nv;
     let per x = float x /. float frames in
     let fw = St.per_dom.(dom_fw) in
-    Printf.printf "  per data frame: fw wakes %.2f notifies %.2f grant copies %.2f; netvm wakes %.2f; client wakes %.2f notifies %.2f\n"
-      (per deliveries.(dom_fw)) (per fw.St.notify) (per fw.St.gnt_copy) (per deliveries.(dom_nv))
+    Printf.printf "  per data frame: fw wakes %.2f notifies %.2f grant copies %.2f (hypercalls %.2f); netvm wakes %.2f; client wakes %.2f notifies %.2f\n"
+      (per deliveries.(dom_fw)) (per fw.St.notify) (per fw.St.gnt_copy) (per fw.St.gnt_copy_calls) (per deliveries.(dom_nv))
       (per deliveries.(dom_cl)) (per St.per_dom.(dom_cl).St.notify);
     check "counts: firewall notifies at most 3 per data frame" (per fw.St.notify <= 3.0);
     check "counts: firewall wakes at most 2 per data frame" (per deliveries.(dom_fw) <= 2.0);
@@ -479,6 +481,12 @@ let () =
       (ns1.Netstat.uplink.rx_frames - ns0.Netstat.uplink.rx_frames = !nv_frames);
     check "[net] line: client frames sent = frames the client received"
       (ns1.Netstat.clients.tx_frames - ns0.Netstat.clients.tx_frames = Queue.length cl_got);
+    (* the netvm sent 16 frames a wake-up: their copies to the client are
+       made in batches, a hypercall for many *)
+    let copies = ns1.Netstat.grant_copies - ns0.Netstat.grant_copies
+    and calls = ns1.Netstat.copy_hypercalls - ns0.Netstat.copy_hypercalls in
+    check (Printf.sprintf "grant copies in batches: %d copies, %d hypercalls" copies calls)
+      (copies >= Queue.length cl_got && calls > 0 && calls * 8 <= copies);
     let bad = ref 0 and n = ref 0 and wrong_kept = ref 0 and flag_bad = ref 0 in
     let first_bad = ref "" in
     Queue.iter (fun (f, c_in, wrong, fast) ->
@@ -638,10 +646,10 @@ let () =
   let frames = !arg_frames in
   let per x = float x /. float frames in
   let fw = St.per_dom.(dom_fw) in
-  Printf.printf "%s b%d p%d f%d n%d ack%d%s: fw %.0f ns/frame %.0f words/frame; wakes %.3f notifies %.3f grant-copies %.3f; netvm wakes %.3f client wakes %.3f; promoted %.1f w/frame\n%!"
+  Printf.printf "%s b%d p%d f%d n%d ack%d%s: fw %.0f ns/frame %.0f words/frame; wakes %.3f notifies %.3f grant-copies %.3f hypercalls %.3f; netvm wakes %.3f client wakes %.3f; promoted %.1f w/frame\n%!"
     (if !arg_ackonly then "ack" else "down") !arg_batch plen !arg_flows !arg_natfill !arg_ack_every
     (if !arg_gso then " gso" else "")
     (Int64.to_float t_ns.(dom_fw) /. float frames) (mw.(dom_fw) /. float frames)
-    (per deliveries.(dom_fw)) (per fw.St.notify) (per fw.St.gnt_copy)
+    (per deliveries.(dom_fw)) (per fw.St.notify) (per fw.St.gnt_copy) (per fw.St.gnt_copy_calls)
     (per deliveries.(dom_nv)) (per deliveries.(dom_cl))
     ((g1.Gc.promoted_words -. g0.Gc.promoted_words) /. float frames)

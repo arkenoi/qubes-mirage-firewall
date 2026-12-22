@@ -8,22 +8,25 @@
 module Stats = struct
   (* per-"domain" counters, indexed by the domain tag the bench sets *)
   type t = {
-    mutable gnt_copy : int;        (* GNTTABOP_copy hypercalls *)
+    mutable gnt_copy : int;        (* grant copy operations *)
+    mutable gnt_copy_calls : int;  (* GNTTABOP_copy hypercalls, each any number of them *)
     mutable gnt_copy_bytes : int;
     mutable notify : int;          (* EVTCHNOP_send hypercalls *)
     mutable wakeups : int;         (* event deliveries that woke a waiter *)
     mutable grant_access : int;    (* grant-table writes, no hypercall *)
     mutable end_access : int;
   }
-  let make () = { gnt_copy = 0; gnt_copy_bytes = 0; notify = 0; wakeups = 0;
+  let make () = { gnt_copy = 0; gnt_copy_calls = 0; gnt_copy_bytes = 0; notify = 0; wakeups = 0;
                   grant_access = 0; end_access = 0 }
-  let reset t = t.gnt_copy <- 0; t.gnt_copy_bytes <- 0; t.notify <- 0;
+  let reset t = t.gnt_copy <- 0; t.gnt_copy_calls <- 0; t.gnt_copy_bytes <- 0; t.notify <- 0;
     t.wakeups <- 0; t.grant_access <- 0; t.end_access <- 0
   let ndom = 8
   let per_dom = Array.init ndom (fun _ -> make ())
   (* which simulated domain is running (set by the test) *)
   let current = ref 0
   let cur () = per_dom.(!current)
+  (* a grant reference whose copies fail (GNTST_general_error), or -1 *)
+  let fail_gref = ref (-1)
 end
 
 module Device_state = struct
@@ -142,21 +145,82 @@ module Xen = struct
       let s = Stats.cur () in
       s.Stats.gnt_copy <- s.Stats.gnt_copy + 1;
       s.Stats.gnt_copy_bytes <- s.Stats.gnt_copy_bytes + len
+    let call () = let s = Stats.cur () in s.Stats.gnt_copy_calls <- s.Stats.gnt_copy_calls + 1
     let copy_from ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =
+      call ();
       match table.(gref) with
       | None -> Error (`Msg "fake copy_from: no grant")
+      | Some _ when gref = !Stats.fail_gref -> Error (`Msg "fake copy_from: failed")
       | Some src ->
         count len;
         Cstruct.blit (Io_page.to_cstruct src) src_off (Io_page.to_cstruct dst) dst_off len;
         Ok ()
     let copy_to ~src ~src_off ~domid:_ ~gref ~dst_off ~len =
+      call ();
       match table.(gref) with
       | None -> Error (`Msg "fake copy_to: no grant")
+      | Some _ when gref = !Stats.fail_gref -> Error (`Msg "fake copy_to: failed")
       | Some dst ->
         count len;
         (* src_off is an offset into src's own bigarray view *)
         Cstruct.blit (Io_page.to_cstruct src) src_off (Io_page.to_cstruct dst) dst_off len;
         Ok ()
+
+    (* mirage-xen's Import.Batch (patches/mirage-xen): the copies are made
+       when [run] is, one hypercall for them all, each with its status:
+       0, GNTST_bad_copy_arg (-10) for arguments the stub refuses,
+       GNTST_bad_gntref (-3) for no grant, GNTST_general_error (-1) for
+       Stats.fail_gref. *)
+    module Batch = struct
+      type t = {
+        local : Io_page.t array; local_off : int array; gref : int array; remote_off : int array;
+        len : int array; to_remote : bool array; status : int array; pending : bool array;
+        none : Io_page.t; mutable n : int; mutable hypercalls : int;
+      }
+      let create c =
+        let none = Io_page.get 1 in
+        { local = Array.make c none; local_off = Array.make c 0; gref = Array.make c 0;
+          remote_off = Array.make c 0; len = Array.make c 0; to_remote = Array.make c false;
+          status = Array.make c 0; pending = Array.make c false; none; n = 0; hypercalls = 0 }
+      let capacity t = Array.length t.status
+      let length t = t.n
+      let hypercalls t = t.hypercalls
+      let add t (page : Io_page.t) off ~gref ~remote_off ~len ~to_remote =
+        let k = t.n in
+        if k >= capacity t then invalid_arg "Batch: full";
+        let ok = len >= 0 && remote_off >= 0 && off >= 0 && len <= 4096 && remote_off + len <= 4096
+                 && off + len <= Bigarray.Array1.dim (page :> Cstruct.buffer) && (off land 4095) + len <= 4096 in
+        t.local.(k) <- page; t.local_off.(k) <- off; t.gref.(k) <- gref; t.remote_off.(k) <- remote_off;
+        t.len.(k) <- len; t.to_remote.(k) <- to_remote;
+        t.status.(k) <- (if ok then 0 else -10); t.pending.(k) <- ok;
+        t.n <- k + 1; k
+      let copy_to t ~src ~src_off ~domid:_ ~gref ~dst_off ~len =
+        add t src src_off ~gref ~remote_off:dst_off ~len ~to_remote:true
+      let copy_from t ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =
+        add t dst dst_off ~gref ~remote_off:src_off ~len ~to_remote:false
+      let run t =
+        let any = ref false in
+        for k = 0 to t.n - 1 do
+          if t.pending.(k) then begin
+            any := true;
+            t.pending.(k) <- false;
+            let g = t.gref.(k) in
+            t.status.(k) <-
+              (match table.(g) with
+               | None -> -3
+               | Some _ when g = !Stats.fail_gref -> -1
+               | Some remote ->
+                 count t.len.(k);
+                 let l = Io_page.to_cstruct t.local.(k) and r = Io_page.to_cstruct remote in
+                 if t.to_remote.(k) then Cstruct.blit l t.local_off.(k) r t.remote_off.(k) t.len.(k)
+                 else Cstruct.blit r t.remote_off.(k) l t.local_off.(k) t.len.(k);
+                 0)
+          end
+        done;
+        if !any then (call (); t.hypercalls <- t.hypercalls + 1)
+      let status t k = if k < 0 || k >= t.n then invalid_arg "Batch.status"; t.status.(k)
+      let clear t = Array.fill t.local 0 t.n t.none; t.n <- 0
+    end
   end
 
   module Export = struct

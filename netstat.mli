@@ -8,6 +8,7 @@ type t = {
   clients : side;
   notifications : int;
   grant_copies : int;
+  copy_hypercalls : int;
   minor : int;
   major : int;
   memory_drops : int;

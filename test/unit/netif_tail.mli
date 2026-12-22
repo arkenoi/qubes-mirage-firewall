@@ -22,6 +22,13 @@
   (** One refill (a frontend) or banking (a backend) of the receive ring,
       as the listen loop does after every wake-up. *)
 
+  val test_drain : (unit -> 'a) -> 'a
+  (** [test_drain f] runs [f ()] as a listen loop's drain runs its
+      callbacks: backend writes wait in the copy batch until it ends. *)
+
+  val test_close : t -> unit
+  (** Marks the device closed, as a teardown does first. *)
+
   val test_closed : t -> bool
 
   val test_overrun_rx : t -> int -> unit

@@ -207,6 +207,114 @@ let () =
      && not (N.test_takes_blank ~no_csum_offload:false ~ipv6_csum_offload:false)
      && not (N.test_takes_blank ~no_csum_offload:true ~ipv6_csum_offload:true)
      && not (N.test_takes_blank ~no_csum_offload:true ~ipv6_csum_offload:false));
+  (* grant copies in batches. A client vif whose frontend takes 16 frames:
+     requests posted, [k] frames written in one drain. *)
+  let calls () = St.per_dom.(dom_fw).St.gnt_copy_calls in
+  let got = ref [] in
+  let batch_pair ?(gso = false) () =
+    let cl, fc =
+      if not gso then client ()
+      else begin
+        let cl = front ~dom:dom_cl ~backend:dom_fw in
+        St.current := dom_fw;
+        cl, now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
+                   ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:true ())
+      end in
+    got := [];
+    St.current := dom_cl;
+    ignore (N.listen cl ~header_size:14 (fun f -> got := Cstruct.to_string f :: !got; Lwt.return_unit));
+    St.current := dom_fw;
+    ignore (N.listen fc ~header_size:14 (fun _ -> Lwt.return_unit));
+    drain ();
+    cl, fc in
+  let frame n c = String.make n c in
+  let write_s fc s =
+    St.current := dom_fw;
+    ignore (N.write fc ~size:(String.length s) (fun b -> Cstruct.blit_from_string s 0 b 0 (String.length s); String.length s)) in
+  (* the receive ring's responses: (id, status) of slot i *)
+  let rx_resp cl i = let r = N.test_rx_sring cl in
+    (Cstruct.LE.get_uint16 r (64 + 8 * i), Cstruct.LE.get_uint16 r (64 + 8 * i + 6)) in
+  let rx_req_gref cl i = Int32.to_int (Cstruct.LE.get_uint32 (N.test_rx_sring cl) (64 + 8 * i + 4)) in
+  (* five frames in a drain: one hypercall; the third one's copy fails:
+     that frame alone is answered with an error, the rest arrive *)
+  let cl, fc = batch_pair () in
+  let c0 = calls () in
+  let rsp_prod0 = get (N.test_rx_sring cl) 8 in
+  N.test_drain (fun () ->
+      List.iteri (fun i c -> write_s fc (frame 60 c);
+                   if i = 0 then St.fail_gref := rx_req_gref cl (rsp_prod0 + 2)) [ 'a'; 'b'; 'c'; 'd'; 'e' ];
+      check "batch: nothing pushed while the drain runs" (get (N.test_rx_sring cl) 8 = rsp_prod0));
+  St.fail_gref := -1;
+  let statuses = List.init 5 (fun i -> snd (rx_resp cl (rsp_prod0 + i))) in
+  check (Printf.sprintf "batch: five frames, one hypercall (%d), pushed at the end of the drain" (calls () - c0))
+    (calls () - c0 = 1 && get (N.test_rx_sring cl) 8 = rsp_prod0 + 5);
+  check (Printf.sprintf "batch: the failed copy's frame alone is an error (%s)"
+           (String.concat " " (List.map string_of_int statuses)))
+    (statuses = [ 60; 60; 0xffff; 60; 60 ]);
+  drain ();
+  check (Printf.sprintf "batch: the client gets the other four, in order (%s)"
+           (String.concat "" (List.rev_map (fun s -> String.sub s 0 1) !got)))
+    (List.rev_map (fun s -> String.sub s 0 1) !got = [ "a"; "b"; "d"; "e" ]);
+  (* outside a drain a frame goes at once *)
+  let c0 = calls () in
+  write_s fc (frame 60 'f');
+  check "batch: a frame outside a drain is copied and pushed at once"
+    (calls () - c0 = 1 && get (N.test_rx_sring cl) 8 = rsp_prod0 + 6);
+  (* a device closed before the batch runs: its ring is left alone *)
+  let cl, fc = batch_pair () in
+  let rsp_prod0 = get (N.test_rx_sring cl) 8 in
+  let before = Cstruct.to_string (N.test_rx_sring cl) in
+  N.test_drain (fun () -> write_s fc (frame 60 'x'); N.test_close fc);
+  ignore before;
+  check "batch: a device closed before the flush is not pushed"
+    (get (N.test_rx_sring cl) 8 = rsp_prod0);
+  (* a frame written through write_locked (an aggregated one) between two
+     deferred ones: the client gets the three in order, each whole *)
+  let cl, fc = batch_pair ~gso:true () in
+  let tcp_frame n c =
+    let b = Bytes.make n c in
+    Bytes.set_uint16_be b 12 0x0800;
+    Bytes.set_uint8 b 14 0x45; Bytes.set_uint8 b 23 6; Bytes.set_uint8 b (14 + 20 + 12) 0x50;
+    Bytes.to_string b in
+  N.test_drain (fun () ->
+      write_s fc (frame 60 'p');
+      write_s fc (tcp_frame 5000 'q');
+      write_s fc (frame 60 'r'));
+  drain ();
+  check (Printf.sprintf "batch: deferred, written whole and deferred frames arrive in order (%s)"
+           (String.concat " " (List.rev_map (fun s -> Printf.sprintf "%c%d" s.[59] (String.length s)) !got)))
+    (List.rev_map (fun s -> (s.[59], String.length s)) !got = [ ('p', 60); ('q', 5000); ('r', 60) ]);
+  (* the other way: three frames from the client in one drain of the
+     firewall's backend, one hypercall; the third's copy fails (the first
+     two share a page of the client's pool, the third has one of its own),
+     so it alone is answered with an error and not delivered *)
+  let cl, fc = batch_pair () in
+  let rx = ref [] in
+  St.current := dom_fw;
+  ignore (N.listen fc ~header_size:14 (fun f -> rx := Cstruct.to_string f :: !rx; Lwt.return_unit));
+  drain ();
+  let tx = N.test_tx_sring cl in
+  let req_prod0 = get tx 0 in
+  St.current := dom_cl;
+  List.iter (fun c -> ignore (N.write cl ~size:60 (fun b -> Cstruct.memset b (Char.code c); 60))) [ 'u'; 'v'; 'w' ];
+  St.fail_gref := Int32.to_int (Cstruct.LE.get_uint32 tx (64 + 12 * ((req_prod0 + 2) land 255)));
+  let c0 = calls () in
+  (* the client's frontend raises the error response from Lwt.on_failure *)
+  let hook = !Lwt.async_exception_hook in
+  let raised = ref 0 in
+  Lwt.async_exception_hook := (fun _ -> incr raised);
+  drain ();
+  Lwt.async_exception_hook := hook;
+  St.fail_gref := -1;
+  let tx_status i = Cstruct.LE.get_uint16 tx (64 + 12 * ((req_prod0 + i) land 255) + 2) in
+  check (Printf.sprintf "batch: three frames read in one drain, one hypercall (%d)" (calls () - c0))
+    (calls () - c0 = 1);
+  check (Printf.sprintf "batch: the failed copy's frame alone is answered with an error (%d %d %d)"
+           (tx_status 0) (tx_status 1) (tx_status 2))
+    (tx_status 0 = 0 && tx_status 1 = 0 && tx_status 2 = 0xffff && !raised = 1);
+  check (Printf.sprintf "batch: the other two are delivered (%s)" (String.concat "" (List.rev_map (fun s -> String.sub s 0 1) !rx)))
+    (List.rev_map (fun s -> String.sub s 0 1) !rx = [ "u"; "v" ]);
+  ignore cl;
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"
