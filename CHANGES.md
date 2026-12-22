@@ -21,6 +21,8 @@
   cut into segments for it; it was dropped with a warning for each one, and a header-only
   frame went to the client in its place. Other packets too big for don't-fragment are still
   dropped, with the warning limited to one a minute.
+* A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
+  rule) unless the debug log shows it.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

@@ -89,12 +89,13 @@ let classify_client_packet dns_client dns_servers
     (find_first_match dns_client dns_servers packet)
     `No_match rules
   >|= function
-  | `No_match -> `Drop "No matching rule; assuming default drop"
+  | `No_match -> `Drop (lazy "No matching rule; assuming default drop")
   | `Match { Q.action = Q.Accept; _ } -> `Accept
   | `Match ({ Q.action = Q.Drop; _ } as rule) ->
       `Drop
-        (Format.asprintf "rule number %a explicitly drops this packet" Q.pp_rule
-           rule)
+        (lazy
+          (Format.asprintf "rule number %a explicitly drops this packet" Q.pp_rule
+             rule))
 
 let translate_accepted_packets dns_client dns_servers packet =
   classify_client_packet dns_client dns_servers packet >|= function
@@ -110,13 +111,13 @@ let from_client dns_client dns_servers
   | { dst = `External _; _ } | { dst = `NetVM; _ } ->
       translate_accepted_packets dns_client dns_servers packet
   | { dst = `Firewall; _ } ->
-      Lwt.return @@ `Drop "packet addressed to firewall itself"
+      Lwt.return @@ `Drop (lazy "packet addressed to firewall itself")
   | { dst = `Client _; _ } ->
       classify_client_packet dns_client dns_servers packet
-  | _ -> Lwt.return @@ `Drop "could not classify packet"
+  | _ -> Lwt.return @@ `Drop (lazy "could not classify packet")
 
 (** Packets from the outside world that don't match any NAT table entry are
     being dropped by default *)
 let from_netvm (_packet : ([ `NetVM | `External of _ ], _) Packet.t) :
     Packet.action Lwt.t =
-  Lwt.return @@ `Drop "drop by default"
+  Lwt.return @@ `Drop (lazy "drop by default")

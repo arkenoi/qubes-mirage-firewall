@@ -57,4 +57,5 @@ type action =
   | `NAT_to of host * port
     (* As for [`NAT], but also rewrite the packet's
                               destination fields so it will be sent to [host:port]. *)
-  | `Drop of string (* Drop packet for this reason. *) ]
+  | `Drop of string Lazy.t
+    (* Drop packet for this reason; formatted only if it is logged. *) ]
