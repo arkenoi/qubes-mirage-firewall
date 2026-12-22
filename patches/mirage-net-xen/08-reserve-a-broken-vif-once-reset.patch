@@ -1,0 +1,89 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 2397e31..007fc61 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -771,6 +771,15 @@ module Make(C: S.CONFIGURATION) = struct
+       in
+       Lwt.fail_with msg
+ 
++  (* The vifs (domid, device_id) whose last connection ended with the
++     frontend breaking the ring protocol. The teardown sets the backend
++     Closing, then Closed, but a frontend that does not react stays
++     Connected with the same rings and indices: wait_frontend_ready would let
++     the next connection straight through, onto the broken ring again, and
++     the vif would be torn down and served again ten times a second. Such a
++     vif is served again only once its frontend has left Connected. *)
++  let broken_vifs : (int * int, unit) Hashtbl.t = Hashtbl.create 1
++
+   (* A peer that broke the ring protocol gets the teardown a close would
+      have given it: the rings unmapped, the backend Closed in xenstore, and
+      on_closed, so that whoever made the device can serve the vif again or
+@@ -780,6 +789,7 @@ module Make(C: S.CONFIGURATION) = struct
+      since an escape from Lwt.async ends the unikernel. *)
+   let tear_down_when_broken transport switch =
+     transport.on_broken <- (fun () ->
++      Hashtbl.replace broken_vifs (transport.peer_domid, transport.vif_id) ();
+       Lwt.async (fun () ->
+         Lwt.catch
+           (fun () -> Lwt_switch.turn_off switch)
+@@ -805,6 +815,12 @@ module Make(C: S.CONFIGURATION) = struct
+        and which loses the packet. Revisit once the frontend can aggregate. *)
+     let backend_features = { Features.supported with gso_tcpv4 = false } in
+     (* Gate before announcing InitWait; a first connection passes straight through. *)
++    (if Hashtbl.mem broken_vifs (domid, device_id) then begin
++       Log.info (fun f -> f "[Backend] dom:%d/vif:%d broke its ring; waiting for its frontend to reset"
++         domid device_id);
++       C.wait_frontend_not_connected id >|= fun () ->
++       Hashtbl.remove broken_vifs (domid, device_id)
++     end else Lwt.return_unit) >>= fun () ->
+     C.wait_frontend_ready id >>= fun () ->
+     C.init_backend id backend_features >>= fun _backend_configuration ->
+     C.read_frontend_configuration id >>= fun f ->
+diff --git a/lib/s.ml b/lib/s.ml
+index 9780a2f..994aa6a 100644
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -68,6 +68,12 @@ module type CONFIGURATION = sig
+      into a frontend that is still closing. *)
+   val wait_frontend_ready: id -> unit Lwt.t
+ 
++  (* PATCH (qubes-mirage-firewall): blocks until the frontend is in any
++     state but Connected; fails with Xs_protocol.Error if its directory is
++     gone. Before serving again a vif whose frontend broke the ring
++     protocol, which a frontend still Connected has not yet reset. *)
++  val wait_frontend_not_connected: id -> unit Lwt.t
++
+   val init_backend: id -> Features.t -> backend_configuration Lwt.t
+   (** Initialise the configuration for a new backend. *)
+ 
+diff --git a/lib/xenstore.ml b/lib/xenstore.ml
+index ed709d6..eda8e0c 100644
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -419,6 +419,26 @@ module Make(Xs: Xs_client_lwt.S) = struct
+                       (Printf.sprintf "frontend %s has vanished" frontend))
+             | e -> fail e))
+ 
++  (* PATCH (qubes-mirage-firewall): see s.ml. *)
++  let wait_frontend_not_connected id =
++    frontend id
++    >>= fun frontend ->
++    Xs.make ()
++    >>= fun xsc ->
++    Xs.wait xsc (fun h ->
++        Lwt.catch
++          (fun () ->
++             Xs.read h (frontend / "state")
++             >>= fun state ->
++             match Xen_os.Device_state.of_string state with
++             | Xen_os.Device_state.Connected -> fail Xs_protocol.Eagain
++             | _ -> return ())
++          (function
++            | Xs_protocol.Enoent _ ->
++              fail (Xs_protocol.Error
++                      (Printf.sprintf "frontend %s has vanished" frontend))
++            | e -> fail e))
++
+   let wait_for_frontend_closing id = frontend id >>= closing
+   let wait_for_backend_closing id = backend id >>= closing
+ 

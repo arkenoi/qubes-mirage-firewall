@@ -9,8 +9,8 @@
   to wait for receive requests (every refill by the client woke the firewall). The uplink's
   refill also notifies a netvm that took the new requests and re-armed before we looked (a
   mirage netvm's writer waiting for them was never woken). A client that breaks the ring
-  protocol has its device closed and torn down, and the vif served again, instead of looping;
-  failed sends to a link are logged at most once a minute.
+  protocol has its device closed and torn down instead of looping, and the vif is served again
+  once its frontend has reset; failed sends to a link are logged at most once a minute.
 * NAT table: keep it in a hash table with an LRU list (Lru.M) instead of mirage-nat's
   functional priority search queue, whose lookup compared tuples with Stdlib.compare and whose
   promote copied a path of the tree for every packet. Same entries kept and evicted. Each key

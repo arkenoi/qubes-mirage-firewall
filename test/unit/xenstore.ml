@@ -15,6 +15,7 @@ module Make (_ : sig end) = struct
   let wait_until_backend_connected = no
   let read_backend = no
   let wait_frontend_ready = no
+  let wait_frontend_not_connected = no
   let init_backend _ = no
   let description = "tests"
   let wait_for_frontend_closing = no

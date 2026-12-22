@@ -121,6 +121,9 @@ let () =
     cl, fc, switch, teardowns, listening in
   let errors0 = !errors in
   let _, fc, switch, teardowns, _ = broken () in
+  let device_id = !next_vif in
+  check "a vif is not held back before its ring breaks"
+    (not (N.test_broken_vif ~domid:dom_cl ~device_id));
   let first = write fc in
   let rest = List.init 4 (fun _ -> write fc) in
   check (Printf.sprintf "broken ring, found by a write: Disconnected (%s), the device closed (%b)"
@@ -131,6 +134,8 @@ let () =
   check (Printf.sprintf "broken ring, found by a write: torn down once (%d), logged once (%d)"
            !teardowns (!errors - errors0))
     (not (Lwt_switch.is_on switch) && !teardowns = 1 && !errors - errors0 = 1);
+  check "broken ring: the vif is held back until its frontend leaves Connected"
+    (N.test_broken_vif ~domid:dom_cl ~device_id);
   (* the firewall's writes to that client, from now until the teardown has
      removed it: one log line, not one a packet *)
   let eth = now (Dispatcher.Eth.connect fc) in
