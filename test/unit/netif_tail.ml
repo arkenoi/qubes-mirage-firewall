@@ -55,6 +55,37 @@
 
   let test_close nf = nf.t.closed <- true
 
+  (* A frontend's receive pages, free or posted: what it has not lost. *)
+  let test_rx_pages nf =
+    match nf.t.ending with
+    | Front { rx_map ; _ } -> List.length nf.t.free_pages + Hashtbl.length rx_map
+    | Back _ -> invalid_arg "test_rx_pages: a frontend"
+
+  (* Whether a frontend still holds a page for receive request [id]. *)
+  let test_rx_holds nf id =
+    match nf.t.ending with
+    | Front { rx_map ; _ } -> Hashtbl.mem rx_map id
+    | Back _ -> invalid_arg "test_rx_holds: a frontend"
+
+  (* The backend writes response [i] of the receive ring itself: id,
+     offset, flags, status as they will be read. *)
+  let test_rx_response nf ~id ~offset ~flags ~status =
+    match nf.t.ending with
+    | Back { rx_ring ; _ } ->
+      let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+      Cstruct.LE.set_uint16 slot 0 id; Cstruct.LE.set_uint16 slot 2 offset;
+      Cstruct.LE.set_uint16 slot 4 flags; Cstruct.LE.set_uint16 slot 6 (status land 0xffff);
+      if Ring.Rpc.Back.push_responses_and_check_notify rx_ring then Xen_os.Eventchn.notify h nf.t.evtchn
+    | Front _ -> invalid_arg "test_rx_response: a backend"
+
+  (* The id of the next receive request a backend would take. *)
+  let test_next_rx_request nf =
+    match nf.t.ending with
+    | Back { rx_grants ; rx_ring ; _ } ->
+      Ring.Rpc.Back.take_requests rx_ring (fun slot -> ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants));
+      (Lwt_dllist.take_l rx_grants).RX.Request.id
+    | Front _ -> invalid_arg "test_next_rx_request: a backend"
+
   let test_post_receive nf = Unified_RX_Ops.post_receive nf
 
   let test_closed nf = nf.t.closed
