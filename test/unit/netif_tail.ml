@@ -1,8 +1,8 @@
 
   (* Appended for the unit tests: build both ends of a vif in-process,
      without xenstore. *)
-  let test_front ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 =
-    create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 >>= fun transport ->
+  let test_front ?(peer_takes_csum_blank = false) ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 () =
+    create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 ~peer_takes_csum_blank >>= fun transport ->
     let get_rx_grants t n =
       let rec take acc n l = match n, l with
         | 0, rest -> (acc, rest)
@@ -19,13 +19,14 @@
     in
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create (); get_rx_grants }
 
-  let test_back ~domid ~device_id ~frontend_mac ~mac ~mtu ~front ~peer_accepts_gso_v4 =
+  let test_back ?(peer_takes_csum_blank = false) ~domid ~device_id ~frontend_mac ~mac ~mtu ~front
+      ~peer_accepts_gso_v4 () =
     let cleanup = Cleanup.create () in
     create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
       ~tx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.tx_gnt)
       ~rx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.rx_gnt)
       ~event_channel:(string_of_int (Xen_os.Eventchn.to_int front.t.evtchn))
-      ~peer_accepts_gso_v4 ~accepts_gso_v4:false
+      ~peer_accepts_gso_v4 ~accepts_gso_v4:false ~peer_takes_csum_blank
     >>= fun transport ->
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
                  get_rx_grants = (fun _t _n -> Lwt.return []) }
@@ -36,6 +37,15 @@
     match Xen_os.Xen.table.(nf.t.rx_gnt) with
     | Some page -> Io_page.to_cstruct page
     | None -> failwith "test_rx_sring: no grant"
+
+  (* Whether a peer with these features is sent blank checksums. *)
+  let test_takes_blank ~no_csum_offload ~ipv6_csum_offload =
+    Csum.peer_takes_blank { Features.supported with no_csum_offload; ipv6_csum_offload }
+
+  let test_tx_sring nf =
+    match Xen_os.Xen.table.(nf.t.tx_gnt) with
+    | Some page -> Io_page.to_cstruct page
+    | None -> failwith "test_tx_sring: no grant"
 
   let test_post_receive nf = Unified_RX_Ops.post_receive nf
 

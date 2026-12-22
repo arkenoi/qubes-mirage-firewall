@@ -1,14 +1,22 @@
 
   (** Appended for the unit tests: both ends of a vif, in-process. *)
   val test_front :
-    vif_id:int -> backend_id:int -> mac:Macaddr.t -> mtu:int -> peer_accepts_gso_v4:bool -> t Lwt.t
+    ?peer_takes_csum_blank:bool ->
+    vif_id:int -> backend_id:int -> mac:Macaddr.t -> mtu:int -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
   val test_back :
+    ?peer_takes_csum_blank:bool ->
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int -> front:t ->
-    peer_accepts_gso_v4:bool -> t Lwt.t
+    peer_accepts_gso_v4:bool -> unit -> t Lwt.t
+
+  val test_takes_blank : no_csum_offload:bool -> ipv6_csum_offload:bool -> bool
+  (** Whether a peer that wrote these features is sent blank checksums. *)
 
   val test_rx_sring : t -> Cstruct.t
   (** The receive ring's shared page. *)
+
+  val test_tx_sring : t -> Cstruct.t
+  (** The transmit ring's shared page. *)
 
   val test_post_receive : t -> unit Lwt.t
   (** One refill (a frontend) or banking (a backend) of the receive ring,

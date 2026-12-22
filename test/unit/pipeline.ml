@@ -12,8 +12,17 @@
        model of the firewall's rewrite (MACs, addresses, ports, TTL, TOS
        and ECN cleared, CWR/ECE cleared, urgent pointer zeroed, checksums
        recomputed), over random lengths and payloads, a UDP flow, IPv4
-       fragments and ACKs.
-   pipeline.exe [-frames N] [-batch B] [-plen P] [-ackevery K] [-gso] ...
+       fragments and ACKs;
+     - with -blank, the peers are Linux-like: they flag their TCP frames'
+       checksums blank (the field the pseudo-header sum), validated or
+       neither, now and then with a wrong full checksum, and take blank
+       ones (not with -clnoblank, -nvnoblank). A frame received flagged
+       blank is completed, then must equal the reference model; it must
+       be flagged as its sender flagged it, blank only to a peer that
+       takes that; and a wrong checksum must arrive exactly as wrong,
+       the rest equal to the model.
+   pipeline.exe [-frames N] [-batch B] [-plen P] [-ackevery K] [-gso]
+       [-nvcsum none|validated|blank] [-blank] ...
      prints the firewall's cost per frame. *)
 
 open Lwt.Infix
@@ -36,6 +45,10 @@ let arg_ack_every = ref 0
 let arg_ackonly = ref false
 let arg_gso = ref false
 let arg_clnogso = ref false
+let arg_blank = ref false
+let arg_clnoblank = ref false
+let arg_nvnoblank = ref false
+let arg_nvcsum = ref "none"
 let speclist = [
   "-test", Arg.Set arg_test, " run the checks";
   "-frames", Arg.Set_int arg_frames, "N frames";
@@ -47,6 +60,12 @@ let speclist = [
   "-ack", Arg.Set arg_ackonly, " ACKs only (client to netvm)";
   "-gso", Arg.Set arg_gso, " the netvm may send frames above the MTU";
   "-clnogso", Arg.Set arg_clnogso, " the client does not take GSO frames";
+  "-blank", Arg.Set arg_blank,
+  " (-test) Linux-like peers: they send TCP frames flagged blank (pseudo-header sum), validated or not, \
+   now and then a wrong checksum, and take blank ones";
+  "-clnoblank", Arg.Set arg_clnoblank, " the client does not take blank checksums";
+  "-nvnoblank", Arg.Set arg_nvnoblank, " the netvm does not take blank checksums";
+  "-nvcsum", Arg.Set_string arg_nvcsum, "none|validated|blank (bench) what the netvm says of its frames' checksums";
 ]
 
 let ip = Ipaddr.V4.of_string_exn
@@ -64,6 +83,57 @@ let client_port i = 30000 + i
 let csum = Tcpip_checksum.ones_complement
 let csum_list = Tcpip_checksum.ones_complement_list
 let pseudo ~src ~dst ~proto len = Ipv4_packet.Marshal.pseudoheader ~src ~dst ~proto len
+
+(* Checksum states, as Netif.Csum spells them. *)
+let c_none = Netif.Csum.none and c_valid = Netif.Csum.validated and c_blank = Netif.Csum.blank
+
+(* An Ethernet/IPv4/TCP or UDP frame's transport segment and the offset of
+   its checksum field in it. *)
+let l4 f =
+  let i = Cstruct.shift f 14 in
+  let tot = Cstruct.BE.get_uint16 i 2 in
+  Cstruct.sub i 20 (tot - 20), (if Cstruct.get_uint8 i 9 = 6 then 16 else 6)
+
+(* What a Linux sender with checksum offload puts in the field: the folded
+   pseudo-header sum, not complemented. *)
+let make_blank f =
+  let i = Cstruct.shift f 14 in
+  let t, off = l4 f in
+  let src = Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 i 12) and dst = Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 i 16) in
+  let proto = if off = 16 then `TCP else `UDP in
+  Cstruct.BE.set_uint16 t off (lnot (csum (pseudo ~src ~dst ~proto (Cstruct.length t))) land 0xffff)
+
+(* What the receiving stack does with a frame flagged blank: complete the
+   checksum over the segment, the pseudo-header sum in the field. *)
+let complete f =
+  let t, off = l4 f in
+  Cstruct.BE.set_uint16 t off (csum t)
+
+(* The one's-complement sum of a frame's TCP segment and pseudo-header:
+   0xffff iff its checksum is right; a wrong one is off by what it sums to. *)
+let residual f =
+  let i = Cstruct.shift f 14 in
+  let t, _ = l4 f in
+  let src = Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 i 12) and dst = Ipaddr.V4.of_int32 (Cstruct.BE.get_uint32 i 16) in
+  lnot (csum_list [ pseudo ~src ~dst ~proto:`TCP (Cstruct.length t); t ]) land 0xffff
+
+(* A Linux-like sender's frame: [c] what it says of the checksum; [wrong]
+   corrupts a full one. *)
+let as_sent ?(wrong = false) c f =
+  if c = c_blank then make_blank f
+  else if wrong then (let t, off = l4 f in Cstruct.BE.set_uint16 t off (Cstruct.BE.get_uint16 t off lxor 0x1234));
+  f
+
+(* Frames received with what they were flagged, and blank ones completed;
+   a blank checksum at a peer that does not take one is counted. *)
+let blank_at_wrong_peer = ref 0
+let receive q ~takes_blank frame csum =
+  let g = Cstruct.of_string (Cstruct.to_string frame) in
+  if csum = c_blank then begin
+    if not takes_blank then incr blank_at_wrong_peer;
+    complete g
+  end;
+  Queue.push (g, csum) q
 
 (* An Ethernet frame with an IPv4/TCP packet, valid checksums, DF, the
    Linux option layout NOP,NOP,TS. *)
@@ -224,15 +294,21 @@ let () =
   let get_ts () = Mtime_clock.elapsed_ns () in
   let poll p = match Lwt.poll p with Some x -> x | None -> failwith "blocked" in
   set dom_fw;
-  let fu = poll (N.test_front ~vif_id:0 ~backend_id:dom_nv ~mac:mac_fu ~mtu ~peer_accepts_gso_v4:false) in
+  (* a Linux-like netvm and client take blank checksums; the firewall takes
+     them from both *)
+  let nv_takes_blank = !arg_blank && not !arg_nvnoblank in
+  let cl_takes_blank = !arg_blank && not !arg_clnoblank in
+  let fu = poll (N.test_front ~vif_id:0 ~backend_id:dom_nv ~mac:mac_fu ~mtu ~peer_accepts_gso_v4:false
+                   ~peer_takes_csum_blank:nv_takes_blank ()) in
   set dom_nv;
   let nv = poll (N.test_back ~domid:dom_fw ~device_id:0 ~frontend_mac:mac_fu ~mac:mac_nvb ~mtu ~front:fu
-                   ~peer_accepts_gso_v4:!arg_gso) in
+                   ~peer_accepts_gso_v4:!arg_gso ~peer_takes_csum_blank:true ()) in
   set dom_cl;
-  let cl = poll (N.test_front ~vif_id:0 ~backend_id:dom_fw ~mac:mac_cl ~mtu ~peer_accepts_gso_v4:false) in
+  let cl = poll (N.test_front ~vif_id:0 ~backend_id:dom_fw ~mac:mac_cl ~mtu ~peer_accepts_gso_v4:false
+                   ~peer_takes_csum_blank:true ()) in
   set dom_fw;
   let fc = poll (N.test_back ~domid:dom_cl ~device_id:0 ~frontend_mac:mac_cl ~mac:mac_fcb ~mtu ~front:cl
-                   ~peer_accepts_gso_v4:(not !arg_clnogso)) in
+                   ~peer_accepts_gso_v4:(not !arg_clnogso) ~peer_takes_csum_blank:cl_takes_blank ()) in
   (* the firewall, as unikernel.ml and Dispatcher build it *)
   let config = { Dao.from_cmdline = true; netvm_ip; our_ip = fw_ip; dns = ip "10.139.1.1"; dns2 = ip "10.139.1.2" } in
   let clients = poll (Client_eth.create config) in
@@ -260,8 +336,8 @@ let () =
   let keep = ref true in
   let xl_port : (int32 * int, int) Hashtbl.t = Hashtbl.create 64 in
   let udp_port = ref 0 in
-  set dom_nv; ignore (N.listen nv ~header_size:14 (fun frame ->
-      if !keep then Queue.push (Cstruct.of_string (Cstruct.to_string frame)) nv_got;
+  set dom_nv; ignore (N.listen_csum nv (fun frame ~csum ~gso_size:_ ->
+      if !keep then receive nv_got ~takes_blank:nv_takes_blank frame csum;
       if Cstruct.length frame > 54 && Cstruct.get_uint8 frame 23 = 6
          && Cstruct.get_uint8 frame 47 land 0x02 <> 0 then
         Hashtbl.replace xl_port (Cstruct.BE.get_uint32 frame 30, Cstruct.BE.get_uint16 frame 36)
@@ -269,18 +345,18 @@ let () =
       if Cstruct.length frame > 42 && Cstruct.get_uint8 frame 23 = 17 then
         udp_port := Cstruct.BE.get_uint16 frame 34;
       Lwt.return_unit));
-  let cl_write f =
+  let cl_write ?(csum = c_none) f =
     let len = Cstruct.length f in
-    N.write cl ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
-  let nv_write f =
+    N.write_csum cl ~csum ~gso_size:0 ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
+  let nv_write ?(csum = c_none) f =
     let len = Cstruct.length f in
-    N.write nv ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
+    N.write_csum nv ~csum ~gso_size:0 ~size:len (fun b -> Cstruct.blit f 0 b 0 len; len) >|= fun _ -> () in
   let acks = Array.init !arg_flows (fun i -> Array.init 16 (fun k ->
       tcp_frame ~smac:mac_cl ~dmac:mac_fcb ~src:client_ip ~dst:(server i) ~sport:(client_port i)
         ~dport:(server_port i) ~seq:1001l ~ackn:(Int32.of_int (k * 2896)) (Cstruct.create 0))) in
   let ackc = ref 0 and pend = ref 0 in
-  set dom_cl; ignore (N.listen cl ~header_size:14 (fun frame ->
-      if !keep then Queue.push (Cstruct.of_string (Cstruct.to_string frame)) cl_got;
+  set dom_cl; ignore (N.listen_csum cl (fun frame ~csum ~gso_size:_ ->
+      if !keep then receive cl_got ~takes_blank:cl_takes_blank frame csum;
       if !arg_ack_every > 0 then begin
         incr pend;
         if !pend >= !arg_ack_every then begin
@@ -350,13 +426,29 @@ let () =
     Queue.clear nv_got;
     let sent = Queue.create () in
     let total = try int_of_string (Sys.getenv "PIPELINE_FRAMES") with Not_found -> 200_000 in
+    (* with -blank, what a Linux sender says of a frame's checksum: blank,
+       validated or nothing, and now and then a wrong full one *)
+    let pick_csum () =
+      if not !arg_blank then (c_none, false)
+      else match Random.int 20 with
+        | 0 -> (c_none, true)
+        | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 -> (c_blank, false)
+        | 9 | 10 | 11 | 12 | 13 -> (c_valid, false)
+        | _ -> (c_none, false) in
+    (* what the receiver must be told: as the sender said, but a blank
+       checksum only to a peer that takes it, and nothing for what the slow
+       path marshals *)
+    let want_csum ~takes_blank ~fast c = if not fast then c_none else if c = c_blank && not takes_blank then c_none else c in
     let next () =
       let i = Random.int !arg_flows in
       let r = Random.int 100 in
+      let c, wrong = pick_csum () in
       let frames =
         if r < 2 then
-          [ udp_frame ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip ~sport:4433 ~dport:!udp_port
-              (Cstruct.of_string (String.init (Random.int 1400) (fun _ -> Char.chr (Random.int 256)))) ]
+          let u = udp_frame ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip ~sport:4433 ~dport:!udp_port
+              (Cstruct.of_string (String.init (Random.int 1400) (fun _ -> Char.chr (Random.int 256)))) in
+          let c = if c = c_blank then c else c_none in
+          Queue.push (as_sent c u, c, false, false) sent; [ (u, c) ]
         else
           let payload = Cstruct.of_string (String.init (Random.int 1449) (fun _ -> Char.chr (Random.int 256))) in
           let tos = if r < 10 then Random.int 256 else 0 in
@@ -370,12 +462,9 @@ let () =
             (let h = Cstruct.shift f 14 in
              Cstruct.BE.set_uint16 h 6 0; Cstruct.BE.set_uint16 h 10 0;
              Cstruct.BE.set_uint16 h 10 (csum (Cstruct.sub h 0 20));
-             Queue.push f sent; fragment f)
-          else (Queue.push f sent; [ f ]) in
-      (match frames with
-       | [ u ] when Cstruct.get_uint8 u 23 = 17 -> Queue.push u sent
-       | _ -> ());
-      Lwt_list.iter_s nv_write frames in
+             Queue.push (f, c_none, false, false) sent; List.map (fun g -> (g, c_none)) (fragment f))
+          else (Queue.push (as_sent ~wrong c f, c, wrong, true) sent; [ (f, c) ]) in
+      Lwt_list.iter_s (fun (f, csum) -> nv_write ~csum f) frames in
     let nv_frames = ref 0 in
     let next () = (* count what the netvm sends, fragments apart *)
       let before = St.per_dom.(dom_nv).St.gnt_copy in
@@ -390,9 +479,9 @@ let () =
       (ns1.Netstat.uplink.rx_frames - ns0.Netstat.uplink.rx_frames = !nv_frames);
     check "[net] line: client frames sent = frames the client received"
       (ns1.Netstat.clients.tx_frames - ns0.Netstat.clients.tx_frames = Queue.length cl_got);
-    let bad = ref 0 and n = ref 0 in
+    let bad = ref 0 and n = ref 0 and wrong_kept = ref 0 and flag_bad = ref 0 in
     let first_bad = ref "" in
-    Queue.iter (fun f ->
+    Queue.iter (fun (f, c_in, wrong, fast) ->
         incr n;
         let proto = Cstruct.get_uint8 f 23 in
         let sport = Cstruct.BE.get_uint16 f 34 in
@@ -401,7 +490,15 @@ let () =
             ~dst:client_ip ~sport ~dport f in
         match Queue.take_opt cl_got with
         | None -> incr bad; if !first_bad = "" then first_bad := "missing frame"
-        | Some g ->
+        | Some (g, c_out) ->
+          if c_out <> want_csum ~takes_blank:cl_takes_blank ~fast c_in then incr flag_bad;
+          (* a wrong full checksum stays as wrong: the rest must be equal *)
+          let g =
+            if wrong && residual g = residual f then begin
+              incr wrong_kept;
+              let g = Cstruct.of_string (Cstruct.to_string g) in
+              Cstruct.BE.set_uint16 g 50 (Cstruct.BE.get_uint16 e 50); g
+            end else g in
           (* a reassembled packet keeps the first fragment's IP id; compare
              it from the TCP header on, and its addresses *)
           let g, e =
@@ -416,26 +513,41 @@ let () =
           end) sent;
     check (Printf.sprintf "reference model, download: %d frames, %d differ %s" !n !bad !first_bad)
       (!bad = 0 && Queue.is_empty cl_got && !n > 0);
+    let n_wrong = Queue.fold (fun k (_, _, w, _) -> if w then k + 1 else k) 0 sent in
+    check (Printf.sprintf "download: a wrong checksum stays exactly as wrong (%d of %d)" !wrong_kept n_wrong)
+      (!wrong_kept = n_wrong && (n_wrong > 0 || not !arg_blank));
+    check (Printf.sprintf "download: the client is told what the netvm said, a blank checksum only if it takes one (%d wrong flags, %d blank at a peer that does not take it)"
+             !flag_bad !blank_at_wrong_peer) (!flag_bad = 0 && !blank_at_wrong_peer = 0);
     (* 4. reference model, ACKs to the netvm *)
     let sent = Queue.create () in
     Queue.clear nv_got;
     let next () =
       let i = Random.int !arg_flows in
+      let c, wrong = pick_csum () in
       let f = tcp_frame ~flags:(if Random.int 10 = 0 then 0xd0 else 0x10) ~tos:(Random.int 4)
           ~smac:mac_cl ~dmac:mac_fcb ~src:client_ip ~dst:(server i) ~sport:(client_port i) ~dport:(server_port i)
           ~seq:(Int32.of_int (Random.bits ())) ~ackn:(Int32.of_int (Random.bits ()))
           (Cstruct.create (if Random.int 4 = 0 then Random.int 600 else 0)) in
-      Queue.push (i, f) sent; cl_write f in
+      let e = expected ~smac:mac_fu ~dmac:mac_nvb ~src:fw_ip ~dst:(server i) ~sport:ports.(i)
+          ~dport:(server_port i) f in
+      Queue.push (e, Cstruct.of_string (Cstruct.to_string (as_sent ~wrong c f)), c, wrong) sent; cl_write ~csum:c f in
     drive ~frames:(total / 4) ~batch:8 (gen_of next) dom_cl;
-    let bad = ref 0 and n = ref 0 in
-    Queue.iter (fun (i, f) ->
+    let bad = ref 0 and n = ref 0 and flag_bad = ref 0 in
+    Queue.iter (fun (e, f, c, wrong) ->
         incr n;
-        let e = expected ~smac:mac_fu ~dmac:mac_nvb ~src:fw_ip ~dst:(server i) ~sport:ports.(i)
-            ~dport:(server_port i) f in
         match Queue.take_opt nv_got with
-        | Some g when Cstruct.equal g e -> ()
-        | _ -> incr bad) sent;
+        | Some (g, c_out) ->
+          if c_out <> want_csum ~takes_blank:nv_takes_blank ~fast:true c then incr flag_bad;
+          let g =
+            if wrong && residual g = residual f then
+              (let g = Cstruct.of_string (Cstruct.to_string g) in
+               Cstruct.BE.set_uint16 g 50 (Cstruct.BE.get_uint16 e 50); g)
+            else g in
+          if not (Cstruct.equal g e) then incr bad
+        | None -> incr bad) sent;
     check (Printf.sprintf "reference model, ACKs: %d frames, %d differ" !n !bad) (!bad = 0 && !n > 0);
+    check (Printf.sprintf "ACKs: the netvm is told what the client said, a blank checksum only if it takes one (%d wrong flags, %d blank at a peer that does not take it)"
+             !flag_bad !blank_at_wrong_peer) (!flag_bad = 0 && !blank_at_wrong_peer = 0);
     (* 5a. aggregated frames from the netvm, for a client that takes GSO
        frames: carried whole (the fast path's limit is the link's frame
        size), checked against the reference model *)
@@ -447,17 +559,22 @@ let () =
         let f = tcp_frame ~tos:(Random.int 4) ~flags:(0x10 lor (Random.int 2 * 0x08) lor (Random.int 4 * 0x40))
             ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip ~sport:(server_port 0) ~dport:ports.(0)
             ~seq:(Int32.of_int (Random.bits ())) ~ackn:1001l payload in
-        Queue.push f sent; nv_write f in
+        (* a Linux netvm's GRO frames come blank, a mirage netvm's full *)
+        let c = if !arg_blank && Random.bool () then c_blank else c_none in
+        Queue.push (as_sent c f, c) sent; nv_write ~csum:c f in
       drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
-      let bad = ref 0 in
-      Queue.iter (fun f ->
+      let bad = ref 0 and flag_bad = ref 0 in
+      Queue.iter (fun (f, c) ->
           let e = expected ~smac:mac_fcb ~dmac:mac_cl ~src:(server 0) ~dst:client_ip ~sport:(server_port 0)
               ~dport:(client_port 0) f in
           match Queue.take_opt cl_got with
-          | Some g when Cstruct.equal g e -> ()
+          | Some (g, c_out) ->
+            if c_out <> want_csum ~takes_blank:cl_takes_blank ~fast:true c then incr flag_bad;
+            if not (Cstruct.equal g e) then incr bad
           | _ -> incr bad) sent;
-      check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ" (Queue.length sent) !bad)
-        (!bad = 0 && Queue.is_empty cl_got)
+      check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ, %d wrong flags"
+               (Queue.length sent) !bad !flag_bad)
+        (!bad = 0 && !flag_bad = 0 && !blank_at_wrong_peer = 0 && Queue.is_empty cl_got)
     end;
     (* 5. aggregated frames from the netvm, for a client that takes no GSO
        frames: cut into segments, never a header-only frame *)
@@ -468,7 +585,8 @@ let () =
         let payload = Cstruct.of_string (String.init (1449 + Random.int 20000) (fun _ -> Char.chr (Random.int 256))) in
         let f = tcp_frame ~flags:(0x10 lor (Random.int 2 * 0x08)) ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip
             ~sport:(server_port 0) ~dport:ports.(0) ~seq:(Int32.of_int (Random.bits ())) ~ackn:1001l payload in
-        Queue.push f sent; nv_write f in
+        let c = if !arg_blank && Random.bool () then c_blank else c_none in
+        Queue.push f sent; nv_write ~csum:c (as_sent c f) in
       drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
       let bad = ref 0 and segs = ref 0 and short = ref 0 in
       Queue.iter (fun f ->
@@ -477,7 +595,8 @@ let () =
           let want = Cstruct.to_string (Cstruct.sub i 52 (tot - 52)) in
           let got = Buffer.create tot in
           while Buffer.length got < String.length want && not (Queue.is_empty cl_got) do
-            let g = Queue.pop cl_got in
+            let g, c_out = Queue.pop cl_got in
+            if c_out <> c_none then incr bad;
             incr segs;
             if Cstruct.length g <= 14 then incr short
             else begin
@@ -504,11 +623,13 @@ let () =
       tcp_frame ~smac:mac_nvb ~dmac:mac_fu ~src:(server i) ~dst:fw_ip ~sport:(server_port i)
         ~dport:ports.(i) ~seq:(Int32.of_int (k * plen)) ~ackn:1001l
         (Cstruct.of_string (String.init plen (fun j -> Char.chr ((j * 7 + k) land 0xff)))))) in
+  let nvc = match !arg_nvcsum with "blank" -> c_blank | "validated" -> c_valid | _ -> c_none in
+  if nvc = c_blank then Array.iter (Array.iter make_blank) down;
   let cnt = ref 0 in
   let gen, gdom =
     if !arg_ackonly then
       gen_of (fun () -> incr cnt; cl_write acks.(!cnt mod !arg_flows).((!cnt / !arg_flows) land 15)), dom_cl
-    else gen_of (fun () -> incr cnt; nv_write down.(!cnt mod !arg_flows).((!cnt / !arg_flows) land 15)), dom_nv in
+    else gen_of (fun () -> incr cnt; nv_write ~csum:nvc down.(!cnt mod !arg_flows).((!cnt / !arg_flows) land 15)), dom_nv in
   drive ~frames:(min 20000 !arg_frames) ~batch:!arg_batch gen gdom;
   reset_acct ();
   let g0 = Gc.quick_stat () in

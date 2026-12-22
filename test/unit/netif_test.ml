@@ -36,7 +36,7 @@ let front ~dom ~backend =
   St.current := dom;
   incr next_vif;
   now (N.test_front ~vif_id:!next_vif ~backend_id:backend ~mac:(mac "00:16:3e:5e:6c:05")
-         ~mtu:1500 ~peer_accepts_gso_v4:false)
+         ~mtu:1500 ~peer_accepts_gso_v4:false ())
 
 (* The uplink's first refill, its 256 requests, with the netvm's req_event
    set beforehand to [req_event]: the notifications it sends. *)
@@ -55,7 +55,7 @@ let client () =
   let cl = front ~dom:dom_cl ~backend:dom_fw in
   St.current := dom_fw;
   let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
-                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false) in
+                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false ()) in
   cl, fc
 
 let write fc =
@@ -95,7 +95,7 @@ let () =
   let cl = front ~dom:dom_cl ~backend:dom_fw in
   St.current := dom_fw;
   let fc = now (N.test_back ~domid:dom_cl ~device_id:0 ~frontend_mac:(mac "00:16:3e:5e:6c:14")
-                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false) in
+                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false ()) in
   St.current := dom_cl;
   now (N.test_post_receive cl);
   let sring = N.test_rx_sring cl in
@@ -154,6 +154,59 @@ let () =
     (Lwt.state listening = Lwt.Return (Ok ()) && N.test_closed fc && write fc = `Disconnected);
   check (Printf.sprintf "broken ring, found by listen: torn down once (%d)" !teardowns)
     (not (Lwt_switch.is_on switch) && !teardowns = 1);
+  (* checksum flags on the wire, spelt as io/netif.h and Linux spell them:
+     on the receive ring data_validated is bit 0 and csum_blank bit 1, on
+     the transmit ring the other way round; blank always goes with
+     data_validated; and each end hands its listener the same Netif.Csum
+     the other end wrote *)
+  let flags_seen = ref [] in
+  let wire = ref [] in
+  let csum_pair () =
+    St.current := dom_cl;
+    incr next_vif;
+    let cl = now (N.test_front ~vif_id:!next_vif ~backend_id:dom_fw ~mac:(mac "00:16:3e:5e:6c:05")
+                    ~mtu:1500 ~peer_accepts_gso_v4:false ~peer_takes_csum_blank:true ()) in
+    St.current := dom_fw;
+    let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
+                    ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false
+                    ~peer_takes_csum_blank:true ()) in
+    St.current := dom_cl;
+    ignore (N.listen_csum cl (fun _ ~csum ~gso_size:_ -> flags_seen := ("rx", csum) :: !flags_seen; Lwt.return_unit));
+    St.current := dom_fw;
+    ignore (N.listen_csum fc (fun _ ~csum ~gso_size:_ -> flags_seen := ("tx", csum) :: !flags_seen; Lwt.return_unit));
+    drain ();
+    cl, fc in
+  List.iter (fun c ->
+      let cl, fc = csum_pair () in
+      (* the firewall's backend to the client: a receive response *)
+      St.current := dom_fw;
+      ignore (N.write_csum fc ~csum:c ~gso_size:0 ~size:60 (fun b -> Cstruct.memset b 0x55; 60));
+      let rx_flags = Cstruct.LE.get_uint16 (N.test_rx_sring cl) (64 + 4) in
+      drain ();
+      (* the client's frontend to the firewall: a transmit request *)
+      St.current := dom_cl;
+      ignore (N.write_csum cl ~csum:c ~gso_size:0 ~size:60 (fun b -> Cstruct.memset b 0x55; 60));
+      let tx_flags = Cstruct.LE.get_uint16 (N.test_tx_sring cl) (64 + 6) in
+      drain ();
+      wire := (c, rx_flags, tx_flags) :: !wire)
+    [ Netif.Csum.none; Netif.Csum.validated; Netif.Csum.blank ];
+  let want = [ (Netif.Csum.none, 0, 0); (Netif.Csum.validated, 1, 2); (Netif.Csum.blank, 3, 3) ] in
+  check (Printf.sprintf "checksum flags on the wire: %s"
+           (String.concat ", " (List.rev_map (fun (c, r, t) -> Printf.sprintf "%d: rx %d tx %d" c r t) !wire)))
+    (List.rev !wire = want);
+  check "checksum flags: each listener gets what the other end wrote"
+    (List.rev !flags_seen = [ ("rx", 0); ("tx", 0); ("rx", 1); ("tx", 1); ("rx", 2); ("tx", 2) ]);
+  (* a blank checksum only to a peer that takes it *)
+  let _, fc = client () in
+  St.current := dom_fw;
+  check "checksum flags: blank refused for a peer that does not take it"
+    (match N.write_csum fc ~csum:Netif.Csum.blank ~gso_size:0 ~size:60 (fun _ -> 60) with
+     | exception Invalid_argument _ -> true | _ -> false);
+  check "checksum flags: a peer takes blank only with feature-ipv6-csum-offload and without feature-no-csum-offload"
+    (N.test_takes_blank ~no_csum_offload:false ~ipv6_csum_offload:true
+     && not (N.test_takes_blank ~no_csum_offload:false ~ipv6_csum_offload:false)
+     && not (N.test_takes_blank ~no_csum_offload:true ~ipv6_csum_offload:true)
+     && not (N.test_takes_blank ~no_csum_offload:true ~ipv6_csum_offload:false));
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

@@ -5,21 +5,43 @@
    translates it, and marshals a new packet into the link's buffer:
    about 1500 words allocated and 2-3 us per frame, nearly all of it per
    frame, not per byte. Here a TCP segment of a flow the NAT table already
-   knows is rewritten where it lies, and the result is byte for byte what
-   the slow path would have sent: the slow path's marshallers clear the
-   IPv4 TOS byte (DSCP and ECN), the TCP reserved bits, NS, CWR and ECE,
-   and the urgent pointer, and recompute both checksums in full, so this
-   does the same. The TCP checksum is recomputed rather than updated
-   incrementally on purpose: Linux netfronts send their own packets with a
-   blank (offloaded) checksum, which only a full recomputation repairs.
+   knows is rewritten where it lies, as the slow path would have sent it:
+   the slow path's marshallers clear the IPv4 TOS byte (DSCP and ECN), the
+   TCP reserved bits, NS, CWR and ECE, and the urgent pointer, so this
+   does the same.
+
+   Checksums. The IPv4 header checksum is checked (a packet whose header
+   checksum is wrong goes to the slow path, which repairs it, as it always
+   did) and recomputed over the 20 bytes. The TCP checksum is never summed
+   over the payload here; what is done with it depends on what the sender
+   said about it (Netif.Csum, from the ring flags):
+   - a full checksum (none or validated): updated for the words the rewrite
+     changes (RFC 1624, eqn. 3), which gives exactly what a recomputation
+     gives when it was right, and keeps the error when it was wrong;
+   - a blank one (csum_blank: a Linux netfront or netback leaves its TCP
+     checksums to be completed, the field holding the folded pseudo-header
+     sum): only the addresses are in that sum, so only they are updated, as
+     Linux's inet_proto_csum_replace4 (..., pseudohdr = true) does, and the
+     packet goes on flagged blank to a peer that takes that
+     (Netif.peer_takes_csum_blank); for any other peer the checksum is
+     completed over the segment, once.
+   The flag the receiver gets says no more than the sender did:
+   data_validated only if the sender said so (or blank, which implies it),
+   none after a completion, as Linux sends a packet it checksummed itself.
+
+   A wrong full checksum is the one difference from the slow path, which
+   parses without checking any checksum and marshals a fresh one, repairing
+   it. Forwarding it still wrong is what a Linux router does; the receiver
+   drops the segment. The slow path never drops a packet for its checksum,
+   so the fast path still forwards nothing the slow path would drop.
 
    Anything the slow path would treat differently goes to the slow path:
-   IP options, fragments, TTL 0, the URG flag, and TCP options that the
-   slow path would not marshal back exactly as they came, or would not
-   parse at all: an MSS option below 88, mirage-tcpip's floor, makes its
-   parser reject the segment, which the slow path then drops (see
-   [options_round_trip]). test/unit/fast_path_test.ml compares the two on
-   random packets. *)
+   IP options, fragments, TTL 0, the URG flag, a wrong IPv4 header
+   checksum, and TCP options that the slow path would not marshal back
+   exactly as they came, or would not parse at all: an MSS option below 88,
+   mirage-tcpip's floor, makes its parser reject the segment, which the
+   slow path then drops (see [options_round_trip]).
+   test/unit/fast_path_test.ml compares the two on random packets. *)
 
 type candidate = {
   src : Ipaddr.V4.t;
@@ -69,6 +91,15 @@ let options_round_trip opts =
   in
   go 0
 
+(* The 20-byte IPv4 header [ip] starts with sums, with its checksum, to
+   0xffff (RFC 1071). *)
+let ipv4_header_ok ip =
+  let rec sum i acc = if i = 20 then acc else sum (i + 2) (acc + Cstruct.BE.get_uint16 ip i) in
+  let s = sum 0 0 in
+  let s = (s land 0xffff) + (s lsr 16) in
+  let s = (s land 0xffff) + (s lsr 16) in
+  s = 0xffff
+
 (* [candidate ip] is [Some c] if [ip], an IPv4 packet starting at its
    header (link padding may follow), is a TCP segment this path rewrites
    exactly as the slow path would; the NAT lookup is still to be done. *)
@@ -80,6 +111,7 @@ let candidate ip =
     if len < 40 || len > buf_len then None
     else if Cstruct.BE.get_uint16 ip 6 land 0x3fff <> 0 then None (* a fragment *)
     else if Cstruct.get_uint8 ip 8 = 0 then None (* TTL exceeded *)
+    else if not (ipv4_header_ok ip) then None
     else
       let tcp = Cstruct.shift ip 20 in
       let data_offset = (Cstruct.get_uint8 tcp 12 lsr 4) * 4 in
@@ -96,28 +128,60 @@ let candidate ip =
             len;
           }
 
-let pseudoheader = Cstruct.create 12
+(* One's-complement arithmetic on 16-bit words held in OCaml ints. A sum
+   of up to a few dozen terms below 2^17 folds to 16 bits in two steps. *)
+let fold x =
+  let x = (x land 0xffff) + (x lsr 16) in
+  (x land 0xffff) + (x lsr 16)
+
+(* The change of a 16-bit word from [o] to [n], to add to a sum:
+   ~m + m' in RFC 1624's terms. *)
+let delta o n = (lnot o land 0xffff) + n
+
+let delta32 o n =
+  let o = Int32.to_int o land 0xffff_ffff and n = Int32.to_int n land 0xffff_ffff in
+  delta (o lsr 16) (n lsr 16) + delta (o land 0xffff) (n land 0xffff)
 
 (* Rewrite a [candidate]'s first [len] bytes in place, as translated to
-   [src]:[src_port] -> [dst]:[dst_port]. *)
-let rewrite ip ~len ~src ~dst ~src_port ~dst_port =
+   [src]:[src_port] -> [dst]:[dst_port]. [csum] is what its sender said
+   about its TCP checksum (Netif.Csum); [blank_ok] whether the peer it goes
+   to takes a blank one. Returns what to tell that peer (Netif.Csum). *)
+let rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum ~blank_ok =
   let src32 = Ipaddr.V4.to_int32 src and dst32 = Ipaddr.V4.to_int32 dst in
+  let tcp = Cstruct.shift ip 20 in
+  (* the changes the pseudo-header sees, and the header's own *)
+  let d_pseudo =
+    delta32 (Cstruct.BE.get_uint32 ip 12) src32 + delta32 (Cstruct.BE.get_uint32 ip 16) dst32
+  in
+  let w12 = Cstruct.BE.get_uint16 tcp 12 and w18 = Cstruct.BE.get_uint16 tcp 18 in
+  let w12' = w12 land 0xf03f in
+  let d_header =
+    delta (Cstruct.BE.get_uint16 tcp 0) src_port
+    + delta (Cstruct.BE.get_uint16 tcp 2) dst_port
+    + delta w12 w12' + delta w18 0
+  in
   Cstruct.set_uint8 ip 1 0;
   Cstruct.set_uint8 ip 8 (Cstruct.get_uint8 ip 8 - 1);
   Cstruct.BE.set_uint32 ip 12 src32;
   Cstruct.BE.set_uint32 ip 16 dst32;
   Cstruct.BE.set_uint16 ip 10 0;
   Cstruct.BE.set_uint16 ip 10 (Tcpip_checksum.ones_complement (Cstruct.sub ip 0 20));
-  let tcp = Cstruct.sub ip 20 (len - 20) in
   Cstruct.BE.set_uint16 tcp 0 src_port;
   Cstruct.BE.set_uint16 tcp 2 dst_port;
-  Cstruct.set_uint8 tcp 12 (Cstruct.get_uint8 tcp 12 land 0xf0);
-  Cstruct.set_uint8 tcp 13 (Cstruct.get_uint8 tcp 13 land 0x3f);
+  Cstruct.BE.set_uint16 tcp 12 w12';
   Cstruct.BE.set_uint16 tcp 18 0;
-  Cstruct.BE.set_uint16 tcp 16 0;
-  Cstruct.BE.set_uint32 pseudoheader 0 src32;
-  Cstruct.BE.set_uint32 pseudoheader 4 dst32;
-  Cstruct.set_uint8 pseudoheader 8 0;
-  Cstruct.set_uint8 pseudoheader 9 6;
-  Cstruct.BE.set_uint16 pseudoheader 10 (len - 20);
-  Cstruct.BE.set_uint16 tcp 16 (Tcpip_checksum.ones_complement_list [ pseudoheader; tcp ])
+  let field = Cstruct.BE.get_uint16 tcp 16 in
+  if csum <> Netif.Csum.blank then begin
+    (* a full checksum: HC' = ~(~HC + ~m + m') *)
+    Cstruct.BE.set_uint16 tcp 16 (lnot (fold ((lnot field land 0xffff) + d_pseudo + d_header)) land 0xffff);
+    csum
+  end else begin
+    (* a pseudo-header sum, not complemented *)
+    Cstruct.BE.set_uint16 tcp 16 (fold (field + d_pseudo));
+    if blank_ok then Netif.Csum.blank
+    else begin
+      (* completed over the segment, the pseudo-header sum in place *)
+      Cstruct.BE.set_uint16 tcp 16 (Tcpip_checksum.ones_complement (Cstruct.sub tcp 0 (len - 20)));
+      Netif.Csum.none
+    end
+  end
