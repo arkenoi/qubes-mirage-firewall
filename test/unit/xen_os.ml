@@ -2,8 +2,8 @@
    domain lives in this one process, with one grant table, event channels
    linked in pairs and Activations driven by a run queue that the test's main
    loop drains. Each hypervisor-mediated operation is counted per domain,
-   since what it costs on Xen cannot be measured here. Xenstore is not
-   simulated: Xs answers nothing. *)
+   since what it costs on Xen cannot be measured here. Xenstore is one
+   table of paths, empty unless a test fills it. *)
 
 module Stats = struct
   (* per-"domain" counters, indexed by the domain tag the bench sets *)
@@ -127,6 +127,8 @@ module Xen = struct
   end
   let nr = 1 lsl 16
   let table : Io_page.t option array = Array.make nr None
+  (* any 32 bits can stand in a slot where a grant reference is read *)
+  let granted g = if g < 0 || g >= nr then None else table.(g)
 
   module Import = struct
     type t = { domid : int; ref : Gntref.t }
@@ -137,7 +139,7 @@ module Xen = struct
       let unmap _ = Ok ()
     end
     let map_exn g ~writable:_ =
-      match table.(g.ref) with Some p -> p | None -> failwith "fake map: no grant"
+      match granted g.ref with Some p -> p | None -> failwith "fake map: no grant"
     let map g ~writable = try Ok (map_exn g ~writable) with Failure m -> Error (`Msg m)
     let mapv_exn _ ~writable:_ = failwith "mapv not faked"
     let mapv _ ~writable:_ = Error (`Msg "mapv not faked")
@@ -152,7 +154,7 @@ module Xen = struct
     let call () = let s = Stats.cur () in s.Stats.gnt_copy_calls <- s.Stats.gnt_copy_calls + 1
     let copy_from ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =
       call ();
-      match table.(gref) with
+      match granted gref with
       | None -> Error (`Msg "fake copy_from: no grant")
       | Some _ when gref = !Stats.fail_gref -> Error (`Msg "fake copy_from: failed")
       | Some src ->
@@ -161,7 +163,7 @@ module Xen = struct
         Ok ()
     let copy_to ~src ~src_off ~domid:_ ~gref ~dst_off ~len =
       call ();
-      match table.(gref) with
+      match granted gref with
       | None -> Error (`Msg "fake copy_to: no grant")
       | Some _ when gref = !Stats.fail_gref -> Error (`Msg "fake copy_to: failed")
       | Some dst ->
@@ -210,7 +212,7 @@ module Xen = struct
             t.pending.(k) <- false;
             let g = t.gref.(k) in
             t.status.(k) <-
-              (match table.(g) with
+              (match granted g with
                | None -> -3
                | Some _ when g = !Stats.fail_gref -> -1
                | Some remote ->
@@ -280,17 +282,45 @@ module Memory = struct
   let trim () = ()
 end
 
-(* Xenstore is out of the tests' scope: anything that reaches it fails. *)
+(* Xenstore: one table for every domain, each path as its reader spells it
+   (a client's own directory is relative, "device/vif/0"). No permissions,
+   no watches: [wait] looks again after every write. *)
 module Xs = struct
   type client = unit
   type handle = unit
-  let no () = Lwt.fail_with "xenstore is not simulated"
-  let make () = no ()
-  let immediate () _ = no ()
-  let transaction () _ = no ()
-  let wait () _ = no ()
+  let store : (string, string) Hashtbl.t = Hashtbl.create 16
+  let changed : unit Lwt_condition.t = Lwt_condition.create ()
+  let make () = Lwt.return_unit
+  let immediate () f = f ()
+  let transaction = immediate
+  let read () path =
+    match Hashtbl.find_opt store path with
+    | Some v -> Lwt.return v
+    | None -> Lwt.fail (Xs_protocol.Enoent path)
+  let write () path v =
+    Hashtbl.replace store path v;
+    Lwt_condition.broadcast changed ();
+    Lwt.return_unit
+  let rm () path =
+    Hashtbl.remove store path;
+    Lwt_condition.broadcast changed ();
+    Lwt.return_unit
+  let rec wait () f =
+    let open Lwt.Infix in
+    Lwt.catch (fun () -> f () >|= Option.some)
+      (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
+    | Some x -> Lwt.return x
+    | None -> Lwt_condition.wait changed >>= fun () -> wait () f
+  let no () = Lwt.fail_with "not simulated"
   let directory () _ = no ()
-  let read () _ = no ()
-  let write () _ _ = no ()
-  let rm () _ = no ()
+  let suspend () = no ()
+  let resume () = no ()
+  let mkdir () _ = no ()
+  let setperms () _ _ = no ()
+  let debug () _ = no ()
+  let getdomainpath () _ = no ()
+  let watch () _ _ = no ()
+  let unwatch () _ _ = no ()
+  let introduce () _ _ _ = no ()
+  let set_target () _ _ = no ()
 end

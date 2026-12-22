@@ -1,0 +1,409 @@
+diff --git a/lib/assemble.ml b/lib/assemble.ml
+index 3e9bee3..002a7b3 100644
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -50,6 +50,7 @@ type packet = {
+ type dropped = {
+   dropped_fragments: fragment list;
+   dropped_extra_ids: int list; (* as [packet.extra_ids] *)
++  why: string; (* "" where the reader has logged it *)
+ }
+ 
+ type assembled = (packet, dropped) result
+@@ -195,7 +196,8 @@ module Make_Reader(C : CHANNEL) = struct
+ 
+   let dropped msgs =
+     Error { dropped_fragments = List.map fragment_of_msg msgs;
+-            dropped_extra_ids = List.concat_map extra_ids_of_msg msgs }
++            dropped_extra_ids = List.concat_map extra_ids_of_msg msgs;
++            why = "" }
+ 
+   let rec group_into_packets = function
+     | [] -> []
+@@ -273,6 +275,115 @@ end
+ module RX_Reader = Make_Reader(RX_Channel)
+ module TX_Reader = Make_Reader(TX_Channel)
+ 
++(* PATCH (qubes-mirage-firewall): the transmit ring of a client that was told
++   it may send GSO frames (feature-gso-tcpv4), read as Linux's netback reads
++   it (drivers/net/xen-netback/netback.c, xenvif_tx_build_gops): a request
++   for the whole frame; when it says extra_info, descriptors in the slots
++   right after it, the last of each type counting; then, when it says
++   more_data, a request for each further piece until one does not say it.
++
++   What Linux drops a frame for, or disables the device for, drops the frame
++   here: more than 18 requests after the first (XEN_NETBK_LEGACY_SLOTS_MAX),
++   pieces of more bytes than the frame, a first piece of less than an
++   Ethernet header, a piece past its page, a descriptor of an unknown type
++   or for a multicast list (feature-multicast-control is never written), a
++   GSO descriptor of no size or for anything but TCP over IPv4, a frame cut
++   short at the end of what was pushed. A frame is refused only once its
++   last slot has been read, so the next frame is read from the right slot,
++   and each slot read belongs to exactly one result: the peer has every
++   one of them back. *)
++module TX_GSO_Reader = struct
++  let max_requests = 19
++  let ethernet_header_size = 14
++  let page_size = 4096
++
++  type frame = {
++    first: TX.Request.t;
++    mutable left: int; (* the frame's bytes no further request has claimed: the first piece *)
++    mutable further: fragment list; (* last first; bound: the ring's slots *)
++    mutable requests: int;
++    mutable descriptors: int;
++    mutable mss: int; (* a GSO descriptor's; 0: none *)
++    mutable multicast: bool; (* not a frame: its one request, whatever it says of more *)
++    mutable refused: string; (* what for, first reason; "": not *)
++  }
++
++  let refuse f why = if f.refused = "" then f.refused <- why
++
++  let descriptor f e =
++    f.descriptors <- f.descriptors + 1;
++    let typ = e.Extra.typ in
++    if typ = Extra.type_gso then begin
++      if e.Extra.gso_size = 0 then refuse f "a GSO descriptor of no size"
++      else if e.Extra.gso_type <> Extra.gso_type_tcpv4 then
++        refuse f "a GSO descriptor for something other than TCP over IPv4";
++      f.mss <- e.Extra.gso_size
++    end else if typ = Extra.type_mcast_add || typ = Extra.type_mcast_del then begin
++      f.multicast <- true;
++      refuse f "a multicast request"
++    end else if typ = 0 || typ > Extra.type_xdp then
++      refuse f "a descriptor of an unknown type"
++    (* a hash or an XDP headroom qualifies the frame, and says nothing we use *)
++
++  let further f (r : TX.Request.t) =
++    f.requests <- f.requests + 1;
++    if f.requests > max_requests then refuse f "more than 19 requests";
++    if r.TX.Request.size > f.left then refuse f "pieces of more bytes than the frame"
++    else f.left <- f.left - r.TX.Request.size;
++    if r.TX.Request.offset + r.TX.Request.size > page_size then refuse f "a piece past its page";
++    f.further <-
++      { id = r.TX.Request.id; offset = r.TX.Request.offset; size = r.TX.Request.size; gref = r.TX.Request.gref }
++      :: f.further
++
++  let close f =
++    let first = f.first in
++    if f.left < ethernet_header_size then refuse f "a first piece shorter than an Ethernet header"
++    else if first.TX.Request.offset + f.left > page_size then refuse f "a first piece past its page";
++    let fragments =
++      { id = first.TX.Request.id; offset = first.TX.Request.offset; size = f.left; gref = first.TX.Request.gref }
++      :: List.rev f.further
++    in
++    (* only their number counts: a descriptor's slot has no id *)
++    let extra_ids = List.init f.descriptors (fun _ -> 0) in
++    if f.refused = "" then
++      Ok { total_size = first.TX.Request.size; fragments; extra_ids;
++           flags = first.TX.Request.flags; gso_size = f.mss }
++    else Error { dropped_fragments = fragments; dropped_extra_ids = extra_ids; why = f.refused }
++
++  let read_packets ack_fn =
++    let packets = ref [] in
++    let current = ref None in
++    let descriptors = ref false in (* the next slot is one *)
++    let finish f = packets := close f :: !packets; current := None in
++    ack_fn (fun slot ->
++      match !current with
++      | None ->
++        let first = TX.Request.read_unchecked slot in
++        let f = { first; left = first.TX.Request.size; further = []; requests = 1; descriptors = 0;
++                  mss = 0; multicast = false; refused = "" } in
++        if Flags.(mem extra_info) first.TX.Request.flags then begin
++          descriptors := true;
++          current := Some f
++        end else if Flags.(mem more_data) first.TX.Request.flags then current := Some f
++        else finish f
++      | Some f when !descriptors ->
++        (match Extra.read slot with
++         | Ok e ->
++           descriptor f e;
++           descriptors := e.Extra.flags land Extra.flag_more <> 0
++         | Error e -> refuse f e; descriptors := false);
++        if not (!descriptors || (Flags.(mem more_data) f.first.TX.Request.flags && not f.multicast))
++        then finish f
++      | Some f ->
++        let r = TX.Request.read_unchecked slot in
++        further f r;
++        if not (Flags.(mem more_data) r.TX.Request.flags) then finish f);
++    (match !current with
++     | Some f -> refuse f "requests cut short"; finish f
++     | None -> ());
++    List.rev !packets
++end
++
+ module type IO = sig
+   val read_packets :
+     with_extras:bool -> ack_fn:((Cstruct.t -> unit) -> unit) -> assembled list
+@@ -283,5 +394,7 @@ module RX_IO : IO = struct
+ end
+ 
+ module TX_IO : IO = struct
+-  let read_packets ~with_extras ~ack_fn = TX_Reader.read_packets ~with_extras ack_fn
++  let read_packets ~with_extras ~ack_fn =
++    if with_extras then TX_GSO_Reader.read_packets ack_fn
++    else TX_Reader.read_packets ~with_extras ack_fn
+ end
+diff --git a/lib/assemble.mli b/lib/assemble.mli
+index 7526e23..a5b2fbc 100644
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -50,6 +50,7 @@ type dropped = {
+   dropped_fragments: fragment list;
+   dropped_extra_ids: int list;
+       (** Ring ids of the descriptors' slots, as [extra_ids] of a packet. *)
++  why: string; (** What for, or [""] where the reader has logged it. *)
+ }
+ 
+ type assembled = (packet, dropped) result
+@@ -71,4 +72,10 @@ module RX_IO : IO
+ 
+ module TX_IO : IO
+ (** Transmit ring: the first request announces the whole packet, and its own
+-    fragment is what remains once the others are subtracted. *)
++    fragment is what remains once the others are subtracted.
++
++    PATCH (qubes-mirage-firewall): with [with_extras] the peer is held to
++    what Linux's netback takes (see TX_GSO_Reader): at most 19 requests, each
++    piece within its page, their sizes adding up. Such a packet's fragments
++    sum up to its [total_size], and of its [extra_ids] only the number says
++    anything. *)
+diff --git a/lib/extra.ml b/lib/extra.ml
+index 0a1063e..53cb693 100644
+--- a/lib/extra.ml
++++ b/lib/extra.ml
+@@ -6,6 +6,10 @@ let type_gso = 1
+ let type_mcast_add = 2
+ let type_mcast_del = 3
+ let type_hash = 4
++let type_xdp = 5
++
++(* XEN_NETIF_EXTRA_FLAG_MORE: another descriptor follows this one. *)
++let flag_more = 1
+ 
+ (* Which protocol the peer is asked to segment, from io/netif.h. *)
+ let gso_type_none = 0
+diff --git a/lib/extra.mli b/lib/extra.mli
+index c324cd2..054e600 100644
+--- a/lib/extra.mli
++++ b/lib/extra.mli
+@@ -5,6 +5,10 @@ val type_gso : int
+ val type_mcast_add : int
+ val type_mcast_del : int
+ val type_hash : int
++val type_xdp : int
++
++val flag_more : int
++(** Another descriptor follows this one. *)
+ 
+ (** GSO types, from io/netif.h. *)
+ 
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 9a0201a..43fd712 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -54,6 +54,9 @@ type ending =
+          cleared: the marshallers expect zeroed memory. Only touched under
+          tx_mutex. *)
+       tx_scratch: Io_page.t ;
++      (* PATCH (qubes-mirage-firewall): the frames dropped for what their
++         slots said, when the client may send GSO frames. *)
++      mutable refused: int ;
+     }
+ 
+ type transport = {
+@@ -941,7 +944,7 @@ module Make(C: S.CONFIGURATION) = struct
+     Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
+-                        tx_scratch = Io_page.get 1 } in
++                        tx_scratch = Io_page.get 1 ; refused = 0 } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+       mac; mtu;
+@@ -1051,7 +1054,7 @@ module Make(C: S.CONFIGURATION) = struct
+               transport.peer_domid transport.vif_id (Printexc.to_string ex));
+             Lwt.return_unit)))
+ 
+-  let create_backend_device ?(on_closed = fun () -> Lwt.return_unit)
++  let create_backend_device ?(on_closed = fun () -> Lwt.return_unit) ?(accept_gso = false)
+       ~switch ~domid ~device_id () =
+     let id = `Server (domid, device_id) in
+     let cleanup = Cleanup.create () in
+@@ -1062,11 +1065,12 @@ module Make(C: S.CONFIGURATION) = struct
+     Cleanup.push cleanup (fun () -> C.disconnect_backend id);
+     C.read_backend_mac id >>= fun mac ->
+     C.read_frontend_mac id >>= fun frontend_mac ->
+-    (* Do not invite the peer to send what we could not pass on. Only a backend
+-       attaches a GSO descriptor, so a frame we accept here and have to forward
+-       out of a frontend would need fragmenting, which don't-fragment forbids
+-       and which loses the packet. Revisit once the frontend can aggregate. *)
+-    let backend_features = { Features.supported with gso_tcpv4 = false } in
++    (* Do not invite the peer to send what we could not pass on: a frame we
++       accept here and forward out of a link that takes no GSO frames would
++       need fragmenting, which don't-fragment forbids and which loses the
++       packet. PATCH (qubes-mirage-firewall): so only for a caller that asks,
++       and then passes such frames on whole or cuts them into segments. *)
++    let backend_features = { Features.supported with gso_tcpv4 = accept_gso } in
+     (* Gate before announcing InitWait; a first connection passes straight through. *)
+     (if Hashtbl.mem broken_vifs (domid, device_id) then begin
+        Log.info (fun f -> f "[Backend] dom:%d/vif:%d broke its ring; waiting for its frontend to reset"
+@@ -1119,10 +1123,10 @@ module Make(C: S.CONFIGURATION) = struct
+             (fun _ -> Lwt.return_unit)));
+     Lwt.return dev
+ 
+-  let make_backend ?on_closed ~domid ~device_id () =
++  let make_backend ?on_closed ?accept_gso ~domid ~device_id () =
+     let switch = Lwt_switch.create () in
+     Lwt.catch
+-      (fun () -> create_backend_device ?on_closed ~switch ~domid ~device_id ())
++      (fun () -> create_backend_device ?on_closed ?accept_gso ~switch ~domid ~device_id ())
+       (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
+ 
+   (* Returns a thread that completes once the peer has answered for every
+@@ -1304,6 +1308,19 @@ module Make(C: S.CONFIGURATION) = struct
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
++  (* PATCH (qubes-mirage-firewall): a client can send any number of frames
++     its slots are refused for: said for the first, the tenth, the hundredth
++     and so on. *)
++  let count_refused t why =
++    match t.ending with
++    | Front _ -> ()
++    | Back b ->
++      b.refused <- b.refused + 1;
++      let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10)) in
++      if power_of_ten b.refused then
++        Log.warn (fun f -> f "[Backend-RX] dom:%d/vif:%d: dropped %d frame(s) for their slots, the last for %s"
++          t.peer_domid t.vif_id b.refused why)
++
+   (* PATCH (qubes-mirage-firewall): a backend's packets, their fragments
+      copied out of the peer's pages in batches (see Copies), a chunk of at
+      most Copies.capacity fragments at a time: each fragment answered with
+@@ -1332,6 +1349,8 @@ module Make(C: S.CONFIGURATION) = struct
+         List.map (function
+             | Ok packet when List.length packet.Assemble.fragments <= Copies.capacity ->
+               let ops = List.map (fun frag ->
++                  (* a piece of no bytes costs its slot, no copy *)
++                  if frag.Assemble.size = 0 && nf.t.accepts_gso_v4 then (frag, Copies.rx_page 0, -1) else
+                   let page = Copies.rx_page !next in
+                   incr next;
+                   incr Totals.grant_copies;
+@@ -1350,9 +1369,11 @@ module Make(C: S.CONFIGURATION) = struct
+       Copies.run ();
+       let ready =
+         List.filter_map (function
+-            | Error (`Unassembled { Assemble.dropped_fragments = frags; dropped_extra_ids }) ->
+-              Log.warn (fun f -> f "[Backend-RX] Dropping unassembled packet (%d fragments)"
+-                (List.length frags));
++            | Error (`Unassembled { Assemble.dropped_fragments = frags; dropped_extra_ids; why }) ->
++              if why = "" then
++                Log.warn (fun f -> f "[Backend-RX] Dropping unassembled packet (%d fragments)"
++                  (List.length frags))
++              else count_refused nf.t why;
+               Unified_RX_Ops.refuse tx_ring frags dropped_extra_ids;
+               None
+             | Error (`Too_many packet) ->
+@@ -1363,7 +1384,7 @@ module Make(C: S.CONFIGURATION) = struct
+             | Ok (packet, ops) ->
+               let ok = ref true in
+               List.iter (fun (frag, _, k) ->
+-                  let st = Xen_os.Xen.Import.Batch.status Copies.batch k in
++                  let st = if k < 0 then 0 else Xen_os.Xen.Import.Batch.status Copies.batch k in
+                   if st <> 0 then begin
+                     ok := false;
+                     Log.err (fun f -> f "[Backend-RX] grant copy failed for id %d: status %d"
+@@ -1375,16 +1396,23 @@ module Make(C: S.CONFIGURATION) = struct
+               Unified_RX_Ops.answer_extras tx_ring packet.Assemble.extra_ids;
+               if not !ok then None
+               else begin
+-                (* bound: a transmit request's 16-bit size, one packet at a
++                (* bound: a transmit request's 16-bit size, a chunk's packets
++                   together at most Copies.capacity pages, one packet at a
+                    time handed up and dropped by the callback *)
+-                let data = Cstruct.create packet.Assemble.total_size in
++                let size = packet.Assemble.total_size in
++                (* not zeroed first where the reader has made sure that the
++                   pieces fill it *)
++                let data = if nf.t.accepts_gso_v4 then Cstruct.create_unsafe size else Cstruct.create size in
+                 let at = ref 0 in
+                 List.iter (fun (frag, page, _) ->
+                     Cstruct.blit (Io_page.to_cstruct page) frag.Assemble.offset data !at frag.Assemble.size;
+                     at := !at + frag.Assemble.size) ops;
+-                Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+-                count_rx nf.t packet.Assemble.total_size;
+-                Some (data, Csum.of_flags ~back:true packet.Assemble.flags, packet.Assemble.gso_size)
++                if !at <> size then None
++                else begin
++                  Stats.rx nf.t.stats (Int64.of_int size);
++                  count_rx nf.t size;
++                  Some (data, Csum.of_flags ~back:true packet.Assemble.flags, packet.Assemble.gso_size)
++                end
+               end) planned
+       in
+       Copies.finish ();
+@@ -1486,7 +1514,7 @@ module Make(C: S.CONFIGURATION) = struct
+       | Ok ({ Assemble.fragments = [ frag ]; extra_ids = []; _ } as packet) when in_place_ok ->
+         check_open nf.t;
+         in_place nf packet frag callback
+-      | Error { Assemble.dropped_fragments = frags; dropped_extra_ids } ->
++      | Error { Assemble.dropped_fragments = frags; dropped_extra_ids; why = _ } ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+         (* end_access, there and below, waits while the backend still has
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 4be708b..4fa6e2d 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -54,7 +54,16 @@ module Make (C : S.CONFIGURATION) : sig
+   (* Fires once the connection is over and torn down. The vif still exists, so the
+      caller may connect again - that is how a guest that closes gets its network back. *)
+   val make_backend :
+-    ?on_closed:(unit -> unit Lwt.t) -> domid:int -> device_id:int -> unit -> t Lwt.t
++    ?on_closed:(unit -> unit Lwt.t) -> ?accept_gso:bool -> domid:int -> device_id:int -> unit -> t Lwt.t
++  (** PATCH (qubes-mirage-firewall): with [accept_gso] (off by default) the
++      client is told that it may send TCP over IPv4 in frames larger than the
++      link (feature-gso-tcpv4), each with a descriptor saying how to cut it.
++      Such a frame, up to 65,535 bytes with its Ethernet header, reaches
++      {!listen_csum}'s callback whole with the descriptor's [gso_size] above
++      0; whoever forwards it has to pass it on to a peer that takes such
++      frames, or cut it. The client's transmit ring is then held to what
++      Linux's netback takes (at most 19 requests a frame, no piece past its
++      page); a frame that is not is dropped, every slot of it answered. *)
+   val frontend_mac : t -> Macaddr.t
+ 
+   (** {2 Checksum offload}
+diff --git a/lib/tX.ml b/lib/tX.ml
+index 0ffe8ed..05dc5f1 100644
+--- a/lib/tX.ml
++++ b/lib/tX.ml
+@@ -67,6 +67,13 @@ module Request = struct
+     let size = get_req_size slot in
+     Ok { gref; offset; flags; id; size; extras = [] }
+ 
++  (* PATCH (qubes-mirage-firewall): the slot's fields as they stand, for a
++     reader that judges them itself and has to answer the request either
++     way. *)
++  let read_unchecked slot =
++    { gref = get_req_gref slot; offset = get_req_offset slot; flags = Flags.of_int (get_req_flags slot);
++      id = get_req_id slot; size = get_req_size slot; extras = [] }
++
+   let flags t = t.flags
+ 
+   let size t = Ok t.size
+diff --git a/lib/tX.mli b/lib/tX.mli
+index b0e4b9f..4519b5e 100644
+--- a/lib/tX.mli
++++ b/lib/tX.mli
+@@ -31,6 +31,9 @@ module Request : sig
+ 
+   val read: Cstruct.t -> (t, string) result
+ 
++  val read_unchecked: Cstruct.t -> t
++  (** PATCH (qubes-mirage-firewall): the slot's fields as they stand. *)
++
+   val flags: t -> Flags.t
+ 
+   val size: t -> (int, error) result

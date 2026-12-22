@@ -3,8 +3,8 @@
 ; it is not named dune here so that the unikernel build never sees it.
 
 ; mirage-net-xen, as patched in duniverse/, over the simulated Xen
-(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,s,shared_page_pool,stats,tX}.ml)
-(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,shared_page_pool,stats,tX}.mli)
+(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,s,shared_page_pool,stats,tX,xenstore}.ml)
+(copy_files# ../duniverse/mirage-net-xen/lib/{assemble,extra,features,flags,rX,shared_page_pool,stats,tX,xenstore}.mli)
 
 (rule
  (target netif.ml)
@@ -24,8 +24,8 @@
     (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.mli)
     (cat netif_tail.mli)))))
 
-; mirage-net-xen's check of the mtu a peer wrote; the rest of its
-; xenstore.ml needs a xenstore, which is not simulated
+; mirage-net-xen's check of the mtu a peer wrote, which its xenstore.mli
+; keeps to itself
 (rule
  (target net_xenstore.ml)
  (deps ../duniverse/mirage-net-xen/lib/xenstore.ml)
@@ -38,9 +38,9 @@
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
  (flags (:standard -w -a))
- (modules xen_os s stats flags rX tX features extra shared_page_pool assemble netif net_xenstore)
+ (modules xen_os s stats flags rX tX features extra shared_page_pool assemble xenstore netif net_xenstore)
  (libraries cstruct io-page lwt lwt-dllist logs fmt macaddr mirage-net
-   shared-memory-ring shared-memory-ring-lwt))
+   shared-memory-ring shared-memory-ring-lwt xenstore xenstore.client))
 
 ; the firewall's own modules
 (copy_files# ../{cleanup,client_eth,dispatcher,fast_path,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
@@ -61,7 +61,7 @@
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
  (flags (:standard -w -a))
- (modules qubes dao xenstore cleanup client_eth dispatcher fast_path fw_utils memory_pressure my_nat nat_table netstat packet rules segment)
+ (modules qubes dao cleanup client_eth dispatcher fast_path fw_utils memory_pressure my_nat nat_table netstat packet rules segment)
  (libraries netif_sim mirage-nat lru pf-qubes tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4
    tcpip.checksum arp.mirage ethernet lwt logs fmt ipaddr macaddr cstruct duration domain-name
    mirage-mtime mirage-sleep xenstore))

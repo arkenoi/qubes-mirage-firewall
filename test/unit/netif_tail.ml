@@ -19,6 +19,10 @@
     in
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create (); get_rx_grants }
 
+  (* What a frontend writes in xenstore for its backend. *)
+  let test_rings nf =
+    Xen_os.Xen.Gntref.(to_int32 nf.t.tx_gnt, to_int32 nf.t.rx_gnt), string_of_int (Xen_os.Eventchn.to_int nf.t.evtchn)
+
   let test_back ?(peer_takes_csum_blank = false) ?(accepts_gso_v4 = false) ~domid ~device_id ~frontend_mac
       ~mac ~mtu ~front ~peer_accepts_gso_v4 () =
     let cleanup = Cleanup.create () in

@@ -4,6 +4,10 @@
     ?peer_takes_csum_blank:bool ->
     vif_id:int -> backend_id:int -> mac:Macaddr.t -> mtu:int -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
+  val test_rings : t -> (int32 * int32) * string
+  (** What a frontend writes in xenstore for its backend: its transmit and
+      receive rings' grants and its event channel's port. *)
+
   val test_back :
     ?peer_takes_csum_blank:bool -> ?accepts_gso_v4:bool ->
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int -> front:t ->
