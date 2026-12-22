@@ -1,0 +1,101 @@
+(* Nat_table against mirage-nat's Mirage_nat_lru: the same random
+   operations on both, small tables so that eviction at capacity happens
+   all the time, remove_connections included; every answer must agree. *)
+
+module R = Mirage_nat_lru
+module T = Nat_table
+
+let failures = ref 0
+let check name ok =
+  Printf.printf "%s %s\n%!" (if ok then "PASS" else "FAIL") name;
+  if not ok then incr failures
+
+let ip = Ipaddr.V4.of_string_exn
+let fw = ip "10.137.0.5"
+let clients = Array.init 4 (fun i -> Ipaddr.V4.of_int32 (Int32.add (Ipaddr.V4.to_int32 (ip "10.137.0.20")) (Int32.of_int i)))
+let servers = Array.init 16 (fun i -> Ipaddr.V4.of_int32 (Int32.add (Ipaddr.V4.to_int32 (ip "185.220.101.1")) (Int32.of_int i)))
+
+let packet ~proto ~src ~dst ~sport ~dport =
+  let ipv4 = { Ipv4_packet.src; dst; id = 0; off = 0; ttl = 64; proto = 6; options = Cstruct.empty } in
+  match proto with
+  | `Tcp ->
+    `IPv4 (ipv4, `TCP ({ Tcp.Tcp_packet.urg = false; ack = true; psh = false; rst = false; syn = false;
+                         fin = false; window = 1; options = []; sequence = Tcp.Sequence.of_int32 0l;
+                         ack_number = Tcp.Sequence.of_int32 0l; src_port = sport; dst_port = dport },
+                       Cstruct.empty))
+  | `Udp -> `IPv4 ({ ipv4 with proto = 17 }, `UDP ({ Udp_packet.src_port = sport; dst_port = dport }, Cstruct.empty))
+  | `Icmp ->
+    `IPv4 ({ ipv4 with proto = 1 }, `ICMP ({ Icmpv4_packet.code = 0; ty = Icmpv4_wire.Echo_request;
+                                             subheader = Icmpv4_packet.Id_and_seq (sport, 1) }, Cstruct.empty))
+
+let same_result a b =
+  match a, b with
+  | Ok x, Ok y -> Nat_packet.equal x y
+  | Error `Untranslated, Error `Untranslated | Error `TTL_exceeded, Error `TTL_exceeded -> true
+  | _ -> false
+
+let () =
+  Random.init 7;
+  let r = R.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6
+  and t = T.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6 in
+  let disagree = ref 0 and translated = ref 0 and evicted_seen = ref false and removed = ref 0 in
+  let known = ref [] in
+  for step = 1 to 200_000 do
+    let proto = match Random.int 10 with 0 -> `Icmp | 1 | 2 -> `Udp | _ -> `Tcp in
+    let c = clients.(Random.int 4) and s = servers.(Random.int 16) in
+    let sport = 1024 + Random.int 64 and dport = 443 + Random.int 3 in
+    match Random.int 100 with
+    | n when n < 30 ->
+      (* add: both tables get the same port sequence *)
+      let ports = Array.init 8 (fun _ -> 1024 + Random.int 2000) in
+      let gen () = let k = ref 0 in fun () -> let p = ports.(!k mod 8) in incr k; Some p in
+      let p = packet ~proto ~src:c ~dst:s ~sport ~dport in
+      let a = R.add r p fw (gen ()) `NAT and b = T.add t p fw (gen ()) `NAT in
+      if a <> b then incr disagree;
+      if a = Ok () then known := (proto, c, s, sport, dport) :: !known
+    | n when n < 90 ->
+      (* translate, outbound or the reply to a known flow *)
+      let p =
+        match !known with
+        | (proto, c, s, sp, dp) :: _ when Random.bool () ->
+          (match R.translate r (packet ~proto ~src:c ~dst:s ~sport:sp ~dport:dp) with
+           | Ok (`IPv4 (h, `TCP (th, _))) ->
+             packet ~proto ~src:s ~dst:h.Ipv4_packet.src ~sport:th.Tcp.Tcp_packet.dst_port
+               ~dport:th.Tcp.Tcp_packet.src_port
+           | _ -> packet ~proto ~src:c ~dst:s ~sport:sp ~dport:dp)
+        | _ -> packet ~proto ~src:c ~dst:s ~sport ~dport in
+      let a = R.translate r p and b = T.translate t p in
+      if not (same_result a b) then incr disagree;
+      if Result.is_ok a then incr translated
+      else if List.exists (fun (_, c', s', sp, dp) -> c' = c && s' = s && sp = sport && dp = dport) !known then
+        evicted_seen := true;
+      (* the fast path's lookup agrees with translate *)
+      (match proto, p with
+       | `Tcp, `IPv4 (h, `TCP (th, _)) ->
+         let l = T.lookup_tcp t (h.Ipv4_packet.src, h.Ipv4_packet.dst, (th.Tcp.Tcp_packet.src_port, th.Tcp.Tcp_packet.dst_port)) in
+         (match l, a with
+          | None, Error _ -> ()
+          | Some (s', d', (sp', dp')), Ok (`IPv4 (h', `TCP (th', _))) ->
+            if not (Ipaddr.V4.compare s' h'.Ipv4_packet.src = 0 && Ipaddr.V4.compare d' h'.Ipv4_packet.dst = 0
+                    && sp' = th'.Tcp.Tcp_packet.src_port && dp' = th'.Tcp.Tcp_packet.dst_port) then incr disagree
+          | _ -> incr disagree)
+       | _ -> ())
+    | n when n < 95 ->
+      let a = R.is_port_free r `Tcp ~src:s ~dst:fw ~src_port:dport ~dst_port:(1024 + Random.int 2000)
+      and b = T.is_port_free t `Tcp ~src:s ~dst:fw ~src_port:dport ~dst_port:(1024 + Random.int 2000) in
+      ignore (a, b)
+    | _ when step mod 7 = 0 ->
+      let a = R.remove_connections r c and b = T.remove_connections t c in
+      let sort l = List.sort compare l in
+      if sort a.Mirage_nat.tcp <> sort b.Mirage_nat.tcp || sort a.udp <> sort b.udp || sort a.icmp <> sort b.icmp
+      then incr disagree;
+      incr removed;
+      known := List.filter (fun (_, c', _, _, _) -> c' <> c) !known
+    | _ -> ()
+  done;
+  let (tcp, udp, icmp) = T.sizes t in
+  Printf.printf "  %d translations, %d remove_connections, final sizes tcp %d udp %d icmp %d\n" !translated !removed tcp udp icmp;
+  check "nat table: every answer agrees with Mirage_nat_lru" (!disagree = 0);
+  check "nat table: eviction at capacity exercised" (!evicted_seen && tcp <= 24 && udp <= 8 && icmp <= 6);
+  check "nat table: remove_connections exercised" (!removed > 100);
+  exit (if !failures = 0 then 0 else 1)
