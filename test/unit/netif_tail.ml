@@ -29,4 +29,15 @@
     >>= fun transport ->
     Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
                  get_rx_grants = (fun _t _n -> Lwt.return []) }
+
+  (* The shared page of the receive ring, as either end sees it (the
+     backend maps the frontend's grant): req_prod at 0, req_event at 4. *)
+  let test_rx_sring nf =
+    match Xen_os.Xen.table.(nf.t.rx_gnt) with
+    | Some page -> Io_page.to_cstruct page
+    | None -> failwith "test_rx_sring: no grant"
+
+  let test_post_receive nf = Unified_RX_Ops.post_receive nf
+
+  let test_closed nf = nf.t.closed
 end

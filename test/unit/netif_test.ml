@@ -1,0 +1,51 @@
+(* mirage-net-xen, as patched in duniverse/, at the level of one vif over
+   the simulated Xen: when a frontend's refill notifies its backend. *)
+
+module N = Dispatcher.Netif
+module St = Xen_os.Stats
+
+let failures = ref 0
+let check name ok =
+  Printf.printf "%s %s\n%!" (if ok then "PASS" else "FAIL") name;
+  if not ok then incr failures
+
+let mac = Macaddr.of_string_exn
+let get buf off = Int32.to_int (Cstruct.LE.get_uint32 buf off) land 0xffff_ffff
+let put buf off v = Cstruct.LE.set_uint32 buf off (Int32.of_int (v land 0xffff_ffff))
+let now p = match Lwt.poll p with Some x -> x | None -> failwith "blocked"
+
+let dom_nv = 0 and dom_fw = 1 and dom_cl = 2
+let next_vif = ref 0
+
+(* a frontend in [dom] whose backend is [backend] *)
+let front ~dom ~backend =
+  St.current := dom;
+  incr next_vif;
+  now (N.test_front ~vif_id:!next_vif ~backend_id:backend ~mac:(mac "00:16:3e:5e:6c:05")
+         ~mtu:1500 ~peer_accepts_gso_v4:false)
+
+(* The uplink's first refill, its 256 requests, with the netvm's req_event
+   set beforehand to [req_event]: the notifications it sends. *)
+let refill_notifies req_event =
+  let fu = front ~dom:dom_fw ~backend:dom_nv in
+  let sring = N.test_rx_sring fu in
+  put sring 4 req_event;
+  let before = !Netif.Totals.notifications in
+  St.current := dom_fw;
+  now (N.test_post_receive fu);
+  assert (get sring 0 = 256);
+  !Netif.Totals.notifications - before
+
+let () =
+  Logs.set_level (Some Logs.Error);
+  (* req_event within the requests pushed: the usual notification *)
+  check "refill: the backend armed for the first request pushed, one notification"
+    (refill_notifies 1 = 1);
+  (* The backend took this very push between our store of req_prod and our
+     load of req_event, and re-armed for the next one: by ring.h no
+     notification is due, but a backend that banked the requests in its
+     listen loop may have a writer waiting for exactly those. *)
+  check "refill: the backend consumed this push and armed for the next, one notification"
+    (refill_notifies 257 = 1);
+  check "refill: req_event beyond that, none" (refill_notifies 258 = 0);
+  exit (if !failures = 0 then 0 else 1)

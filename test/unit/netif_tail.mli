@@ -6,4 +6,13 @@
   val test_back :
     domid:int -> device_id:int -> frontend_mac:Macaddr.t -> mac:Macaddr.t -> mtu:int -> front:t ->
     peer_accepts_gso_v4:bool -> t Lwt.t
+
+  val test_rx_sring : t -> Cstruct.t
+  (** The receive ring's shared page. *)
+
+  val test_post_receive : t -> unit Lwt.t
+  (** One refill (a frontend) or banking (a backend) of the receive ring,
+      as the listen loop does after every wake-up. *)
+
+  val test_closed : t -> bool
 end

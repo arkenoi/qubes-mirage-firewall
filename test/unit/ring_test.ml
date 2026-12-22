@@ -67,6 +67,10 @@ let () =
   check "front: after take_requests, a refill does not notify" (not (F.push_requests_and_check_notify f));
   B.ack_requests b (fun _ -> incr n);
   check "ack_requests: re-arms req_event" (get buf 4 = (get buf 0 + 1) land 0xffff_ffff);
+  (* the backend took everything pushed and armed for the next request *)
+  check "front: req_event_is_next once the backend took the push" (F.req_event_is_next f);
+  request f 3;
+  check "front: not once another request is queued" (not (F.req_event_is_next f));
   (* a producer index the protocol cannot produce is refused *)
   let buf, _f, b = make 5 in
   put buf 0 (5 + 100_000);
