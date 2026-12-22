@@ -17,6 +17,10 @@
   unusual still takes the slow path.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
+* An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
+  cut into segments for it; it was dropped with a warning for each one, and a header-only
+  frame went to the client in its place. Other packets too big for don't-fragment are still
+  dropped, with the warning limited to one a minute.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.
