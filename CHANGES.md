@@ -57,6 +57,14 @@
   frame went to the client in its place. Other packets too big for don't-fragment are still
   dropped, with the warning limited to one a minute. An MTU a client sets outside 576..65535
   is taken as 1500, and nothing is cut for a link below 576 bytes.
+* test/unit/gro_replay.ml: the receive slots a mirage netvm (qubes-mirage-net's software GRO
+  and netback) writes, recorded in test/unit/data/corenet-gro.cap, written into the uplink's
+  real netfront slot for slot and followed through the fast and slow paths and the netback to
+  a client played as Linux's xen-netfront reads its ring, with GSO and without, with all its
+  receive requests posted and with few: every frame checked against the netvm's with checksums
+  recomputed independently, the descriptor's size, the flags, each connection's bytes, the
+  slot limits xen-netfront applies, the uplink's pages. With -out it writes the client's
+  receive slots for qubes-mirage-tor's netfront test; with -bench, the cost per MB of a case.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
