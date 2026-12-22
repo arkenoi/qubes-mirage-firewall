@@ -23,6 +23,9 @@
   dropped, with the warning limited to one a minute.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
+* Below 20% of the heap free, the per-packet memory check ran a full collection for every
+  packet. It now runs at most one a second; packets in between get the last one's verdict
+  (dropped if it did not free enough).
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

@@ -329,7 +329,7 @@ let fast_tcp t ~from_client ip =
       in
       if not source_ok then None
       else
-        match Qubes.Misc.check_memory ~fraction:20 () with
+        match Memory_pressure.check_packet () with
         | `Memory_critical -> Some Lwt.return_unit
         | `Ok -> (
             match My_nat.lookup_tcp t.nat (c.src, c.dst, (c.src_port, c.dst_port)) with
@@ -357,7 +357,7 @@ let fast_tcp t ~from_client ip =
                            Lwt.return_unit)))))
 
 let ipv4_from_netvm t packet =
-  match Qubes.Misc.check_memory ~fraction:20 () with
+  match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
       let (`IPv4 (ip, _transport)) = packet in
@@ -382,7 +382,7 @@ let ipv4_from_netvm t packet =
       )
 
 let ipv4_from_client resolver dns_servers t ~src packet =
-  match Qubes.Misc.check_memory ~fraction:20 () with
+  match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
       (* Check for existing NAT entry for this packet *)
