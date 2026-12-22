@@ -109,4 +109,6 @@
    (run ./pipeline.exe -test -gso -blank)
    (run ./pipeline.exe -test -gso -clnogso -blank)
    (run ./gro_replay.exe data/corenet-gro.cap)
-   (run ./gro_replay.exe -clnogso data/corenet-gro.cap))))
+   (run ./gro_replay.exe -clnogso data/corenet-gro.cap)
+   (run ./gro_replay.exe -level 20 data/corenet-gro.cap)
+   (run ./gro_replay.exe -clnogso -level 3 data/corenet-gro.cap))))
