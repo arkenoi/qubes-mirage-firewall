@@ -58,4 +58,6 @@
     let switch = Lwt_switch.create () in
     tear_down_when_broken nf.t switch;
     switch
+
+  let test_broken_vif ~domid ~device_id = Hashtbl.mem broken_vifs (domid, device_id)
 end

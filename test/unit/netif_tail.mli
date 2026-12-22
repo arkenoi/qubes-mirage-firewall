@@ -25,4 +25,8 @@
 
   val test_teardown_switch : t -> Lwt_switch.t
   (** The switch a broken ring turns off, as create_backend_device's. *)
+
+  val test_broken_vif : domid:int -> device_id:int -> bool
+  (** Whether that vif is to be served again only once its frontend has
+      left Connected. *)
 end
