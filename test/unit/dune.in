@@ -67,9 +67,9 @@
    mirage-mtime mirage-sleep xenstore))
 
 (executables
- (names pipeline ring_test netif_test nat_test fast_path_test segment_test rules_test memory_test)
+ (names pipeline ring_test netif_test nat_test fast_path_test segment_test rules_test memory_test gro_replay)
  (enabled_if (= %{context_name} "default"))
- (modules pipeline ring_test netif_test nat_test fast_path_test segment_test rules_test memory_test)
+ (modules pipeline ring_test netif_test nat_test fast_path_test segment_test rules_test memory_test gro_replay)
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
@@ -90,6 +90,7 @@
 (rule
  (alias runtest)
  (enabled_if (= %{context_name} "default"))
+ (deps data/corenet-gro.cap)
  (action
   (progn
    (run ./ring_test.exe)
@@ -106,4 +107,6 @@
    (run ./pipeline.exe -test -blank)
    (run ./pipeline.exe -test -blank -clnoblank -nvnoblank)
    (run ./pipeline.exe -test -gso -blank)
-   (run ./pipeline.exe -test -gso -clnogso -blank))))
+   (run ./pipeline.exe -test -gso -clnogso -blank)
+   (run ./gro_replay.exe data/corenet-gro.cap)
+   (run ./gro_replay.exe -clnogso data/corenet-gro.cap))))
