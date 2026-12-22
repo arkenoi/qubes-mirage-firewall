@@ -98,4 +98,16 @@ let () =
   check "nat table: every answer agrees with Mirage_nat_lru" (!disagree = 0);
   check "nat table: eviction at capacity exercised" (!evicted_seen && tcp <= 24 && udp <= 8 && icmp <= 6);
   check "nat table: remove_connections exercised" (!removed > 100);
+  (* buckets: Hashtbl takes the hash's low bits; keys a client controls -
+     its source ports to one server, or one server's ports - must spread *)
+  let spread keys =
+    let seen = Hashtbl.create 4096 in
+    List.iter (fun k -> Hashtbl.replace seen (T.hash_ports k land 4095) ()) keys;
+    Hashtbl.length seen in
+  let by_sport = List.init 2000 (fun i -> (clients.(0), servers.(0), (1024 + i, 443))) in
+  let by_dport = List.init 2000 (fun i -> (servers.(0), fw, (443, 1024 + i))) in
+  let by_client = List.init 2000 (fun i -> (Ipaddr.V4.of_int32 (Int32.of_int (0x0a890000 + i)), servers.(0), (40000, 443))) in
+  check (Printf.sprintf "nat table: keys differing in one field spread over buckets (%d, %d, %d of 2000 in 4096)"
+           (spread by_sport) (spread by_dport) (spread by_client))
+    (spread by_sport > 1200 && spread by_dport > 1200 && spread by_client > 1200);
   exit (if !failures = 0 then 0 else 1)

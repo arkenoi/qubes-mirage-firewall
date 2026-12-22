@@ -76,4 +76,5 @@
    (run ./rules_test.exe)
    (run ./memory_test.exe)
    (run ./pipeline.exe -test)
+   (run ./pipeline.exe -test -gso)
    (run ./pipeline.exe -test -gso -clnogso))))
