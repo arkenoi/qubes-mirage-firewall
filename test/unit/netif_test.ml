@@ -1,6 +1,7 @@
 (* mirage-net-xen, as patched in duniverse/, at the level of one vif over
    the simulated Xen: when a frontend's refill notifies its backend; what a
-   backend's write without Lwt does to the ring; which MTU a peer may set. *)
+   backend's write without Lwt does to the ring; what a peer that breaks
+   the ring protocol gets; which MTU a peer may set. *)
 
 module N = Dispatcher.Netif
 module St = Xen_os.Stats
@@ -17,6 +18,18 @@ let now p = match Lwt.poll p with Some x -> x | None -> failwith "blocked"
 
 let dom_nv = 0 and dom_fw = 1 and dom_cl = 2
 let next_vif = ref 0
+
+(* every event pending, delivered *)
+let drain () =
+  let module A = Xen_os.Activations in
+  while not (Queue.is_empty A.runq) do
+    let p = Queue.pop A.runq in
+    St.current := Hashtbl.find Xen_os.Eventchn.owner p;
+    ignore (A.deliver_one p)
+  done
+
+(* Log lines at level Error, counted *)
+let errors = ref 0
 
 (* a frontend in [dom] whose backend is [backend] *)
 let front ~dom ~backend =
@@ -37,8 +50,33 @@ let refill_notifies req_event =
   assert (get sring 0 = 256);
   !Netif.Totals.notifications - before
 
+(* a client vif: its frontend, the firewall's backend *)
+let client () =
+  let cl = front ~dom:dom_cl ~backend:dom_fw in
+  St.current := dom_fw;
+  let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
+                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false) in
+  cl, fc
+
+let write fc =
+  St.current := dom_fw;
+  match Lwt.state (N.write fc ~size:60 (fun b -> Cstruct.memset b 0x55; 60)) with
+  | Lwt.Return (Ok ()) -> `Ok
+  | Lwt.Return (Error `Disconnected) -> `Disconnected
+  | Lwt.Return (Error _) -> `Error
+  | Lwt.Fail e -> `Exn (Printexc.to_string e)
+  | Lwt.Sleep -> `Pending
+
+let show = function
+  | `Ok -> "Ok" | `Disconnected -> "Disconnected" | `Error -> "another error"
+  | `Exn e -> "exception " ^ e | `Pending -> "pending"
+
 let () =
   Logs.set_level (Some Logs.Error);
+  let report = Logs.format_reporter () in
+  Logs.set_reporter { Logs.report = fun src level ~over k msgf ->
+      if level = Logs.Error then incr errors;
+      report.Logs.report src level ~over k msgf };
   (* req_event within the requests pushed: the usual notification *)
   check "refill: the backend armed for the first request pushed, one notification"
     (refill_notifies 1 = 1);
@@ -68,6 +106,49 @@ let () =
     (Lwt.state w = Lwt.Return (Ok ()) && get sring 8 = 1);
   check (Printf.sprintf "syncwrite: req_event left alone (%d, was %d)" (get sring 4) armed)
     (get sring 4 = armed);
+  (* A client that breaks the ring protocol and then sends no event: the
+     firewall's next write finds it. The device is closed, the write fails
+     as for a closed device, and so do the ones after it. *)
+  let broken () =
+    let cl, fc = client () in
+    let switch = N.test_teardown_switch fc in
+    let teardowns = ref 0 in
+    Lwt_switch.add_hook (Some switch) (fun () -> incr teardowns; Lwt.return_unit);
+    let listening = N.listen fc ~header_size:14 (fun _ -> Lwt.return_unit) in
+    drain ();
+    St.current := dom_cl;
+    N.test_overrun_rx cl 600;
+    cl, fc, switch, teardowns, listening in
+  let errors0 = !errors in
+  let _, fc, switch, teardowns, _ = broken () in
+  let first = write fc in
+  let rest = List.init 4 (fun _ -> write fc) in
+  check (Printf.sprintf "broken ring, found by a write: Disconnected (%s), the device closed (%b)"
+           (show first) (N.test_closed fc))
+    (first = `Disconnected && N.test_closed fc);
+  check "broken ring, found by a write: the writes after it Disconnected"
+    (List.for_all (( = ) `Disconnected) rest);
+  check (Printf.sprintf "broken ring, found by a write: torn down once (%d), logged once (%d)"
+           !teardowns (!errors - errors0))
+    (not (Lwt_switch.is_on switch) && !teardowns = 1 && !errors - errors0 = 1);
+  (* the firewall's writes to that client, from now until the teardown has
+     removed it: one log line, not one a packet *)
+  let eth = now (Dispatcher.Eth.connect fc) in
+  let iface = new Dispatcher.client_iface eth fc ~domid:dom_cl
+    ~gateway_ip:(Ipaddr.V4.of_string_exn "10.137.0.5") ~client_ip:(Ipaddr.V4.of_string_exn "10.137.0.20")
+    (mac "00:16:3e:5e:6c:14") in
+  let errors0 = !errors in
+  for _ = 1 to 100 do now (iface#writev ~size:60 `IPv4 (fun b -> Cstruct.memset b 0; 60)) done;
+  check (Printf.sprintf "client_iface: 100 failed sends, %d log lines" (!errors - errors0))
+    (!errors - errors0 = 1);
+  (* found by the listen loop, on the client's next event *)
+  let cl, fc, switch, teardowns, listening = broken () in
+  N.test_notify cl;
+  drain ();
+  check "broken ring, found by listen: listen ends, the device closed"
+    (Lwt.state listening = Lwt.Return (Ok ()) && N.test_closed fc && write fc = `Disconnected);
+  check (Printf.sprintf "broken ring, found by listen: torn down once (%d)" !teardowns)
+    (not (Lwt_switch.is_on switch) && !teardowns = 1);
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

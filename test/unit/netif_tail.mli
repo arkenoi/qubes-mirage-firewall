@@ -15,4 +15,14 @@
       as the listen loop does after every wake-up. *)
 
   val test_closed : t -> bool
+
+  val test_overrun_rx : t -> int -> unit
+  (** [test_overrun_rx front k] moves the frontend's receive request
+      producer [k] slots ahead without notifying. *)
+
+  val test_notify : t -> unit
+  (** An event to the peer. *)
+
+  val test_teardown_switch : t -> Lwt_switch.t
+  (** The switch a broken ring turns off, as create_backend_device's. *)
 end

@@ -40,4 +40,22 @@
   let test_post_receive nf = Unified_RX_Ops.post_receive nf
 
   let test_closed nf = nf.t.closed
+
+  (* A frontend that breaks the ring protocol: its receive request
+     producer [k] slots ahead, more than the ring holds. Not notified. *)
+  let test_overrun_rx nf k =
+    match nf.t.ending with
+    | Front { rx_ring = (ring, _); _ } ->
+      for _ = 1 to k do ignore (Ring.Rpc.Front.next_req_id ring) done;
+      Ring.Rpc.Front.push_requests ring
+    | Back _ -> invalid_arg "test_overrun_rx: a frontend"
+
+  let test_notify nf = Xen_os.Eventchn.notify h nf.t.evtchn
+
+  (* A backend made by test_back, with the teardown create_backend_device
+     wires up: a switch that a broken ring turns off. *)
+  let test_teardown_switch nf =
+    let switch = Lwt_switch.create () in
+    tear_down_when_broken nf.t switch;
+    switch
 end

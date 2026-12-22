@@ -7,10 +7,19 @@ let src = Logs.Src.create "dispatcher" ~doc:"Networking dispatch"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
+(* A failed send is logged through the interface's [failures], at most once a
+   minute: a device that is closed or broken, until it is torn down, fails
+   every packet sent to it. *)
+let send_failed failures pp =
+  limited_log failures ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+      Log.err (fun f ->
+          f "%t (%d more failed sends on this link since the last message)" pp
+            suppressed))
+
 (* Ethernet.write refuses any size above the MTU, and an aggregated frame is
    larger than its link on purpose. For those, put the fourteen header bytes in
    ourselves and hand the frame to the device. *)
-let write_frame eth netif ~where ~dst ~proto ?size fillfn =
+let write_frame eth netif ~failures ~where ~dst ~proto ?size fillfn =
   match size with
   | Some size when size > Eth.mtu eth -> (
       let hdr =
@@ -30,13 +39,14 @@ let write_frame eth netif ~where ~dst ~proto ?size fillfn =
       >|= function
       | Ok () -> ()
       | Error e ->
-          Log.err (fun f ->
-              f "%s: failed to send a %d byte frame: %a" where size
+          send_failed failures (fun f ->
+              Fmt.pf f "%s: failed to send a %d byte frame: %a" where size
                 Netif.pp_error e))
   | _ -> (
       Eth.write eth dst proto ?size fillfn >|= function
       | Ok () -> ()
-      | Error e -> Log.err (fun f -> f "%s: @[%a@]" where Eth.pp_error e))
+      | Error e ->
+          send_failed failures (fun f -> Fmt.pf f "%s: @[%a@]" where Eth.pp_error e))
 
 module Arp = Arp.Make (Eth)
 module I = Static_ipv4.Make (Eth) (Arp)
@@ -45,6 +55,7 @@ module U = Udp.Make (I)
 class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
   client_link =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
+  let failures = limited () in
   object
     val mutable rules = []
     method get_rules = rules
@@ -59,12 +70,11 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
     method writev ?size proto fillfn =
       Lwt.catch
         (fun () ->
-          write_frame eth netif ~where:"error trying to send to client"
+          write_frame eth netif ~failures ~where:"error trying to send to client"
             ~dst:client_mac ~proto ?size fillfn)
         (fun ex ->
-          (* Usually Netback_shutdown, because the client disconnected *)
-          Log.err (fun f ->
-              f "uncaught exception trying to send to client: @[%s@]"
+          send_failed failures (fun f ->
+              Fmt.pf f "uncaught exception trying to send to client: @[%s@]"
                 (Printexc.to_string ex));
           Lwt.return_unit)
 
@@ -72,6 +82,7 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
   end
 
 class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
+  let failures = limited () in
   object
     method my_mac = Eth.mac eth
     method max_frame_size = Netif.max_frame_size netif
@@ -83,11 +94,11 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
       Lwt.catch
         (fun () ->
           mac >>= fun dst ->
-          write_frame eth netif ~where:"Write to uplink" ~dst ~proto:ethertype
-            ?size fillfn)
+          write_frame eth netif ~failures ~where:"Write to uplink" ~dst
+            ~proto:ethertype ?size fillfn)
         (fun ex ->
-          Log.err (fun f ->
-              f "uncaught exception trying to send to uplink: @[%s@]"
+          send_failed failures (fun f ->
+              Fmt.pf f "uncaught exception trying to send to uplink: @[%s@]"
                 (Printexc.to_string ex));
           Lwt.return_unit)
   end
