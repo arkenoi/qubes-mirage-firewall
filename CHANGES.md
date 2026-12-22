@@ -18,8 +18,19 @@
   into one bucket.
 * Forward an established TCP flow's segments without parsing them into packet records and
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
-  CWR/ECE and the urgent pointer still cleared, both checksums recomputed in full); anything
+  CWR/ECE and the urgent pointer still cleared); anything
   unusual still takes the slow path, which also drops what it cannot parse (an MSS below 88).
+* The fast path no longer sums a segment's payload for its TCP checksum. A full checksum is
+  updated for the words the rewrite changes (RFC 1624), which gives what a recomputation gave
+  when it was right and keeps the error when it was wrong (the receiver drops the segment, as
+  behind a Linux router; the slow path still repairs it). A checksum the sender left blank
+  (csum_blank: a Linux netfront's own TCP segments, a Linux netvm's GRO frames) has its
+  pseudo-header sum updated for the new addresses and goes on flagged blank to a peer that
+  takes that (one that writes feature-ipv6-csum-offload and not feature-no-csum-offload, as
+  Linux's netfront and netback do); for any other peer, a mirage-net-xen one among them, it is
+  completed once. data_validated is passed on as the sender said it. A packet with a wrong
+  IPv4 header checksum is left to the slow path. mirage-net-xen gives a listener each frame's
+  checksum flags and takes them on write (patches/mirage-net-xen/09).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is

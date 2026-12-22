@@ -18,6 +18,16 @@ class type interface = object
   method mtu : int
   method my_ip : Ipaddr.V4.t
   method other_ip : Ipaddr.V4.t
+
+  (* [write_ipv4 ~csum ~gso_size ~len ip] sends the first [len] bytes of
+     [ip], an IPv4 packet, in a frame of its own, telling the peer [csum] about its TCP or UDP
+     checksum (one of Netif.Csum) and, if not 0, the sender's GSO segment
+     size. [Netif.Csum.blank] needs [takes_csum_blank]. *)
+  method write_ipv4 : csum:int -> gso_size:int -> len:int -> Cstruct.t -> unit Lwt.t
+
+  (* Whether the peer takes a packet whose checksum is left blank
+     (Netif.peer_takes_csum_blank). *)
+  method takes_csum_blank : bool
 end
 
 (** An Ethernet interface connected to a clientVM. *)

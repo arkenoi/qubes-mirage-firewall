@@ -1,0 +1,473 @@
+diff --git a/lib/assemble.ml b/lib/assemble.ml
+index ae7df19..51c5fb6 100644
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -37,6 +37,10 @@ type packet = {
+      assigned the ids, so a backend reading ids its peer chose must not use
+      these. *)
+   extra_ids: int list;
++  (* The first message's flags, and the gso_size of a GSO descriptor that
++     came with it (0 if none): what a sender says about the whole frame. *)
++  flags: Flags.t;
++  gso_size: int;
+ }
+ 
+ (* [Error frags] reports the fragments of a packet that could not be assembled,
+@@ -237,7 +241,13 @@ module Make_Reader(C : CHANNEL) = struct
+         let rest_fragments = List.map2 (fun msg size ->
+           { id = C.id msg; offset = C.offset msg; size; gref = C.gref msg }
+         ) continuation_msgs rest_sizes in
+-        Ok { total_size; fragments = first_fragment :: rest_fragments; extra_ids }
++        let gso_size =
++          match List.find_opt (fun e -> e.Extra.typ = Extra.type_gso) (C.extras first_msg) with
++          | Some e -> e.Extra.gso_size
++          | None -> 0
++        in
++        Ok { total_size; fragments = first_fragment :: rest_fragments; extra_ids;
++             flags = C.flags first_msg; gso_size }
+ 
+   let read_packets ~with_extras ack_fn =
+     let messages = collect_messages ~with_extras ack_fn in
+diff --git a/lib/assemble.mli b/lib/assemble.mli
+index a83badc..97b6b1e 100644
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -37,6 +37,13 @@ type packet = {
+           Derived by position, which is only sound where the reader assigned the
+           ids: valid for a frontend reading responses to its own requests, not
+           for a backend reading ids its peer chose. *)
++  flags: Flags.t;
++      (** PATCH (qubes-mirage-firewall): the first message's flags, where a
++          sender says whether the checksum is blank or the data validated.
++          Bits 0 and 1 mean different things on the two rings. *)
++  gso_size: int;
++      (** PATCH (qubes-mirage-firewall): the gso_size of a GSO descriptor
++          that came with the first message, or 0. *)
+ }
+ 
+ type assembled = (packet, fragment list) result
+diff --git a/lib/features.ml b/lib/features.ml
+index 573f666..47ccd1a 100644
+--- a/lib/features.ml
++++ b/lib/features.ml
+@@ -21,6 +21,8 @@ type t = {
+   sg: bool;
+   gso_tcpv4: bool;
+   smart_poll: bool;
++  no_csum_offload: bool;
++  ipv6_csum_offload: bool;
+ }
+ 
+ let supported = {
+@@ -31,4 +33,7 @@ let supported = {
+   (* FIXME: not sure about these *)
+   rx_flip = false;
+   smart_poll = false;
++  (* Read from the peer only: write_features does not write these. *)
++  no_csum_offload = false;
++  ipv6_csum_offload = false;
+ }
+diff --git a/lib/features.mli b/lib/features.mli
+index 9fb0b54..4fcde31 100644
+--- a/lib/features.mli
++++ b/lib/features.mli
+@@ -21,11 +21,18 @@ type t = {
+   sg: bool;         (* Scatter/gather IO *)
+   gso_tcpv4: bool;  (* Can handle large TCP packets *)
+   smart_poll: bool;
++  no_csum_offload: bool;
++  (* PATCH (qubes-mirage-firewall): feature-no-csum-offload, read from the
++     peer, never written: whether it refuses IPv4 TCP/UDP packets whose
++     checksum is left blank (by io/netif.h, a missing key means it takes
++     them). *)
++  ipv6_csum_offload: bool;
++  (* PATCH (qubes-mirage-firewall): feature-ipv6-csum-offload, read from
++     the peer, never written. Linux's netfront and netback both write it;
++     a mirage-net-xen peer writes neither checksum key. *)
+   (* Unsupported:
+      - split-event-channels (TX and RX notifications use separate channels)
+      - multi-queue-{max,num}-queues
+-     - no-csum-offload      (IPv4 TCP/UDP checksum offload)
+-     - ipv6-csum-offload    (IPv6 TCP/UDP checksum offload)
+      - gso_tcpv6
+      - multicast-control    (filter ethernet multicast packets in the backend)
+      - dynamic-multicast-control (multicast-control can be set at any time)
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 007fc61..46d663e 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -87,6 +87,11 @@ type transport = {
+   peer_accepts_gso_v4: bool;
+   accepts_gso_v4: bool;
+ 
++  (* PATCH (qubes-mirage-firewall): whether we may hand the peer a TCP or
++     UDP packet whose checksum holds only the pseudo-header sum, flagged
++     csum_blank (see peer_takes_csum_blank). *)
++  peer_takes_csum_blank: bool;
++
+   (* What ring_broken does after closing the device: a backend tears
+      itself down (create_backend_device sets it), a frontend nothing. *)
+   mutable on_broken: unit -> unit;
+@@ -110,6 +115,50 @@ let may_aggregate t =
+ 
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
++(* PATCH (qubes-mirage-firewall): what a sender says about a frame's TCP or
++   UDP checksum, spelt the same for both rings (bits 0 and 1 of the ring
++   flags swap meaning between them). See netif.mli. *)
++module Csum = struct
++  let none = 0
++  let validated = 1
++  let blank = 2
++
++  (* The flags of a frame we read: a backend reads transmit requests, a
++     frontend receive responses. Blank wins: a sender sets data_validated
++     with it, and a field holding a pseudo-header sum is blank whatever
++     else is said. *)
++  let of_flags ~back flags =
++    let blank_bit, valid_bit =
++      if back then Flags.tx_checksum_blank, Flags.tx_data_validated
++      else Flags.rx_checksum_blank, Flags.rx_data_validated
++    in
++    if Flags.mem blank_bit flags then blank
++    else if Flags.mem valid_bit flags then validated
++    else none
++
++  (* The flags of a frame we write: a backend writes receive responses, a
++     frontend transmit requests. Blank is always sent with data_validated,
++     as Linux's netfront and netback send it. *)
++  let to_flags ~back csum =
++    let blank_bit, valid_bit =
++      if back then Flags.rx_checksum_blank, Flags.rx_data_validated
++      else Flags.tx_checksum_blank, Flags.tx_data_validated
++    in
++    if csum = blank then Flags.(blank_bit ++ valid_bit)
++    else if csum = validated then valid_bit
++    else Flags.empty
++
++  (* By io/netif.h a peer that does not write feature-no-csum-offload
++     takes blank checksums. A mirage-net-xen peer writes no checksum key at
++     all, yet drops the flags and hands the frame up as it is, where a
++     pseudo-header sum is a wrong checksum. So a positive sign is asked
++     for too: feature-ipv6-csum-offload, which Linux's netfront and netback
++     both write and which no peer that ignores the flags is known to. *)
++  let peer_takes_blank (f : Features.t) = (not f.Features.no_csum_offload) && f.Features.ipv6_csum_offload
++end
++
++let is_back t = match t.ending with Back _ -> true | Front _ -> false
++
+ module Cleanup : sig
+   type t
+   (** A stack of (cleanup) actions to perform.
+@@ -287,7 +336,7 @@ module Unified_TX_Ops = struct
+   (* Split [data] over as many ring slots as it needs, and describe each one to
+      the peer. Returns the fragments, each paired with a thread that completes
+      once the peer has answered for it. *)
+-  let fragment_data t ?src_page data =
++  let fragment_data t ?src_page ~csum_flags ~gso_size data =
+     let size = Cstruct.length data in
+     (* Decide once whether this frame goes out aggregated and with what mss, so
+        that the decision and the descriptor cannot disagree. The threshold is the
+@@ -301,7 +350,11 @@ module Unified_TX_Ops = struct
+        slot as a response. Filtering it out needs a waker table of our own. *)
+     let gso_mss =
+       if may_aggregate t && size > t.mtu + ethernet_header_size then
+-        tcpv4_mss ~mtu:t.mtu data
++        match tcpv4_mss ~mtu:t.mtu data with
++        (* PATCH (qubes-mirage-firewall): the sender's own segment size, if
++           it said, never above what this link carries. *)
++        | Some mss when gso_size > 0 && gso_size < mss -> Some gso_size
++        | r -> r
+       else None
+     in
+     let use_gso = gso_mss <> None in
+@@ -324,6 +377,7 @@ module Unified_TX_Ops = struct
+                    their own fragment. *)
+                 let request_size = if is_first && nfrags > 1 then size else len in
+                 let flags = if has_more then Flags.more_data else Flags.empty in
++                let flags = if is_first then Flags.(flags ++ csum_flags) else flags in
+                 let request = { TX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gref;
+                                 offset = shared_block.Cstruct.off; flags;
+                                 size = request_size; extras = [] } in
+@@ -402,7 +456,8 @@ module Unified_TX_Ops = struct
+               let is_first = (offset = 0) in
+               let flags =
+                 Flags.((if has_more then more_data else empty)
+-                       ++ (if is_first && use_gso then extra_info else empty))
++                       ++ (if is_first && use_gso then extra_info else empty)
++                       ++ (if is_first then csum_flags else empty))
+               in
+               let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+               (* Each RX response carries the size of its own fragment. *)
+@@ -421,7 +476,7 @@ module Unified_TX_Ops = struct
+   (* Fast path for a frame that fits in a single pool block: let the caller fill
+      the shared block rather than fill a private buffer and copy it in. At an
+      MTU of 1500 every frame takes this path. *)
+-  let write_single_block t ~size fillf =
++  let write_single_block t ~csum_flags ~size fillf =
+     match t.ending with
+     | Front { tx_pool ; tx_ring = _, client ; _ } ->
+         Lwt_ring.Front.wait_for_free client 1 >>= fun () ->
+@@ -438,7 +493,7 @@ module Unified_TX_Ops = struct
+           } in
+           let request = { TX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gref;
+                           offset = shared_block.Cstruct.off;
+-                          flags = Flags.empty; size = len; extras = [] } in
++                          flags = csum_flags; size = len; extras = [] } in
+           Lwt_ring.Front.write client (fun slot ->
+               TX.Request.write request slot; id
+             ) >>= fun replied ->
+@@ -645,7 +700,7 @@ module Make(C: S.CONFIGURATION) = struct
+   (** Set of active block devices *)
+   let devices : (int, t) Hashtbl.t = Hashtbl.create 1
+ 
+-  let create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 =
++  let create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 ~peer_takes_csum_blank =
+     Log.info (fun f -> f "[Frontend] Creating: id=%d domid=%d" vif_id backend_id);
+     frontend_create_ring ~domid:backend_id ~idx_size:TX.total_size
+       (Printf.sprintf "Netif.TX.%d" vif_id)
+@@ -671,11 +726,13 @@ module Make(C: S.CONFIGURATION) = struct
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
++      peer_takes_csum_blank;
+       on_broken = ignore;
+     }
+ 
+   let create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
+-      ~tx_ring_ref ~rx_ring_ref ~event_channel ~peer_accepts_gso_v4 ~accepts_gso_v4 =
++      ~tx_ring_ref ~rx_ring_ref ~event_channel ~peer_accepts_gso_v4 ~accepts_gso_v4
++      ~peer_takes_csum_blank =
+     Log.info (fun f -> f "[Backend] Creating: domid=%d device_id=%d" domid device_id);
+     backend_import_ring ~domid ~gntref:(Xen_os.Xen.Gntref.of_int32 tx_ring_ref)
+       ~idx_size:TX.total_size "Netif.Backend.TX" true
+@@ -704,6 +761,7 @@ module Make(C: S.CONFIGURATION) = struct
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
++      peer_takes_csum_blank;
+       on_broken = ignore;
+     }
+ 
+@@ -715,6 +773,7 @@ module Make(C: S.CONFIGURATION) = struct
+     C.read_mtu id >>= fun mtu ->
+     create_frontend ~vif_id ~backend_id ~mac ~mtu
+       ~peer_accepts_gso_v4:backend_conf.S.features_available.gso_tcpv4
++      ~peer_takes_csum_blank:(Csum.peer_takes_blank backend_conf.S.features_available)
+     >>= fun transport ->
+     let front_conf = { S.
+       tx_ring_ref = Xen_os.Xen.Gntref.to_int32 transport.tx_gnt;
+@@ -831,6 +890,7 @@ module Make(C: S.CONFIGURATION) = struct
+       ~event_channel:f.S.event_channel
+       ~peer_accepts_gso_v4:f.S.feature_requests.gso_tcpv4
+       ~accepts_gso_v4:backend_features.Features.gso_tcpv4
++      ~peer_takes_csum_blank:(Csum.peer_takes_blank f.S.feature_requests)
+     >>= fun transport ->
+     C.connect id >>= fun () ->
+     Log.info (fun f -> f "[Backend] Connected to frontend");
+@@ -873,12 +933,13 @@ module Make(C: S.CONFIGURATION) = struct
+ 
+   (* Returns a thread that completes once the peer has answered for every
+      fragment. Nothing waits on it here: the caller decides. *)
+-  let write_locked nf ~size fillf =
++  let write_locked nf ~csum ~gso_size ~size fillf =
++    let csum_flags = Csum.to_flags ~back:(is_back nf.t) csum in
+     Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
+       check_open nf.t;
+       (match nf.t.ending with
+        | Front _ when Shared_page_pool.blocks_needed size = 1 ->
+-         Unified_TX_Ops.write_single_block nf.t ~size fillf
++         Unified_TX_Ops.write_single_block nf.t ~csum_flags ~size fillf
+        | _ ->
+          (* Several blocks, or the backend, which writes into the peer's pages:
+             marshal into a private buffer first, then split it. *)
+@@ -904,7 +965,7 @@ module Make(C: S.CONFIGURATION) = struct
+          in
+          let len = fillf data in
+          if len > size then failwith "length exceeds total size";
+-         Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
++         Unified_TX_Ops.fragment_data nf.t ?src_page ~csum_flags ~gso_size (Cstruct.sub data 0 len)
+          >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
+       Unified_TX_Ops.notify_if_needed nf.t;
+       Stats.tx nf.t.stats (Int64.of_int total_size);
+@@ -940,7 +1001,7 @@ module Make(C: S.CONFIGURATION) = struct
+      copy, respond, push, count. It is where every forwarded frame of the
+      download direction goes, and the Lwt machinery around write_locked
+      (the mutex, the fragment list, the joins) cost more than the copy. *)
+-  let backend_write_now nf ~size fillf =
++  let backend_write_now nf ~csum ~size fillf =
+     match nf.t.ending with
+     | Front _ -> assert false
+     | Back { rx_grants ; rx_ring ; tx_scratch ; _ } ->
+@@ -963,7 +1024,8 @@ module Make(C: S.CONFIGURATION) = struct
+             Error netif_rsp_error
+         in
+         let slot = Ring.Rpc.Back.(slot rx_ring (next_res_id rx_ring)) in
+-        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags = Flags.empty;
++        RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0;
++                            flags = Csum.to_flags ~back:true csum;
+                             size = resp_size; extras = [] } slot;
+         Unified_TX_Ops.notify_if_needed nf.t;
+         Stats.tx nf.t.stats (Int64.of_int len);
+@@ -985,31 +1047,38 @@ module Make(C: S.CONFIGURATION) = struct
+       nf.t.on_broken ()
+     end
+ 
+-  let rec write nf ~size fillf =
++  (* PATCH (qubes-mirage-firewall): see netif.mli. *)
++  let rec write_csum nf ~csum ~gso_size ~size fillf =
++    if csum = Csum.blank && not nf.t.peer_takes_csum_blank then
++      invalid_arg "Netif.write_csum: this peer does not take blank checksums";
+     match nf.t.ending with
+-    | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~size fillf
++    | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~csum ~size fillf
+     | Back _ ->
+       (* The backend has already answered its peer by the time write_locked
+          returns, so there is nothing to wait for. *)
+       Lwt.catch
+-        (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
++        (fun () -> write_locked nf ~csum ~gso_size ~size fillf >|= fun _released -> Ok ())
+         (function
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
+           | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Error `Disconnected)
+           | ex -> Lwt.fail ex)
+     | Front _ ->
+       Lwt.catch
+-        (fun () -> write_locked nf ~size fillf)
++        (fun () -> write_locked nf ~csum ~gso_size ~size fillf)
+         (function
+           | Lwt_ring.Shutdown -> Lwt.return (Lwt.fail Lwt_ring.Shutdown)
+           | e -> Lwt.fail e)
+       >>= fun released ->
+       Lwt.on_failure released (function
+-          | Lwt_ring.Shutdown -> ignore (write nf ~size fillf)
++          | Lwt_ring.Shutdown -> ignore (write_csum nf ~csum ~gso_size ~size fillf)
+           | ex -> raise ex
+         );
+       Lwt.return (Ok ())
+ 
++  let write nf ~size fillf = write_csum nf ~csum:Csum.none ~gso_size:0 ~size fillf
++
++  let peer_takes_csum_blank nf = nf.t.peer_takes_csum_blank
++
+   let assemble_packet packet with_page_fn =
+     let open Assemble in
+     let data = Cstruct.create packet.total_size in
+@@ -1049,7 +1118,8 @@ module Make(C: S.CONFIGURATION) = struct
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+-          callback data
++          callback data ~csum:(Csum.of_flags ~back:(is_back nf.t) packet.Assemble.flags)
++            ~gso_size:packet.Assemble.gso_size
+         ) (function
+           (* Teardown raced this frame; listen's outer catch makes it a clean stop. *)
+           | Netback_shutdown as e -> Lwt.fail e
+@@ -1058,7 +1128,8 @@ module Make(C: S.CONFIGURATION) = struct
+               (direction nf) (Printexc.to_string ex));
+             Lwt.return_unit))
+ 
+-  let listen nf ~header_size:_ callback =
++  (* PATCH (qubes-mirage-firewall): see netif.mli. *)
++  let listen_csum nf callback =
+     let side = side nf.t in
+     let rec loop after =
+       side.Totals.wakes <- side.Totals.wakes + 1;
+@@ -1080,6 +1151,9 @@ module Make(C: S.CONFIGURATION) = struct
+         | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Ok ())
+         | ex -> Lwt.fail ex)
+ 
++  let listen nf ~header_size:_ callback =
++    listen_csum nf (fun data ~csum:_ ~gso_size:_ -> callback data)
++
+   let frontend_mac nf =
+     match nf.t.ending with
+     | Back { peer_mac ; _ } -> peer_mac
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 479389d..8c4f19c 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -17,6 +17,22 @@ module Totals : sig
+   val grant_copies : int ref
+ end
+ 
++(** PATCH (qubes-mirage-firewall): what the sender of a frame says about
++    its TCP or UDP checksum (io/netif.h's csum_blank and data_validated,
++    whose bits swap places between the two rings), spelt the same for both. *)
++module Csum : sig
++  val none : int
++  (** The checksum field holds a full checksum, which nobody checked. *)
++
++  val validated : int
++  (** A full checksum, and the sender checked the data against it. *)
++
++  val blank : int
++  (** The field holds only the folded pseudo-header sum (not complemented):
++      whoever delivers the packet, or a NIC, is to complete it over the
++      transport header and payload. The data counts as validated. *)
++end
++
+ module Make (C : S.CONFIGURATION) : sig
+   include Mirage_net.S
+ 
+@@ -36,4 +52,30 @@ module Make (C : S.CONFIGURATION) : sig
+   val make_backend :
+     ?on_closed:(unit -> unit Lwt.t) -> domid:int -> device_id:int -> unit -> t Lwt.t
+   val frontend_mac : t -> Macaddr.t
++
++  (** {2 Checksum offload}
++
++      PATCH (qubes-mirage-firewall). *)
++
++  val listen_csum :
++    t -> (Cstruct.t -> csum:int -> gso_size:int -> unit Lwt.t) -> (unit, error) result Lwt.t
++  (** [listen] that also tells the callback what the sender said about each
++      frame's checksum ([csum], one of {!Csum}) and, for a GSO frame, the
++      sender's segment size ([gso_size], 0 if none). A frame flagged
++      {!Csum.blank} holds a pseudo-header sum in its TCP or UDP checksum
++      field. *)
++
++  val write_csum :
++    t -> csum:int -> gso_size:int -> size:int -> (Cstruct.t -> int) -> (unit, error) result Lwt.t
++  (** [write] that flags the frame with [csum] (one of {!Csum}); [gso_size],
++      if not 0, caps the segment size a GSO descriptor asks the peer for.
++      [Csum.blank] needs {!peer_takes_csum_blank}: raises Invalid_argument
++      otherwise. *)
++
++  val peer_takes_csum_blank : t -> bool
++  (** Whether the peer takes frames flagged {!Csum.blank}: it did not write
++      feature-no-csum-offload = 1 and it did write
++      feature-ipv6-csum-offload = 1, as Linux's netfront and netback do. A
++      mirage-net-xen peer writes neither key and ignores the flags, so it
++      is never sent a blank checksum. *)
+ end
+diff --git a/lib/xenstore.ml b/lib/xenstore.ml
+index eda8e0c..27fc8e5 100644
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -143,7 +143,12 @@ module Make(Xs: Xs_client_lwt.S) = struct
+         >>= fun rx_notify ->
+         read_feature "feature-smart-poll"
+         >>= fun smart_poll ->
+-        return { Features.sg; gso_tcpv4; rx_copy; rx_flip; rx_notify; smart_poll }
++        read_feature "feature-no-csum-offload"
++        >>= fun no_csum_offload ->
++        read_feature "feature-ipv6-csum-offload"
++        >>= fun ipv6_csum_offload ->
++        return { Features.sg; gso_tcpv4; rx_copy; rx_flip; rx_notify; smart_poll;
++                 no_csum_offload; ipv6_csum_offload }
+     )
+   )
+ 
+@@ -165,6 +170,11 @@ module Make(Xs: Xs_client_lwt.S) = struct
+     write_feature "feature-rx-notify" features.rx_notify
+     >>= fun () ->
+     write_feature "feature-smart-poll" features.smart_poll
++    (* no_csum_offload and ipv6_csum_offload are what the peer said and are
++       not written: leaving feature-no-csum-offload out keeps a Linux netback
++       sending us GSO frames (it turns TSO off along with checksum offload),
++       and this end takes blank checksums on either ring (see
++       Netif.listen_csum). *)
+ 
+   let write_frontend_configuration id (f: frontend_configuration) =
+     frontend id

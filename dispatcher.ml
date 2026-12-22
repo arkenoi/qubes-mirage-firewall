@@ -48,6 +48,24 @@ let write_frame eth netif ~failures ~where ~dst ~proto ?size fillfn =
       | Error e ->
           send_failed failures (fun f -> Fmt.pf f "%s: @[%a@]" where Eth.pp_error e))
 
+(* A frame with the first [len] bytes of [ip], an IPv4 packet, flagged [csum] (Netif.Csum),
+   for the fast path: the ethernet header is written here, since
+   Ethernet.write takes no flags. [dst] and [src] are MAC addresses as
+   octets. *)
+let write_ipv4_frame netif ~failures ~where ~src ~dst ~csum ~gso_size ~len ip =
+  let header_size = Ethernet.Packet.sizeof_ethernet in
+  Netif.write_csum netif ~csum ~gso_size ~size:(header_size + len) (fun frame ->
+      Cstruct.blit_from_string dst 0 frame 0 6;
+      Cstruct.blit_from_string src 0 frame 6 6;
+      Cstruct.BE.set_uint16 frame 12 0x0800;
+      Cstruct.blit ip 0 frame header_size len;
+      header_size + len)
+  >|= function
+  | Ok () -> ()
+  | Error e ->
+      send_failed failures (fun f ->
+          Fmt.pf f "%s: failed to send a %d byte frame: %a" where len Netif.pp_error e)
+
 module Arp = Arp.Make (Eth)
 module I = Static_ipv4.Make (Eth) (Arp)
 module U = Udp.Make (I)
@@ -56,6 +74,8 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
   client_link =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
   let failures = limited () in
+  let my_mac = Macaddr.to_octets (Eth.mac eth) in
+  let client_mac_octets = Macaddr.to_octets client_mac in
   (* made once: a handler that refers to [failures] would otherwise be a
      closure allocated for every frame *)
   let uncaught ex =
@@ -84,10 +104,21 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
         uncaught
 
     method log_header = log_header
+
+    method takes_csum_blank = Netif.peer_takes_csum_blank netif
+
+    method write_ipv4 ~csum ~gso_size ~len ip =
+      Lwt.catch
+        (fun () ->
+          write_ipv4_frame netif ~failures ~where:"error trying to send to client"
+            ~src:my_mac ~dst:client_mac_octets ~csum ~gso_size ~len ip)
+        uncaught
   end
 
 class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
   let failures = limited () in
+  let my_mac = Macaddr.to_octets (Eth.mac eth) in
+  let mac_octets = Lwt.map Macaddr.to_octets mac in
   let uncaught ex =
     send_failed failures (fun f ->
         Fmt.pf f "uncaught exception trying to send to uplink: @[%s@]"
@@ -107,6 +138,21 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
           mac >>= fun dst ->
           write_frame eth netif ~failures ~where:"Write to uplink" ~dst
             ~proto:ethertype ?size fillfn)
+        uncaught
+
+    method takes_csum_blank = Netif.peer_takes_csum_blank netif
+
+    method write_ipv4 ~csum ~gso_size ~len ip =
+      Lwt.catch
+        (fun () ->
+          match Lwt.state mac_octets with
+          | Lwt.Return dst ->
+              write_ipv4_frame netif ~failures ~where:"Write to uplink" ~src:my_mac ~dst
+                ~csum ~gso_size ~len ip
+          | _ ->
+              mac_octets >>= fun dst ->
+              write_ipv4_frame netif ~failures ~where:"Write to uplink" ~src:my_mac ~dst
+                ~csum ~gso_size ~len ip)
         uncaught
   end
 
@@ -333,7 +379,7 @@ let apply_rules t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
    the netvm), the memory check, the NAT lookup, the target. [None]: the
    slow path takes it. [ip] is the IPv4 packet, a view of a frame the
    caller owns. *)
-let fast_tcp t ~from_client ip =
+let fast_tcp t ~from_client ~csum ~gso_size ip =
   match Fast_path.candidate ip with
   | None -> None
   | Some c -> (
@@ -361,18 +407,12 @@ let fast_tcp t ~from_client ip =
                     None
                 | Some iface ->
                     let len = c.len in
-                    Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port;
-                    Some
-                      (Lwt.catch
-                         (fun () ->
-                           iface#writev ~size:len `IPv4 (fun b ->
-                               Cstruct.blit ip 0 b 0 len;
-                               len))
-                         (fun ex ->
-                           Log.warn (fun f ->
-                               f "Failed to write packet to %a: %s" Ipaddr.V4.pp
-                                 iface#other_ip (Printexc.to_string ex));
-                           Lwt.return_unit)))))
+                    let csum =
+                      Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum
+                        ~blank_ok:iface#takes_csum_blank
+                    in
+                    (* write_ipv4 catches what it raises *)
+                    Some (iface#write_ipv4 ~csum ~gso_size ~len ip))))
 
 let ipv4_from_netvm t packet =
   match Memory_pressure.check_packet () with
@@ -516,11 +556,12 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
   let listener =
     Lwt.catch
       (fun () ->
-        Netif.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet
-          (fun frame ->
+        let from_client = Some (iface :> client_link) in
+        Netif.listen_csum backend
+          (fun frame ~csum ~gso_size ->
             match
               if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800 then
-                fast_tcp router ~from_client:(Some (iface :> client_link)) (Cstruct.shift frame 14)
+                fast_tcp router ~from_client ~csum ~gso_size (Cstruct.shift frame 14)
               else None
             with
             | Some sent -> sent
@@ -786,15 +827,15 @@ let rec uplink_listen get_ts dns_responses router =
         Lwt.catch
           (fun () ->
             let my_mac = Cstruct.of_string (Macaddr.to_octets (Eth.mac uplink.eth)) in
-            Netif.listen uplink.net ~header_size:Ethernet.Packet.sizeof_ethernet
-              (fun frame ->
+            Netif.listen_csum uplink.net
+              (fun frame ~csum ~gso_size ->
                 (* Handle one Ethernet frame from NetVM: an established TCP
                    flow's, addressed to us, by the fast path *)
                 match
                   if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800
                      && Cstruct.BE.get_uint32 frame 0 = Cstruct.BE.get_uint32 my_mac 0
                      && Cstruct.BE.get_uint16 frame 4 = Cstruct.BE.get_uint16 my_mac 4
-                  then fast_tcp router ~from_client:None (Cstruct.shift frame 14)
+                  then fast_tcp router ~from_client:None ~csum ~gso_size (Cstruct.shift frame 14)
                   else None
                 with
                 | Some sent -> sent
