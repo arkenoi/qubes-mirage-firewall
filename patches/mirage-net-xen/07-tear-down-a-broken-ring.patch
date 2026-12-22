@@ -1,0 +1,128 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 59053c7..2397e31 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -86,6 +86,10 @@ type transport = {
+      for extra_info whether or not any arrives. *)
+   peer_accepts_gso_v4: bool;
+   accepts_gso_v4: bool;
++
++  (* What ring_broken does after closing the device: a backend tears
++     itself down (create_backend_device sets it), a frontend nothing. *)
++  mutable on_broken: unit -> unit;
+ }
+ 
+ type t = {
+@@ -667,6 +671,7 @@ module Make(C: S.CONFIGURATION) = struct
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
++      on_broken = ignore;
+     }
+ 
+   let create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
+@@ -699,6 +704,7 @@ module Make(C: S.CONFIGURATION) = struct
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
++      on_broken = ignore;
+     }
+ 
+   let plug_frontend vif_id =
+@@ -765,6 +771,23 @@ module Make(C: S.CONFIGURATION) = struct
+       in
+       Lwt.fail_with msg
+ 
++  (* A peer that broke the ring protocol gets the teardown a close would
++     have given it: the rings unmapped, the backend Closed in xenstore, and
++     on_closed, so that whoever made the device can serve the vif again or
++     forget it. Merely closing the device left the rings mapped and the
++     caller unaware until the frontend closed. The fibre that found the
++     breakage does not wait for it (it goes through xenstore); guarded,
++     since an escape from Lwt.async ends the unikernel. *)
++  let tear_down_when_broken transport switch =
++    transport.on_broken <- (fun () ->
++      Lwt.async (fun () ->
++        Lwt.catch
++          (fun () -> Lwt_switch.turn_off switch)
++          (fun ex ->
++            Log.warn (fun f -> f "[Backend] teardown of dom:%d/vif:%d failed: %s"
++              transport.peer_domid transport.vif_id (Printexc.to_string ex));
++            Lwt.return_unit)))
++
+   let create_backend_device ?(on_closed = fun () -> Lwt.return_unit)
+       ~switch ~domid ~device_id () =
+     let id = `Server (domid, device_id) in
+@@ -806,6 +829,7 @@ module Make(C: S.CONFIGURATION) = struct
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+     Cleanup.push cleanup (fun () -> transport.closed <- true; Lwt.return_unit);
++    tear_down_when_broken transport switch;
+     (* Guarded: an escape here reaches async_exception_hook and exits the unikernel.
+        Turn the switch off anyway, or the rings stay mapped and on_closed never
+        fires. *)
+@@ -891,7 +915,7 @@ module Make(C: S.CONFIGURATION) = struct
+                     ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants))
+               with
+               | () -> not (Lwt_dllist.is_empty rx_grants)
+-              | exception Ring.Ring_overflow _ -> false (* write_locked reports it *)))
++              | exception Ring.Ring_overflow _ -> false (* write_locked meets it again, and write closes the device *)))
+ 
+   let ok_unit = Lwt.return (Ok ())
+ 
+@@ -930,6 +954,21 @@ module Make(C: S.CONFIGURATION) = struct
+         count_tx nf.t len;
+         ok_unit
+ 
++  (* The peer broke the ring protocol (Ring.Ring_overflow, from the
++     shared-memory-ring patch): nothing on the ring can be trusted from then
++     on. Close the device, so that listen stops and writers fail as for a
++     closed device instead of looping, and tear it down (on_broken). Once:
++     the listen loop and a writer may both find it. A frontend (the
++     uplink) is only closed, until its backend restarts and the device is
++     connected afresh. *)
++  let ring_broken nf msg =
++    if not nf.t.closed then begin
++      Log.err (fun f -> f "[%s] the peer broke the ring protocol (%s); closing the device"
++                  (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") msg);
++      nf.t.closed <- true;
++      nf.t.on_broken ()
++    end
++
+   let rec write nf ~size fillf =
+     match nf.t.ending with
+     | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~size fillf
+@@ -940,6 +979,7 @@ module Make(C: S.CONFIGURATION) = struct
+         (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
+         (function
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
++          | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Error `Disconnected)
+           | ex -> Lwt.fail ex)
+     | Front _ ->
+       Lwt.catch
+@@ -1002,16 +1042,6 @@ module Make(C: S.CONFIGURATION) = struct
+               (direction nf) (Printexc.to_string ex));
+             Lwt.return_unit))
+ 
+-  (* The peer broke the ring protocol (Ring.Ring_overflow, from the
+-     shared-memory-ring patch): nothing on the ring can be trusted from then
+-     on. Stop listening and treat the device as closed, so writers fail fast
+-     instead of looping. *)
+-  let ring_broken nf msg =
+-    Log.err (fun f -> f "[%s] the peer broke the ring protocol (%s); closing the device"
+-                (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") msg);
+-    nf.t.closed <- true;
+-    Lwt.return (Ok ())
+-
+   let listen nf ~header_size:_ callback =
+     let side = side nf.t in
+     let rec loop after =
+@@ -1031,7 +1061,7 @@ module Make(C: S.CONFIGURATION) = struct
+       (fun () -> loop Xen_os.Activations.program_start)
+       (function
+         | Netback_shutdown -> Lwt.return (Ok ())
+-        | Ring.Ring_overflow msg -> ring_broken nf msg
++        | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Ok ())
+         | ex -> Lwt.fail ex)
+ 
+   let frontend_mac nf =
