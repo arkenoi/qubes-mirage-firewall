@@ -10,7 +10,10 @@
 # again from a pristine tree (fetch the dependencies again, or reverse the
 # old set with patch -R -p1, last patch first, and delete the stamp). Each
 # set is tried on a copy first, so a set that does not apply leaves the
-# tree as it was.
+# tree as it was. A patch must apply exactly, with no fuzz (GNU patch
+# otherwise ignores up to two context lines at each end of a hunk, so a
+# changed upstream file could be patched and stamped as pristine), and
+# leaves no .orig behind.
 #
 # patches/shared-memory-ring/01-indices-modulo-2-32.patch is
 # qubes-mirage-tor's patches/shared-memory-ring-3.2.1.patch, unchanged.
@@ -35,14 +38,14 @@ for set in "$top"/patches/*/; do
   rm -rf "$trial"
   cp -R "$dir" "$trial"
   for p in "$set"/*.patch; do
-    if ! patch -d "$trial" -p1 -N -s -f < "$p" >/dev/null; then
+    if ! patch -d "$trial" -p1 -N -s -f --fuzz=0 --no-backup-if-mismatch < "$p" >/dev/null; then
       rm -rf "$trial"
       echo "patch-libs: $(basename "$p") does not apply to $dir (not pristine, or another version of $lib)" >&2
       exit 1
     fi
   done
   rm -rf "$trial"
-  for p in "$set"/*.patch; do patch -d "$dir" -p1 -N -s -f < "$p"; done
+  for p in "$set"/*.patch; do patch -d "$dir" -p1 -N -s -f --fuzz=0 --no-backup-if-mismatch < "$p"; done
   echo "$want" > "$stamp"
   echo "patch-libs: patched $lib ($(ls "$set" | wc -l) patches)"
 done
