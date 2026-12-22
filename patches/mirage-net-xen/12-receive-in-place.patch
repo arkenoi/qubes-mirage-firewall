@@ -1,0 +1,247 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index d7a1af3..e4aa999 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -264,19 +264,33 @@ module Copies = struct
+   let batch = Xen_os.Xen.Import.Batch.create capacity (* bound: capacity copies *)
+ 
+   (* The receive-ring responses written for copies in [batch], to correct
+-     if their copy fails: the device, the slot and the request's id, the
+-     copy's index in [batch]. bound: capacity (one copy each). *)
+-  type fix = { t : transport; slot : int; req_id : int; flags : Flags.t; k : int }
+-  let fixes : fix list ref = ref []
++     if their copy fails: the device, the slot, the request's id and the
++     response's flags, the copy's index in [batch]; the first [nfix]
++     entries. In arrays, so that a frame allocates nothing here but the
++     option. bound: capacity (one copy each). *)
++  let fix_t : transport option array = Array.make capacity None
++  let fix_slot = Array.make capacity 0
++  let fix_id = Array.make capacity 0
++  let fix_flags = Array.make capacity Flags.empty
++  let fix_k = Array.make capacity 0
++  let nfix = ref 0
++
++  let add_fix t ~slot ~req_id ~flags ~k =
++    let i = !nfix in
++    fix_t.(i) <- Some t; fix_slot.(i) <- slot; fix_id.(i) <- req_id; fix_flags.(i) <- flags;
++    fix_k.(i) <- k;
++    nfix := i + 1
+ 
+   (* The devices with copies_pending set. bound: the backends. *)
+   let touched : transport list ref = ref []
+ 
+   (* Source pages for deferred frames: each holds one frame until the
+-     batch has run. bound: capacity pages, since a page is only taken with
+-     a copy slot free and given back with the batch. *)
+-  let free_pages : Io_page.t list ref = ref []
+-  let used_pages : Io_page.t list ref = ref []
++     batch has run, the first [used] of the [made] in [pages]. bound:
++     capacity pages, since a page is only taken with a copy slot free and
++     all are given back with the batch. *)
++  let pages : Io_page.t option array = Array.make capacity None
++  let made = ref 0
++  let used = ref 0
+ 
+   (* How many listen loops are draining their rings right now, on this
+      stack; deferring is only done above 0. *)
+@@ -299,18 +313,20 @@ module Copies = struct
+       let h = Xen_os.Xen.Import.Batch.hypercalls b in
+       Xen_os.Xen.Import.Batch.run b;
+       Totals.copy_hypercalls := !Totals.copy_hypercalls + Xen_os.Xen.Import.Batch.hypercalls b - h;
+-      List.iter (fun f ->
+-          let st = Xen_os.Xen.Import.Batch.status b f.k in
+-          if st <> 0 then begin
+-            Log.err (fun m -> m "[Backend-TX] grant copy failed for id %d: status %d" f.req_id st);
+-            match f.t.ending with
+-            | Back { rx_ring ; _ } when not f.t.closed ->
+-              RX.Response.write { RX.Response.id = f.req_id; offset = 0; flags = f.flags;
+-                                  size = Error netif_rsp_error; extras = [] }
+-                (Ring.Rpc.Back.slot rx_ring f.slot)
+-            | _ -> ()
+-          end) !fixes;
+-      fixes := []
++      for i = 0 to !nfix - 1 do
++        let st = Xen_os.Xen.Import.Batch.status b fix_k.(i) in
++        if st <> 0 then begin
++          Log.err (fun m -> m "[Backend-TX] grant copy failed for id %d: status %d" fix_id.(i) st);
++          match fix_t.(i) with
++          | Some ({ ending = Back { rx_ring ; _ } ; closed = false ; _ }) ->
++            RX.Response.write { RX.Response.id = fix_id.(i); offset = 0; flags = fix_flags.(i);
++                                size = Error netif_rsp_error; extras = [] }
++              (Ring.Rpc.Back.slot rx_ring fix_slot.(i))
++          | _ -> ()
++        end;
++        fix_t.(i) <- None
++      done;
++      nfix := 0
+     end
+ 
+   (* Empties the batch, takes its source pages back and makes the pushes
+@@ -318,8 +334,7 @@ module Copies = struct
+   let finish () =
+     if Xen_os.Xen.Import.Batch.length batch > 0 then begin
+       Xen_os.Xen.Import.Batch.clear batch;
+-      free_pages := List.rev_append !used_pages !free_pages;
+-      used_pages := []
++      used := 0
+     end;
+     match !touched with
+     | [] -> ()
+@@ -341,19 +356,17 @@ module Copies = struct
+      deferred. *)
+   let take_page () =
+     if room () < 1 then flush ();
+-    let page =
+-      match !free_pages with
+-      | p :: rest -> free_pages := rest; p
+-      | [] -> Io_page.get 1
+-    in
+-    used_pages := page :: !used_pages;
+-    page
++    if !used = !made then begin
++      pages.(!made) <- Some (Io_page.get 1);
++      incr made
++    end;
++    let k = !used in
++    incr used;
++    match pages.(k) with Some p -> p | None -> assert false
+ 
+-  (* A frame taken a page with take_page that will not be written after
+-     all: the page goes back unused. *)
+-  let give_back page =
+-    used_pages := List.filter (fun p -> p != page) !used_pages;
+-    free_pages := page :: !free_pages
++  (* The frame that took the last page with take_page will not be written
++     after all: the page goes back unused. *)
++  let give_back _page = decr used
+ 
+   let touch t =
+     if not t.copies_pending then begin
+@@ -607,7 +620,7 @@ module Unified_TX_Ops = struct
+                        ++ (if is_first && use_gso then extra_info else empty)
+                        ++ (if is_first then csum_flags else empty))
+               in
+-              Copies.fixes := { Copies.t; slot = slot_id; req_id = req.RX.Request.id; flags; k } :: !Copies.fixes;
++              Copies.add_fix t ~slot:slot_id ~req_id:req.RX.Request.id ~flags ~k;
+               let slot = Ring.Rpc.Back.slot rx_ring slot_id in
+               (* Each RX response carries the size of its own fragment. *)
+               let resp = { RX.Response.id = req.RX.Request.id; offset = 0;
+@@ -1175,7 +1188,7 @@ module Make(C: S.CONFIGURATION) = struct
+         in
+         let flags = Csum.to_flags ~back:true csum in
+         let slot_id = Ring.Rpc.Back.next_res_id rx_ring in
+-        Copies.fixes := { Copies.t = nf.t; slot = slot_id; req_id = req.RX.Request.id; flags; k } :: !Copies.fixes;
++        Copies.add_fix nf.t ~slot:slot_id ~req_id:req.RX.Request.id ~flags ~k;
+         RX.Response.write { RX.Response.id = req.RX.Request.id; offset = 0; flags;
+                             size = Ok len; extras = [] } (Ring.Rpc.Back.slot rx_ring slot_id);
+         Unified_TX_Ops.notify_if_needed nf.t;
+@@ -1353,7 +1366,55 @@ module Make(C: S.CONFIGURATION) = struct
+     in
+     go packets
+ 
+-  let rx_poll nf callback =
++  (* PATCH (qubes-mirage-firewall): a frontend's frame that fits in one
++     page, handed to the callback in that page (see listen_csum's
++     ~in_place): the grant is ended first, so the backend can no longer
++     write to it, and the page goes back to the pool only once the
++     callback's promise has resolved, zeroed as always. *)
++  let in_place nf packet frag callback =
++    match nf.t.ending with
++    | Back _ -> assert false
++    | Front { rx_map ; _ } ->
++      let id = frag.Assemble.id in
++      match Hashtbl.find_opt rx_map id with
++      | None ->
++        Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
++        Lwt.return_unit
++      | Some (gref, page) ->
++        Hashtbl.remove rx_map id;
++        Xen_os.Xen.Export.end_access ~release_ref:true gref >>= fun () ->
++        if frag.Assemble.offset + frag.Assemble.size > Io_page.page_size then begin
++          Unified_RX_Ops.return_page nf page;
++          Log.warn (fun f -> f "[Frontend-RX] Dropping a fragment past its page (id %d)" id);
++          Lwt.return_unit
++        end else begin
++          Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
++          count_rx nf.t packet.Assemble.total_size;
++          let p =
++            Lwt.catch
++              (fun () ->
++                callback (Cstruct.sub (Io_page.to_cstruct page) frag.Assemble.offset frag.Assemble.size)
++                  ~csum:(Csum.of_flags ~back:false packet.Assemble.flags) ~gso_size:packet.Assemble.gso_size)
++              (function
++                | Netback_shutdown as e -> Lwt.fail e
++                | ex ->
++                  Log.err (fun f -> f "[Frontend-RX] Callback FAILED with exception: %s" (Printexc.to_string ex));
++                  Lwt.return_unit)
++          in
++          if Lwt.is_sleeping p then begin
++            Copies.leave ();
++            Lwt.finalize (fun () -> p) (fun () ->
++                Copies.enter ();
++                (* after a teardown too: the page is ours *)
++                Unified_RX_Ops.return_page nf page;
++                Lwt.return_unit)
++          end else begin
++            Unified_RX_Ops.return_page nf page;
++            p
++          end
++        end
++
++  let rx_poll ?(in_place_ok = false) nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+@@ -1368,6 +1429,9 @@ module Make(C: S.CONFIGURATION) = struct
+     | Back { tx_ring ; _ } -> backend_rx nf tx_ring packets callback
+     | Front _ ->
+     packets |> Lwt_list.iter_s (function
++      | Ok ({ Assemble.fragments = [ frag ]; extra_ids = []; _ } as packet) when in_place_ok ->
++        check_open nf.t;
++        in_place nf packet frag callback
+       | Error frags ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+@@ -1394,14 +1458,14 @@ module Make(C: S.CONFIGURATION) = struct
+             Lwt.return_unit))
+ 
+   (* PATCH (qubes-mirage-firewall): see netif.mli. *)
+-  let listen_csum nf callback =
++  let listen_csum ?(in_place = false) nf callback =
+     let side = side nf.t in
+     let rec loop after =
+       side.Totals.wakes <- side.Totals.wakes + 1;
+       (* the drain: frames it writes to backends wait in Copies' batch
+          until it ends (or waits) *)
+       Copies.enter ();
+-      Lwt.finalize (fun () -> rx_poll nf callback) (fun () -> Copies.leave (); Lwt.return_unit)
++      Lwt.finalize (fun () -> rx_poll ~in_place_ok:in_place nf callback) (fun () -> Copies.leave (); Lwt.return_unit)
+       >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 7db3104..4be708b 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -62,12 +62,20 @@ module Make (C : S.CONFIGURATION) : sig
+       PATCH (qubes-mirage-firewall). *)
+ 
+   val listen_csum :
++    ?in_place:bool ->
+     t -> (Cstruct.t -> csum:int -> gso_size:int -> unit Lwt.t) -> (unit, error) result Lwt.t
+   (** [listen] that also tells the callback what the sender said about each
+       frame's checksum ([csum], one of {!Csum}) and, for a GSO frame, the
+       sender's segment size ([gso_size], 0 if none). A frame flagged
+       {!Csum.blank} holds a pseudo-header sum in its TCP or UDP checksum
+-      field. *)
++      field.
++
++      With [~in_place:true] (default false), a frontend hands a frame that
++      came in one page to the callback in that page, not in a copy: the
++      buffer is the callback's only until its promise resolves, when the
++      page is zeroed and offered to the backend again, so whatever the
++      callback keeps beyond that it must copy. The backend's access to the
++      page has ended before the callback sees it. *)
+ 
+   val write_csum :
+     t -> csum:int -> gso_size:int -> size:int -> (Cstruct.t -> int) -> (unit, error) result Lwt.t

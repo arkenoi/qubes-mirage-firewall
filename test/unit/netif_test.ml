@@ -336,6 +336,36 @@ let () =
   check (Printf.sprintf "frontend: an error response and one past its page are dropped, their pages back (%d held, %d of %d), one delivered (%d), %d errors logged"
            (List.length held) (N.test_rx_pages cl) pages0 !delivered (!errors - errors0))
     (held = [] && N.test_rx_pages cl = pages0 && !delivered = 1 && !errors - errors0 <= 1);
+  (* a frontend listening in place: the callback gets the receive page
+     itself, its grant already ended; the page goes back only once the
+     callback's promise resolves *)
+  let cl, fc = client () in
+  let waiter, wake = Lwt.wait () in
+  let seen = ref [] and granted = ref [] and held_gref = ref (-1) in
+  St.current := dom_cl;
+  ignore (N.listen_csum ~in_place:true cl (fun f ~csum:_ ~gso_size:_ ->
+      seen := Cstruct.to_string f :: !seen;
+      granted := (Xen_os.Xen.table.(!held_gref) <> None) :: !granted;
+      if Cstruct.get_char f 0 = 's' then waiter else Lwt.return_unit));
+  drain ();
+  let pages0 = N.test_rx_pages cl in
+  let rsp = get (N.test_rx_sring cl) 8 in
+  held_gref := rx_req_gref cl (rsp land 255);
+  write_s fc (frame 60 's');
+  drain ();
+  let while_held = N.test_rx_pages cl in
+  Lwt.wakeup wake ();
+  drain ();
+  held_gref := rx_req_gref cl ((rsp + 1) land 255);
+  write_s fc (frame 70 't');
+  drain ();
+  check (Printf.sprintf "in place: the frames as written (%s), their grants ended before the callback (%s)"
+           (String.concat " " (List.rev_map (fun f -> Printf.sprintf "%c%d" f.[0] (String.length f)) !seen))
+           (String.concat " " (List.rev_map string_of_bool !granted)))
+    (List.rev !seen = [ frame 60 's'; frame 70 't' ] && List.for_all not !granted);
+  check (Printf.sprintf "in place: the page held while the callback waits (%d of %d), back after (%d)"
+           while_held pages0 (N.test_rx_pages cl))
+    (while_held = pages0 - 1 && N.test_rx_pages cl = pages0);
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

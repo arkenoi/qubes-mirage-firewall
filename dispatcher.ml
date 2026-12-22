@@ -827,7 +827,9 @@ let rec uplink_listen get_ts dns_responses router =
         Lwt.catch
           (fun () ->
             let my_mac = Cstruct.of_string (Macaddr.to_octets (Eth.mac uplink.eth)) in
-            Netif.listen_csum uplink.net
+            (* in place: a frame that came in one page is that page, the
+               callback's until it returns (Netif.listen_csum) *)
+            Netif.listen_csum ~in_place:true uplink.net
               (fun frame ~csum ~gso_size ->
                 (* Handle one Ethernet frame from NetVM: an established TCP
                    flow's, addressed to us, by the fast path *)
@@ -840,6 +842,23 @@ let rec uplink_listen get_ts dns_responses router =
                 with
                 | Some sent -> sent
                 | None ->
+                (* The slow path gets a copy: it can keep parts of a packet
+                   beyond this frame (the reassembly cache keeps an IPv4
+                   fragment's payload until the rest comes), and the page
+                   goes back to the netvm once this returns. The fast path
+                   above keeps nothing: it rewrites the frame where it lies
+                   and copies it into the client's frame before its promise
+                   resolves. A frame above a page came in several and is a
+                   copy already. *)
+                let frame =
+                  let len = Cstruct.length frame in
+                  if len > 4096 then frame
+                  else begin
+                    let c = Cstruct.create len in
+                    Cstruct.blit frame 0 c 0 len;
+                    c
+                  end
+                in
                 Eth.input uplink.eth ~arpv4:(Arp.input uplink.arp)
                   ~ipv4:(fun ip ->
                     let cache, r =
