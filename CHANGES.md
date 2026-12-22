@@ -1,5 +1,13 @@
 ## unreleased
 
+* Library patches are carried in patches/ and applied to the fetched sources by
+  scripts/patch-libs.sh (make unikernel runs it); test/unit/run.sh runs the packet path's
+  unit tests against a configured build tree.
+* Rings: count the shared indices modulo 2^32 (a ring stopped, looping, after 2^32 slots),
+  notify the peer only when something was pushed (each wake-up sent the netvm or the client a
+  notification for nothing, and woke it), and arm a backend's req_event only when it is about
+  to wait for receive requests (every refill by the client woke the firewall). A peer that
+  breaks the ring protocol closes that device instead of looping.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

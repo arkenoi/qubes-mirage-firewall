@@ -1,0 +1,32 @@
+
+  (* Appended for the unit tests: build both ends of a vif in-process,
+     without xenstore. *)
+  let test_front ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 =
+    create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 >>= fun transport ->
+    let get_rx_grants t n =
+      let rec take acc n l = match n, l with
+        | 0, rest -> (acc, rest)
+        | _, [] -> (acc, [])
+        | n, hd :: tl -> take (hd :: acc) (n - 1) tl
+      in
+      let to_grant, remaining = take [] n t.free_pages in
+      t.free_pages <- remaining;
+      Lwt_list.map_s (fun page ->
+        Xen_os.Xen.Export.get () >>= fun gnt ->
+        Xen_os.Xen.Export.grant_access ~domid:backend_id ~writable:true gnt page;
+        Lwt.return (gnt, page)
+      ) to_grant
+    in
+    Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create (); get_rx_grants }
+
+  let test_back ~domid ~device_id ~frontend_mac ~mac ~mtu ~front ~peer_accepts_gso_v4 =
+    let cleanup = Cleanup.create () in
+    create_backend ~cleanup ~domid ~device_id ~frontend_mac ~mac ~mtu
+      ~tx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.tx_gnt)
+      ~rx_ring_ref:(Xen_os.Xen.Gntref.to_int32 front.t.rx_gnt)
+      ~event_channel:(string_of_int (Xen_os.Eventchn.to_int front.t.evtchn))
+      ~peer_accepts_gso_v4 ~accepts_gso_v4:false
+    >>= fun transport ->
+    Lwt.return { t = transport; l = Lwt_mutex.create (); c = Lwt_condition.create ();
+                 get_rx_grants = (fun _t _n -> Lwt.return []) }
+end

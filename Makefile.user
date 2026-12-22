@@ -1,4 +1,4 @@
-unikernel: build
+unikernel: patch-libs build
 	cp dist/qubes-firewall.xen dist/qubes-firewall.xen.debug
 	strip dist/qubes-firewall.xen
 	cp dist/qubes-firewall.xen .
@@ -8,3 +8,8 @@ fetchmotron: qubes_firewall.xen
 	test-mirage qubes_firewall.xen mirage-fw-test &
 	sleep 1
 	boot-mirage fetchmotron
+
+# Patch the fetched libraries (patches/, see scripts/patch-libs.sh); a
+# no-op once applied.
+patch-libs:
+	./scripts/patch-libs.sh duniverse
