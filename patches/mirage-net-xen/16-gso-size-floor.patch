@@ -1,0 +1,32 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 705965a..eebe85f 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -457,6 +457,15 @@ module Unified_TX_Ops = struct
+   (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
+   let ethernet_header_size = 14
+ 
++  (* PATCH (qubes-mirage-firewall): the smallest sender's segment size a GSO
++     descriptor carries on: 536, the IPv4 default MSS every host takes
++     (RFC 9293, 3.7.1). A peer that resegments a frame cuts it at the
++     descriptor's size, so a tiny one (1 byte) would turn one 64 KB frame
++     into tens of thousands of segments; at 536 it is at most about 120.
++     Below it the descriptor carries this link's own MSS, as it does when
++     the sender gave none. *)
++  let min_gso_size = 536
++
+   (* The mss a GSO descriptor carries is the MTU less the headers the peer will
+      repeat on every segment, and both lengths are in the frame itself. Assuming
+      mtu - 40 is right only for option free headers. Returning None also answers
+@@ -527,8 +536,9 @@ module Unified_TX_Ops = struct
+       if may_aggregate t && size > t.mtu + ethernet_header_size then
+         match tcpv4_mss ~mtu:t.mtu data with
+         (* PATCH (qubes-mirage-firewall): the sender's own segment size, if
+-           it said, never above what this link carries. *)
+-        | Some mss when gso_size > 0 && gso_size < mss -> Some gso_size
++           it said, never above what this link carries, and never below
++           [min_gso_size]. *)
++        | Some mss when gso_size >= min_gso_size && gso_size < mss -> Some gso_size
+         | r -> r
+       else None
+     in
