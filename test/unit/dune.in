@@ -15,6 +15,15 @@
     (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.ml)
     (cat netif_tail.ml)))))
 
+(rule
+ (target netif.mli)
+ (deps ../duniverse/mirage-net-xen/lib/netif.mli netif_tail.mli)
+ (action
+  (with-stdout-to %{target}
+   (progn
+    (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.mli)
+    (cat netif_tail.mli)))))
+
 (library
  (name netif_sim)
  (enabled_if (= %{context_name} "default"))

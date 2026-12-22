@@ -138,3 +138,30 @@ index 94ff002..a8b5cb1 100644
        rx_poll nf callback >>= fun () ->
        Unified_RX_Ops.post_receive nf >>= fun () ->
        Unified_RX_Ops.notify_if_needed nf;
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 16128e0..479389d 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -1,3 +1,22 @@
++(** Totals over every device since boot, for a periodic log line: frames
++    and bytes each way and listen-loop wake-ups, frontends (an uplink) and
++    backends (clients) apart, and the event-channel notifications sent and
++    grant copies made. *)
++module Totals : sig
++  type side = {
++    mutable rx_frames : int;
++    mutable rx_bytes : int;
++    mutable tx_frames : int;
++    mutable tx_bytes : int;
++    mutable wakes : int;
++  }
++
++  val frontends : side
++  val backends : side
++  val notifications : int ref
++  val grant_copies : int ref
++end
++
+ module Make (C : S.CONFIGURATION) : sig
+   include Mirage_net.S
+ 
