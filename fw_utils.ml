@@ -42,3 +42,18 @@ let error fmt =
 let or_raise msg pp = function
   | Ok x -> x
   | Error e -> failwith (Fmt.str "%s: %a" msg pp e)
+
+(** A log line for something that can happen for every packet: at most one
+    a minute, with how many were left out since. *)
+type limited = { mutable next : int64; mutable suppressed : int }
+
+let limited () = { next = 0L; suppressed = 0 }
+
+(** [limited_log t ~now f] calls [f suppressed] if a minute has passed since
+    it last did, where [suppressed] is how many calls it skipped meanwhile. *)
+let limited_log t ~now f =
+  if now >= t.next then (
+    f t.suppressed;
+    t.suppressed <- 0;
+    t.next <- Int64.add now 60_000_000_000L)
+  else t.suppressed <- t.suppressed + 1

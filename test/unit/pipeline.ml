@@ -398,6 +398,42 @@ let () =
         | Some g when Cstruct.equal g e -> ()
         | _ -> incr bad) sent;
     check (Printf.sprintf "reference model, ACKs: %d frames, %d differ" !n !bad) (!bad = 0 && !n > 0);
+    (* 5. aggregated frames from the netvm, for a client that takes no GSO
+       frames: cut into segments, never a header-only frame *)
+    if !arg_gso && !arg_clnogso then begin
+      Queue.clear cl_got;
+      let sent = Queue.create () in
+      let next () =
+        let payload = Cstruct.of_string (String.init (1449 + Random.int 20000) (fun _ -> Char.chr (Random.int 256))) in
+        let f = tcp_frame ~flags:(0x10 lor (Random.int 2 * 0x08)) ~smac:mac_nvb ~dmac:mac_fu ~src:(server 0) ~dst:fw_ip
+            ~sport:(server_port 0) ~dport:ports.(0) ~seq:(Int32.of_int (Random.bits ())) ~ackn:1001l payload in
+        Queue.push f sent; nv_write f in
+      drive ~frames:2000 ~batch:4 (gen_of next) dom_nv;
+      let bad = ref 0 and segs = ref 0 and short = ref 0 in
+      Queue.iter (fun f ->
+          let i = Cstruct.shift f 14 in
+          let tot = Cstruct.BE.get_uint16 i 2 in
+          let want = Cstruct.to_string (Cstruct.sub i 52 (tot - 52)) in
+          let got = Buffer.create tot in
+          while Buffer.length got < String.length want && not (Queue.is_empty cl_got) do
+            let g = Queue.pop cl_got in
+            incr segs;
+            if Cstruct.length g <= 14 then incr short
+            else begin
+              let gi = Cstruct.shift g 14 in
+              let gt = Cstruct.BE.get_uint16 gi 2 in
+              if Cstruct.length g > 1514 || Cstruct.BE.get_uint32 (Cstruct.shift gi 20) 4
+                                           <> Int32.add (Cstruct.BE.get_uint32 (Cstruct.shift i 20) 4)
+                                             (Int32.of_int (Buffer.length got)) then incr bad;
+              if csum_list [ pseudo ~src:(server 0) ~dst:client_ip ~proto:`TCP (gt - 20); Cstruct.sub gi 20 (gt - 20) ] <> 0
+              then incr bad;
+              Buffer.add_string got (Cstruct.to_string (Cstruct.sub gi 52 (gt - 52)))
+            end
+          done;
+          if Buffer.contents got <> want then incr bad) sent;
+      check (Printf.sprintf "GSO frames for a client without GSO: %d frames cut into %d segments, %d wrong, %d header-only"
+               (Queue.length sent) !segs !bad !short) (!bad = 0 && !short = 0 && !segs > Queue.length sent)
+    end;
     exit (if !failures = 0 then 0 else 1)
   end;
   (* ---- the benchmark ---- *)

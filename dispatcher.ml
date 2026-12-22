@@ -175,17 +175,35 @@ let resolve t = function
 
 (* Transmission *)
 
-let transmit_ipv4 packet (iface : #interface) =
+let oversize_drops = limited ()
+
+(* A packet with don't-fragment set that the link cannot carry whole: an
+   aggregated TCP packet from the netvm, for a client that does not take
+   GSO frames, is cut into segments the link carries (Segment.tcp);
+   anything else is dropped, as it always was, but no longer with a
+   header-only frame sent in its place (into_cstruct refused it, and the
+   fill returned 0). *)
+let rec transmit_ipv4 packet (iface : #interface) =
+  let max_payload = iface#max_frame_size - Ethernet.Packet.sizeof_ethernet in
+  let (`IPv4 (ip, _)) = packet in
+  if ip.Ipv4_packet.off land 0x4000 <> 0 && Nat_packet.length packet > max_payload then
+    match Segment.tcp packet ~max_len:max_payload with
+    | Some segments -> Lwt_list.iter_s (fun p -> transmit_ipv4 p iface) segments
+    | None ->
+        limited_log oversize_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+            Log.warn (fun f ->
+                f "dropped a %d-byte packet with don't-fragment set for %a, whose link \
+                   carries %d (%d more since the last such message)"
+                  (Nat_packet.length packet) Ipaddr.V4.pp iface#other_ip max_payload
+                  suppressed));
+        Lwt.return_unit
+  else
   Lwt.catch
     (fun () ->
       let fragments = ref [] in
       (* Ask for the whole packet, capped at what the link carries in one
          frame: below the cap it goes over whole, above it the buffer is short
-         and into_cstruct fragments. Where the link carries no more than one
-         MTU there is nothing to decide, so length is not paid. *)
-      let max_payload =
-        iface#max_frame_size - Ethernet.Packet.sizeof_ethernet
-      in
+         and into_cstruct fragments (don't-fragment is handled above). *)
       let size =
         if max_payload <= iface#mtu then max_payload
         else min (Nat_packet.length packet) max_payload
