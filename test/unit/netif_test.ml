@@ -366,6 +366,34 @@ let () =
   check (Printf.sprintf "in place: the page held while the callback waits (%d of %d), back after (%d)"
            while_held pages0 (N.test_rx_pages cl))
     (while_held = pages0 - 1 && N.test_rx_pages cl = pages0);
+  (* a drain that waits for end_access (the backend still has a page
+     mapped) leaves the drain for that wait: a frame its callback wrote to
+     another vif before is pushed, not held until the wait ends *)
+  List.iter (fun in_place ->
+      let cl2, fc2 = client () in
+      let cl3, fc3 = client () in
+      St.current := dom_cl;
+      ignore (N.listen cl3 ~header_size:14 (fun _ -> Lwt.return_unit));
+      ignore (N.listen_csum ~in_place cl2 (fun f ~csum:_ ~gso_size:_ ->
+          St.current := dom_fw;
+          if Cstruct.get_char f 0 = 'k' then write_s fc3 (frame 60 'm');
+          Lwt.return_unit));
+      drain ();
+      let rsp3 = get (N.test_rx_sring cl3) 8 in
+      let gate, open_gate = Lwt.wait () in
+      St.end_access_gate := gate;
+      St.end_access_after := 1;
+      St.current := dom_fw;
+      N.test_drain (fun () -> write_s fc2 (frame 60 'k'); write_s fc2 (frame 60 'l'));
+      drain ();
+      let pushed_while_waiting = get (N.test_rx_sring cl3) 8 = rsp3 + 1 in
+      Lwt.wakeup open_gate ();
+      drain ();
+      St.end_access_after := -1;
+      check (Printf.sprintf "drain waiting in end_access (%s): the frame it wrote before is pushed meanwhile"
+               (if in_place then "in place" else "copied"))
+        (pushed_while_waiting && get (N.test_rx_sring cl3) 8 = rsp3 + 1))
+    [ true; false ];
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"
