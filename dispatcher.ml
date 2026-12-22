@@ -306,7 +306,7 @@ let apply_rules t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
   | `NAT_to (host, port), _ -> nat_to t packet ~host ~port
   | `Drop reason, _ ->
       Log.debug (fun f ->
-          f "Dropped packet (%s) %a" reason Nat_packet.pp packet);
+          f "Dropped packet (%s) %a" (Lazy.force reason) Nat_packet.pp packet);
       Lwt.return_unit
 
 (* An established TCP flow's segment, rewritten in place by Fast_path and
