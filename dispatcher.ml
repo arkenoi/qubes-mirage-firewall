@@ -135,8 +135,7 @@ let update t ~config ~uplink =
   t.uplink <- uplink;
   Lwt.return_unit
 
-let target t buf =
-  let dst_ip = buf.Ipv4_packet.dst in
+let target_ip t dst_ip =
   match Client_eth.lookup t.clients dst_ip with
   | Some client_link -> Some (client_link :> interface)
   | None -> (
@@ -158,6 +157,8 @@ let target t buf =
                     Ipaddr.V4.pp t.config.netvm_ip);
               None)
       | Some uplink -> Some uplink.interface)
+
+let target t buf = target_ip t buf.Ipv4_packet.dst
 
 let add_client t = Client_eth.add_client t.clients
 let remove_client t = Client_eth.remove_client t.clients
@@ -289,6 +290,53 @@ let apply_rules t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
       Log.debug (fun f ->
           f "Dropped packet (%s) %a" reason Nat_packet.pp packet);
       Lwt.return_unit
+
+(* An established TCP flow's segment, rewritten in place by Fast_path and
+   sent as the slow path would have sent it, after the same checks in the
+   same order: the source (a client's own address, or an outside one from
+   the netvm), the memory check, the NAT lookup, the target. [None]: the
+   slow path takes it. [ip] is the IPv4 packet, a view of a frame the
+   caller owns. *)
+let fast_tcp t ~from_client ip =
+  match Fast_path.candidate ip with
+  | None -> None
+  | Some c -> (
+      let source_ok =
+        match from_client with
+        | Some (iface : client_link) -> Ipaddr.V4.compare c.src iface#other_ip = 0
+        | None -> (
+            match classify t (Ipaddr.V4 c.src) with
+            | `External _ | `NetVM -> true
+            | _ -> false)
+      in
+      if not source_ok then None
+      else
+        match Qubes.Misc.check_memory ~fraction:20 () with
+        | `Memory_critical -> Some Lwt.return_unit
+        | `Ok -> (
+            match My_nat.lookup_tcp t.nat (c.src, c.dst, (c.src_port, c.dst_port)) with
+            | None -> None
+            | Some (src, dst, (src_port, dst_port)) -> (
+                match target_ip t dst with
+                | None -> Some Lwt.return_unit
+                | Some iface
+                  when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len ->
+                    (* too big for the link: the slow path segments or drops it *)
+                    None
+                | Some iface ->
+                    let len = c.len in
+                    Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port;
+                    Some
+                      (Lwt.catch
+                         (fun () ->
+                           iface#writev ~size:len `IPv4 (fun b ->
+                               Cstruct.blit ip 0 b 0 len;
+                               len))
+                         (fun ex ->
+                           Log.warn (fun f ->
+                               f "Failed to write packet to %a: %s" Ipaddr.V4.pp
+                                 iface#other_ip (Printexc.to_string ex));
+                           Lwt.return_unit)))))
 
 let ipv4_from_netvm t packet =
   match Qubes.Misc.check_memory ~fraction:20 () with
@@ -434,6 +482,13 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
       (fun () ->
         Netif.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet
           (fun frame ->
+            match
+              if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800 then
+                fast_tcp router ~from_client:(Some (iface :> client_link)) (Cstruct.shift frame 14)
+              else None
+            with
+            | Some sent -> sent
+            | None ->
             match Ethernet.Packet.of_cstruct frame with
             | Error err ->
                 Log.warn (fun f -> f "Invalid Ethernet frame: %s" err);
@@ -694,9 +749,20 @@ let rec uplink_listen get_ts dns_responses router =
       let listen =
         Lwt.catch
           (fun () ->
+            let my_mac = Cstruct.of_string (Macaddr.to_octets (Eth.mac uplink.eth)) in
             Netif.listen uplink.net ~header_size:Ethernet.Packet.sizeof_ethernet
               (fun frame ->
-                (* Handle one Ethernet frame from NetVM *)
+                (* Handle one Ethernet frame from NetVM: an established TCP
+                   flow's, addressed to us, by the fast path *)
+                match
+                  if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800
+                     && Cstruct.BE.get_uint32 frame 0 = Cstruct.BE.get_uint32 my_mac 0
+                     && Cstruct.BE.get_uint16 frame 4 = Cstruct.BE.get_uint16 my_mac 4
+                  then fast_tcp router ~from_client:None (Cstruct.shift frame 14)
+                  else None
+                with
+                | Some sent -> sent
+                | None ->
                 Eth.input uplink.eth ~arpv4:(Arp.input uplink.arp)
                   ~ipv4:(fun ip ->
                     let cache, r =
