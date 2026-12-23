@@ -1,0 +1,20 @@
+diff --git a/lib/shared_page_pool.ml b/lib/shared_page_pool.ml
+index 00d8b25..4f50cf5 100644
+--- a/lib/shared_page_pool.ml
++++ b/lib/shared_page_pool.ml
+@@ -90,10 +90,13 @@ let use_block t fn block =
+     (fun ex -> put t block; Lwt.fail ex)
+ 
+ let alloc_whole t =
+-  (* counted before the wait for a grant: another caller may run in it *)
++  alloc t >>= fun (gref, data) ->
++  (* An id only for a page that is there: when memory is short, or whoever
++     waits for a grant is cancelled, there is none, and an id taken before
++     would be one page less for as long as the pool lives. One caller at a
++     time gets here (see [reserve] in the .mli). *)
+   let id = t.next_id in
+   t.next_id <- id + 1;
+-  alloc t >>= fun (gref, data) ->
+   t.blocks <- {id; gref; data} :: t.blocks; (* bound: last_id *)
+   if t.shutdown && t.in_use = 0 then shutdown t; (* it came meanwhile *)
+   return ()

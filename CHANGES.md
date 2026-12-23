@@ -73,7 +73,8 @@
 * The uplink's frontend can send such frames, up to 65,535 bytes, to a netvm that wrote
   feature-gso-tcpv4 = 1, laid out as Linux's netfront lays them out, when it is asked to
   (connect ~send_gso, write_gso, with --client-gso): from 128 pages of its own, waiting for
-  them and for its slots before the first is written. A frame the netvm answers with an error
+  them and for its slots before the first is written (a page there was no memory for is asked
+  for again by the next frame that needs it: patch 23). A frame the netvm answers with an error
   is lost and counted. A frontend connected so also takes the netvm's answers while a callback
   of its listen loop waits (what the firewall sends the netvm from there, an ARP reply say, had
   to wait for answers that only the loop would have taken, once its transmit ring was full),

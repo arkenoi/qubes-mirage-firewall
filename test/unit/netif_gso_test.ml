@@ -516,6 +516,25 @@ let sender () =
     (!wrong = 0 && u32 c.tx 0 = u32 c.tx 8 && !raised = 0);
   Lwt.async_exception_hook := hook
 
+(* The pages such frames are written in, when memory is short for a while: a
+   page that could not be had must be to have later, or the frame that needs
+   the pool's last waits for good. *)
+let pages_when_memory_is_short () =
+  let failing = ref 0 and granted = ref 0 in
+  let pool = Shared_page_pool.make_whole ~first_id:256 ~pages:128 (fun _ _ ->
+      if !failing > 0 then begin decr failing; raise Out_of_memory end;
+      incr granted) in
+  let failed = ref 0 in
+  failing := 1000;
+  for _ = 1 to 1000 do
+    match Lwt.poll (Shared_page_pool.reserve pool 16) with
+    | exception Out_of_memory -> incr failed
+    | _ -> ()
+  done;
+  let all = Lwt.poll (Shared_page_pool.reserve pool 128) in
+  check (Printf.sprintf "frontend: %d times no memory for a page, then %d of the 128 pages" !failed !granted)
+    (!failed = 1000 && !granted = 128 && all = Some ())
+
 (* What a callback of the uplink sends on the uplink itself (an ARP or ICMP
    reply) has to wait while a client's frame waits for room there. The
    responses that make room are to be taken all the same. *)
@@ -578,6 +597,7 @@ let () =
   reader ();
   against_linux ();
   sender ();
+  pages_when_memory_is_short ();
   let plain up = N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:60 (fun _ -> 60) in
   answered_from_the_callback ~name:"an uplink's reply while its ring is full" ~send_gso:true ~peer_gso:false
     ~fill:(fun up -> for _ = 1 to 256 do ignore (plain up) done) ~writer:plain ();
