@@ -210,11 +210,12 @@ let netvm_leaves w =
   ok
 
 (* The client qube shuts down: its frontend closes, and then its pages are
-   nobody's any more *)
+   nobody's any more. What the firewall does about a state it does at once,
+   within the write. *)
 let client_leaves w c =
   c.reading <- false;
   let own = Printf.sprintf "/local/domain/%d/device/vif/0" c.p.dom in
-  List.iter (fun state -> xs_write own [ ("state", state) ]; turn w) [ "5"; "6" ];
+  List.iter (fun state -> set_dom dom_fw; xs_write own [ ("state", state) ]; turn w) [ "5"; "6" ];
   set_dom c.p.dom;
   let ended g = ignore (Xen_os.Xen.Export.try_end_access ~release_ref:true g) in
   Hashtbl.iter (fun _ g -> ended g) c.p.tx_ref;
