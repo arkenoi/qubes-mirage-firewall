@@ -1,0 +1,26 @@
+diff --git a/lib/nat_packet.ml b/lib/nat_packet.ml
+index bcbc334..31d8d52 100644
+--- a/lib/nat_packet.ml
++++ b/lib/nat_packet.ml
+@@ -152,9 +152,20 @@ let into_cstruct ((`IPv4 (ip, transport)) as packet :t) full_buffer =
+     assert (mtu >= ip_header_len + transport_header_len);
+     assert (transport_payload_len = 0
+             || mtu > ip_header_len + transport_header_len);
++    (* PATCH (qubes-mirage-firewall): a fragment that others follow carries a
++       multiple of 8 bytes, the unit of their offsets, and Fragments.fragment
++       takes that for granted of this one. It was filled to the last byte
++       instead: where that is no multiple of 8, as on a link of 1400 or with
++       4 bytes of IP options on one of 1500, the rest of the packet had a
++       wrong offset, and no one could put it together. *)
+     let this_transport_payload_len =
+-      min transport_payload_len (mtu - ip_header_len - transport_header_len)
++      if need_fragment then
++        ((mtu - ip_header_len) land lnot 7) - transport_header_len
++      else transport_payload_len
+     in
++    if this_transport_payload_len < 0 then
++      Error (fun f -> Fmt.pf f "the transport header does not fit the first fragment")
++    else
+     let write_transport_header_and_payload transport =
+       let payload_start = ip_header_len + transport_header_len in
+       match transport with

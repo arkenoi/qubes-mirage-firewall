@@ -1,6 +1,8 @@
 (* Nat_table against mirage-nat's Mirage_nat_lru: the same random
    operations on both, small tables so that eviction at capacity happens
-   all the time, remove_connections included; every answer must agree. *)
+   all the time, remove_connections included; every answer must agree.
+   And mirage-nat's Nat_packet.into_cstruct, as patched in duniverse/: the
+   fragments of a packet longer than the buffer are that packet. *)
 
 module R = Mirage_nat_lru
 module T = Nat_table
@@ -34,7 +36,60 @@ let same_result a b =
   | Error `Untranslated, Error `Untranslated | Error `TTL_exceeded, Error `TTL_exceeded -> true
   | _ -> false
 
+(* The IP packets that [packet] leaves in on a link of [mtu] bytes, after an
+   Ethernet header each *)
+let leaves packet ~mtu =
+  let b = Cstruct.create mtu in
+  match Nat_packet.into_cstruct packet b with
+  | Error _ -> []
+  | Ok (n, rest) -> List.map (fun p -> String.make 14 '\000' ^ Cstruct.to_string p) (Cstruct.sub b 0 n :: rest)
+
+(* All lengths of headers, around the length of links of any remainder by 8
+   and well beyond it. A fragment that others follow carries a multiple of 8
+   bytes: of the packet after its IP header, not of what its data is. *)
+let fragments () =
+  let data n = Cstruct.of_string (String.init n (fun i -> Char.chr ((i * 7 + i / 251) land 255))) in
+  let tcp options =
+    match packet ~proto:`Tcp ~src:servers.(0) ~dst:clients.(0) ~sport:443 ~dport:41000 with
+    | `IPv4 (ip, `TCP (h, _)) -> fun n -> (ip, `TCP ({ h with Tcp.Tcp_packet.options }, data n))
+    | _ -> assert false in
+  let udp n =
+    match packet ~proto:`Udp ~src:servers.(0) ~dst:clients.(0) ~sport:53 ~dport:41000 with
+    | `IPv4 (ip, `UDP (h, _)) -> (ip, `UDP (h, data n))
+    | _ -> assert false in
+  let icmp n =
+    match packet ~proto:`Icmp ~src:servers.(0) ~dst:clients.(0) ~sport:7 ~dport:0 with
+    | `IPv4 (ip, `ICMP (h, _)) -> (ip, `ICMP (h, data n))
+    | _ -> assert false in
+  let kinds =
+    let open Tcp.Options in
+    [ ("TCP", tcp [], 20); ("TCP", tcp [ MSS 1460 ], 24); ("TCP", tcp [ MSS 1460; Window_size_shift 7 ], 28);
+      ("TCP", tcp [ Timestamp (1l, 2l) ], 32); ("UDP", udp, 8); ("ICMP", icmp, 8) ] in
+  let links = List.init 16 (fun i -> 576 + i) @ [ 1280; 1400; 1450; 1492; 1500; 9000 ] in
+  List.iter (fun (what, make, header) ->
+      let wrong = ref [] and tried = ref 0 in
+      List.iter (fun ip_options ->
+          let packet n =
+            let ip, transport = make n in
+            `IPv4 ({ ip with Ipv4_packet.options = Cstruct.create ip_options; id = 77 }, transport) in
+          List.iter (fun mtu ->
+              let fits = mtu - 20 - ip_options - header in
+              List.iter (fun n ->
+                  incr tried;
+                  let packet = packet n in
+                  let pieces = leaves packet ~mtu in
+                  let whole = match leaves packet ~mtu:65535 with [ d ] -> Wire.reassembled [ d ] | _ -> None in
+                  if whole = None || Wire.reassembled pieces <> whole
+                     || List.exists (fun d -> String.length d > mtu + 14 || not (Wire.ipv4_ok d)) pieces
+                     || (n <= fits) <> (List.length pieces = 1) then
+                    wrong := Printf.sprintf "%d bytes on %d after %d of IP options" n mtu ip_options :: !wrong)
+                (4000 :: 20000 :: List.init 20 (fun i -> fits - 3 + i))) links) [ 0; 4; 8; 12; 40 ];
+      check (Printf.sprintf "nat packet: the fragments of %d %s packets with a header of %d bytes are those packets%s" !tried what header
+               (match List.rev !wrong with [] -> "" | l -> Printf.sprintf ": %d are not, first %s" (List.length l) (List.hd l)))
+        (!wrong = [])) kinds
+
 let () =
+  fragments ();
   Random.init 7;
   T.seed_hash 0x2545f491;
   let r = R.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6
