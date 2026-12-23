@@ -96,7 +96,7 @@ module Activations = struct
     let c = !(counter p) in
     if c > ev then Lwt.return c
     else begin
-      let t, u = Lwt.wait () in
+      let t, u = Lwt.task () in (* can be cancelled, as mirage-xen's *)
       let l = wl p in l := (ev, u) :: !l; t
     end
   (* Deliver the pending event on [p]: wake whoever waits on it. Returns the

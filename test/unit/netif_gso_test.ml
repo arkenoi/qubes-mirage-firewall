@@ -269,75 +269,14 @@ let reader () =
   check "a client without the feature: a frame of two requests handed up"
     (c.got = [ (content (frame ~extra:[] [ (0, 1000) ]), Netif.Csum.blank, 0) ] && unanswered c = 0)
 
-(* The same slots read by a transcription of xenvif_tx_build_gops
-   (xenvif_get_extras, xenvif_count_requests, xenvif_set_skb_gso), which
-   takes each slot's bytes for what the slots before it say they are: the
+(* The same slots as Linux's netback reads them (linux_netback.ml): the
    frames it hands on, and where it would have disabled the device. *)
 type linux = Skb of string * int (* gso_size *) | Dropped | Fatal
 
-let linux_reads (a : string array) =
-  let n = Array.length a in
-  let u16 k o = Char.code a.(k).[o] lor (Char.code a.(k).[o + 1] lsl 8) in
-  let gref k = u16 k 0 lor (u16 k 2 lsl 16) and offset k = u16 k 4 and flags k = u16 k 6 and size k = u16 k 10 in
-  let page g = Option.map Io_page.to_cstruct (Xen.granted g) in
-  let result = ref [] in
-  let say r = result := r :: !result in
-  let exception Disabled in
-  let cons = ref 0 in
-  (try
-     while !cons < n do
-       let first = !cons in
-       incr cons;
-       let gso = ref None and mcast = ref false in
-       if flags first land extra_info <> 0 then begin
-         let more = ref true in
-         while !more do
-           if !cons >= n then raise Disabled;
-           let typ = Char.code a.(!cons).[0] and fl = Char.code a.(!cons).[1] in
-           if typ = 0 || typ >= 6 then raise Disabled;
-           if typ = 1 then gso := Some (u16 !cons 2, Char.code a.(!cons).[4]);
-           if typ = 2 || typ = 3 then mcast := true;
-           incr cons;
-           more := fl land 1 <> 0
-         done
-       end;
-       if !mcast then say Dropped
-       else begin
-         let slots = ref 0 and left = ref (size first) and drop = ref false in
-         let more = ref (flags first land more_data <> 0) in
-         while !more do
-           if !slots >= n - !cons then raise Disabled;
-           if !slots >= 20 then raise Disabled;
-           if !slots >= 18 then drop := true;
-           let k = !cons + !slots in
-           if size k > !left then drop := true;
-           left := !left - size k;
-           incr slots;
-           if offset k + size k > 4096 then raise Disabled;
-           more := flags k land more_data <> 0
-         done;
-         let pieces = first :: List.init !slots (fun i -> !cons + i) in
-         cons := !cons + !slots;
-         if !drop then say Dropped
-         else if !left < 14 then say Dropped
-         else if offset first + !left > 4096 then raise Disabled
-         else begin
-           (match !gso with
-            | Some (0, _) -> raise Disabled
-            | Some (_, t) when t <> 1 -> raise Disabled (* IPv6 is not offered *)
-            | _ -> ());
-           match List.map (fun k -> k, (if k = first then !left else size k), page (gref k)) pieces with
-           | l when List.for_all (fun (_, len, p) -> len = 0 || p <> None) l ->
-             say (Skb (String.concat "" (List.map (fun (k, len, p) -> match p with
-                 | Some b when len > 0 -> Cstruct.to_string b ~off:(offset k) ~len
-                 | _ -> "") l),
-                       match !gso with Some (s, _) -> s | None -> 0))
-           | _ -> say Dropped (* a copy that fails *)
-         end
-       end
-     done
-   with Disabled -> say Fatal);
-  List.rev !result
+let linux_reads slots =
+  List.map (function
+      | Linux_netback.Skb s -> Skb (s.data, s.gso_size) | Dropped -> Dropped | Fatal _ -> Fatal)
+    (Linux_netback.reads slots)
 
 (* Pushes of a few frames each, most of them near a limit: the same frames
    out of both readers, up to where Linux disables the device, and every
@@ -401,13 +340,7 @@ let against_linux () =
 (* The transmit side: our frontend (the uplink), asked to send GSO frames to
    a netvm that takes them, here played by hand: it reads the slots as they
    stand and answers as Linux's netback does. *)
-type netvm = {
-  up : N.t;
-  ring : Cstruct.t;
-  port : Xen_os.Eventchn.t; (* the netvm's end of the event channel *)
-  mutable taken : int;
-  mutable answered : int;
-}
+type netvm = { up : N.t; peer : Linux_netback.t }
 
 let listening up callback =
   St.current := dom_fw;
@@ -417,29 +350,17 @@ let listening up callback =
 
 let netvm ?(callback = fun _ ~csum:_ ~gso_size:_ -> Lwt.return_unit) up =
   listening up callback;
-  St.current := dom_nv;
-  let port = Xen_os.Eventchn.bind_interdomain () dom_fw (int_of_string (snd (N.test_rings up))) in
-  { up; ring = N.test_tx_sring up; port; taken = 0; answered = 0 }
+  let peer = Linux_netback.attach ~dom:dom_nv ~front_dom:dom_fw (N.test_rings up) in
+  St.current := dom_fw;
+  { up; peer }
 
-(* The slots the frontend has pushed and nobody took yet, as they stand. *)
-let take nv =
-  let prod = u32 nv.ring 0 in
-  let r = Array.init (prod - nv.taken) (fun k ->
-      Cstruct.to_string nv.ring ~off:(64 + 12 * ((nv.taken + k) land 255)) ~len:12) in
-  nv.taken <- prod;
-  r
+let take nv = Linux_netback.take nv.peer
 
-let wake nv = St.current := dom_nv; Xen_os.Eventchn.notify () nv.port; drain (); St.current := dom_fw
+let wake nv = St.current := dom_nv; Xen_os.Eventchn.notify () nv.peer.port; drain (); St.current := dom_fw
 
 (* One response a slot: the id of a request with its status, or NULL for a
    descriptor, [stale] standing where the id would be. *)
-let answer nv l =
-  List.iter (fun (id, status) ->
-      let at = 64 + 12 * (nv.answered land 255) in
-      Cstruct.LE.set_uint16 nv.ring at id; Cstruct.LE.set_uint16 nv.ring (at + 2) status;
-      nv.answered <- nv.answered + 1) l;
-  set_u32 nv.ring 8 nv.answered;
-  wake nv
+let answer nv l = Linux_netback.answer nv.peer l; drain (); St.current := dom_fw
 
 let u16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
 

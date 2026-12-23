@@ -39,14 +39,13 @@
      over, as pipeline.exe counts it. *)
 
 open Lwt.Infix
+open Wire
+open Linux_netfront
+open Domains
 module N = Dispatcher.Netif
 module Eth = Dispatcher.Eth
-module St = Xen_os.Stats
-module A = Xen_os.Activations
 
 let dom_nv = 0 and dom_fw = 1 and dom_cl = 2
-let set_dom d = St.current := d
-let now () = Mtime_clock.elapsed_ns ()
 
 let arg_clnogso = ref false
 let arg_out = ref ""
@@ -77,167 +76,13 @@ let mac_cl = mac "00:16:3e:5e:6c:14"
 let mac_fcb = mac "fe:ff:ff:ff:ff:ff"
 let mtu = 1500
 
-(* ---- the capture ---- *)
-
-type frame = { slots : (string * string) list }
-
-(* [batches]: the frames the netvm wrote for each batch of its own uplink
-   frames, in order *)
-type case = { name : string; batches : frame list list }
-
 let frames_of c = List.concat c.batches
-
-let u16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
-
-let read_capture path =
-  let ic = open_in_bin path in
-  let s = really_input_string ic (in_channel_length ic) in
-  close_in ic;
-  if String.length s < 8 || String.sub s 0 8 <> "GROCAP1\n" then failwith (path ^ ": not a GROCAP1 capture");
-  let pos = ref 8 in
-  let take n = let r = String.sub s !pos n in pos := !pos + n; r in
-  let byte () = Char.code (take 1).[0] in
-  let cases = ref [] and cur = ref None and batch = ref [] in
-  let end_batch () =
-    match !cur with Some (n, bs) when !batch <> [] -> cur := Some (n, List.rev !batch :: bs); batch := [] | _ -> () in
-  let close () =
-    end_batch ();
-    match !cur with Some (n, bs) -> cases := { name = n; batches = List.rev bs } :: !cases | None -> () in
-  while !pos < String.length s do
-    match take 1 with
-    | "C" -> close (); let n = byte () in cur := Some (take n, [])
-    | "B" -> end_batch ()
-    | "F" ->
-        let ns = u16 (take 2) 0 in
-        let slots = List.init ns (fun _ ->
-            let raw = take 8 in
-            let l = take 4 in
-            let len = u16 l 0 lor (u16 l 2 lsl 16) in
-            (raw, take len)) in
-        if !cur = None then failwith "frame before case";
-        batch := { slots } :: !batch
-    | k -> failwith (Printf.sprintf "%s: bad record %S at %d" path k (!pos - 1))
-  done;
-  close ();
-  List.rev !cases
-
-let put_u16 b n = Buffer.add_char b (Char.chr (n land 0xff)); Buffer.add_char b (Char.chr ((n lsr 8) land 0xff))
-let put_u32 b n = put_u16 b (n land 0xffff); put_u16 b ((n lsr 16) land 0xffff)
-
-let write_capture path cases =
-  let b = Buffer.create (1 lsl 20) in
-  Buffer.add_string b "GROCAP1\n";
-  List.iter (fun c ->
-      Buffer.add_char b 'C'; Buffer.add_char b (Char.chr (String.length c.name)); Buffer.add_string b c.name;
-      List.iter (fun fs ->
-          List.iter (fun f ->
-              Buffer.add_char b 'F'; put_u16 b (List.length f.slots);
-              List.iter (fun (raw, data) -> Buffer.add_string b raw; put_u32 b (String.length data); Buffer.add_string b data)
-                f.slots) fs;
-          Buffer.add_char b 'B') c.batches) cases;
-  let oc = open_out_bin path in
-  Buffer.output_buffer oc b;
-  close_out oc
-
-(* A frame's bytes, its first slot's flags and its descriptor's segment
-   size (0 if none), read from its slots as a frontend reads them *)
-let data_slots f =
-  let rec go extras acc = function
-    | [] -> List.rev acc
-    | (raw, data) :: rest ->
-        if extras then go (u16 raw 0 land 0x100 <> 0) acc rest
-        else go (u16 raw 4 land 8 <> 0) ((raw, data) :: acc) rest
-  in
-  go false [] f.slots
-
-let bytes_of f = String.concat "" (List.map snd (data_slots f))
-let first_flags f = match f.slots with (raw, _) :: _ -> u16 raw 4 | [] -> 0
-
-let gso_of f =
-  match f.slots with
-  | (r0, _) :: (x, _) :: _ when u16 r0 4 land 8 <> 0 && Char.code x.[0] = 1 -> u16 x 2
-  | _ -> 0
-
-(* ---- checksums, computed here ---- *)
-
-let sum16 ?(init = 0) s off len =
-  let acc = ref init in
-  let i = ref off in
-  while !i + 1 < off + len do
-    acc := !acc + (Char.code s.[!i] lsl 8) + Char.code s.[!i + 1];
-    i := !i + 2
-  done;
-  if !i < off + len then acc := !acc + (Char.code s.[!i] lsl 8);
-  let a = ref !acc in
-  while !a > 0xffff do a := (!a land 0xffff) + (!a lsr 16) done;
-  !a
-
-let be16 s o = (Char.code s.[o] lsl 8) lor Char.code s.[o + 1]
-let be32 s o = (be16 s o lsl 16) lor be16 s (o + 2)
-
-(* both are right: the IPv4 header's sums to 0xffff, and the TCP segment's
-   with its pseudo-header *)
-let ipv4_ok d = sum16 d 14 ((Char.code d.[14] land 0xf) * 4) = 0xffff
-
-let tcp_ok d =
-  let ihl = (Char.code d.[14] land 0xf) * 4 in
-  let tot = be16 d 16 in
-  let tl = tot - ihl in
-  let ph = sum16 d 26 8 + 6 + tl in
-  sum16 ~init:ph d (14 + ihl) tl = 0xffff
-
-(* the checksum fields set anew (IPv4's, then TCP's) *)
-let set16 b o v = Bytes.set b o (Char.chr ((v lsr 8) land 0xff)); Bytes.set b (o + 1) (Char.chr (v land 0xff))
-
-let fix_sums b =
-  let ihl = (Char.code (Bytes.get b 14) land 0xf) * 4 in
-  set16 b 24 0;
-  set16 b 24 (lnot (sum16 (Bytes.to_string b) 14 ihl) land 0xffff);
-  let tot = be16 (Bytes.to_string b) 16 in
-  let tl = tot - ihl in
-  set16 b (14 + ihl + 16) 0;
-  let s = Bytes.to_string b in
-  set16 b (14 + ihl + 16) (lnot (sum16 ~init:(sum16 s 26 8 + 6 + tl) s (14 + ihl) tl) land 0xffff)
 
 (* What the firewall is to make of a TCP frame from the netvm, for the
    client: as its slow path would marshal it (the fast path's promise) *)
 let rewrite d =
-  let b = Bytes.of_string d in
-  let ihl = (Char.code d.[14] land 0xf) * 4 in
-  Bytes.blit_string (Macaddr.to_octets mac_cl) 0 b 0 6;
-  Bytes.blit_string (Macaddr.to_octets mac_fcb) 0 b 6 6;
-  Bytes.set b 15 '\000';
-  Bytes.set b 22 (Char.chr (Char.code d.[22] - 1));
-  Bytes.blit_string (Ipaddr.V4.to_octets client_ip) 0 b 30 4;
-  let dport = be16 d (14 + ihl + 2) in
-  set16 b (14 + ihl + 2) (client_port (dport - nat_port 0));
-  let t = 14 + ihl in
-  Bytes.set b (t + 12) (Char.chr (Char.code d.[t + 12] land 0xf0));
-  Bytes.set b (t + 13) (Char.chr (Char.code d.[t + 13] land 0x3f));
-  if Char.code d.[t + 13] land 0x20 = 0 then set16 b (t + 18) 0;
-  fix_sums b;
-  Bytes.to_string b
-
-(* The TCP options of frame [d]: offset, length *)
-let options d =
-  let ihl = (Char.code d.[14] land 0xf) * 4 in
-  let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
-  (14 + ihl + 20, thl - 20)
-
-(* where a SACK option of two or more blocks starts, if [d] has one *)
-let sack_blocks d =
-  let o, n = options d in
-  let rec go i =
-    if i >= o + n then None
-    else
-      match Char.code d.[i] with
-      | 0 -> None
-      | 1 -> go (i + 1)
-      | 5 when i + 1 < o + n && Char.code d.[i + 1] >= 18 -> Some (i, (Char.code d.[i + 1] - 2) / 8)
-      | _ when i + 1 < o + n && Char.code d.[i + 1] >= 2 -> go (i + Char.code d.[i + 1])
-      | _ -> None
-  in
-  go o
+  let dport = be16 d (14 + ip_header d + 2) in
+  translated ~macs:(mac_cl, mac_fcb) ~dst:client_ip ~dport:(client_port (dport - nat_port 0)) d
 
 (* The fast path leaves a segment with two SACK blocks or more to the slow
    path, which parses and marshals it with mirage-tcpip's options: the
@@ -247,266 +92,16 @@ let sack_blocks d =
    that a change shows. *)
 let slow_path d = sack_blocks d <> None
 
-let reverse_sack d =
-  match sack_blocks d with
-  | None -> d
-  | Some (i, k) ->
-      let b = Bytes.of_string d in
-      for j = 0 to k - 1 do
-        Bytes.blit_string d (i + 2 + (8 * (k - 1 - j))) b (i + 2 + (8 * j)) 8
-      done;
-      fix_sums b;
-      Bytes.to_string b
-
-(* Linux's tcp_gso_segment for TCPv4 (no FIXEDID): each segment the
-   headers again, its sequence number, the IP id the first's plus its
-   index, PSH and FIN on the last only, both checksums anew *)
-let cut ~mss d =
-  let ihl = (Char.code d.[14] land 0xf) * 4 in
-  let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
-  let hl = 14 + ihl + thl in
-  let total = String.length d - hl in
-  let id0 = be16 d 18 and seq0 = be32 d (14 + ihl + 4) in
-  let flags = Char.code d.[14 + ihl + 13] in
-  let rec go i off acc =
-    if off >= total then List.rev acc
-    else
-      let len = min mss (total - off) in
-      let b = Bytes.create (hl + len) in
-      Bytes.blit_string d 0 b 0 hl;
-      Bytes.blit_string d (hl + off) b hl len;
-      set16 b 16 (ihl + thl + len);
-      set16 b 18 ((id0 + i) land 0xffff);
-      let seq = (seq0 + off) land 0xffff_ffff in
-      set16 b (14 + ihl + 4) (seq lsr 16);
-      set16 b (14 + ihl + 6) (seq land 0xffff);
-      let last = off + len >= total in
-      Bytes.set b (14 + ihl + 13) (Char.chr (if last then flags else flags land lnot 0x09));
-      fix_sums b;
-      go (i + 1) (off + len) (Bytes.to_string b :: acc)
-  in
-  go 0 0 []
-
-(* each connection's (client port's) payload, in order, and whether every
-   sequence number followed the last of its connection or went back (a
-   retransmission, or the netvm's own order) as the netvm's did *)
-let streams frames =
-  let t = Hashtbl.create 4 in
-  List.iter (fun d ->
-      if String.length d >= 54 && Char.code d.[23] = 6 then begin
-        let ihl = (Char.code d.[14] land 0xf) * 4 in
-        let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
-        let port = be16 d (14 + ihl + 2) in
-        let seq = be32 d (14 + ihl + 4) in
-        let p = String.sub d (14 + ihl + thl) (be16 d 16 - ihl - thl) in
-        let b, seqs = match Hashtbl.find_opt t port with Some x -> x | None -> (Buffer.create 4096, ref []) in
-        Buffer.add_string b p;
-        if p <> "" then seqs := (seq, String.length p) :: !seqs;
-        Hashtbl.replace t port (b, seqs)
-      end) frames;
-  (* the sequence numbers as runs: consecutive segments merged *)
-  let runs l =
-    List.fold_left (fun acc (s, n) ->
-        match acc with
-        | (s0, n0) :: r when (s0 + n0) land 0xffff_ffff = s -> (s0, n0 + n) :: r
-        | _ -> (s, n) :: acc) [] (List.rev l) |> List.rev in
-  List.sort compare (Hashtbl.fold (fun port (b, seqs) acc -> (port, Buffer.contents b, runs !seqs) :: acc) t [])
-
-(* where two frames first differ, for a message *)
-let first_diff a b =
-  let n = min (String.length a) (String.length b) in
-  let rec go i = if i = n then if String.length a = String.length b then "same" else Printf.sprintf "lengths %d and %d" (String.length a) (String.length b)
-    else if a.[i] <> b.[i] then Printf.sprintf "byte %d: %02x, not %02x" i (Char.code a.[i]) (Char.code b.[i]) else go (i + 1) in
-  go 0
-
-(* ---- the domains: accounting as pipeline.exe does it ---- *)
-
-let t_ns = Array.make 8 0L
-let mw = Array.make 8 0.
-let deliveries = Array.make 8 0
-let reset_acct () =
-  Array.fill t_ns 0 8 0L; Array.fill mw 0 8 0.; Array.fill deliveries 0 8 0;
-  Array.iter St.reset St.per_dom
-
-let timed d f =
-  set_dom d;
-  let w0 = Gc.minor_words () in
-  let t0 = now () in
-  let r = f () in
-  t_ns.(d) <- Int64.add t_ns.(d) (Int64.sub (now ()) t0);
-  mw.(d) <- mw.(d) +. (Gc.minor_words () -. w0);
-  r
-
-let run_until_idle () =
-  let n = ref 0 in
-  while not (Queue.is_empty A.runq) do
-    incr n;
-    if !n > 1_000_000 then failwith "runaway: the domains keep notifying each other";
-    let p = Queue.pop A.runq in
-    let d = Hashtbl.find Xen_os.Eventchn.owner p in
-    if timed d (fun () -> A.deliver_one p) then deliveries.(d) <- deliveries.(d) + 1
-  done
-
 let failures = ref 0
 let passes = ref 0
 let check name ok =
   Printf.printf "%s %s\n%!" (if ok then "PASS" else "FAIL") name;
   if ok then incr passes else incr failures
 
-(* ---- a client, played as Linux's xen-netfront reads its rings ---- *)
-
-type peer = {
-  tx : (unit, unit) Ring.Rpc.Front.t;
-  rx : (unit, unit) Ring.Rpc.Front.t;
-  tx_gref : int;
-  rx_gref : int;
-  port : int;
-  rx_ref : (int * Io_page.t) option array; (* by ring index mod 256: what that request posted *)
-  mutable rx_cons : int; (* responses taken *)
-  mutable tx_id : int;
-  mutable got : frame list; (* frames taken, newest first *)
-  mutable linux_errors : string list; (* what xen-netfront would have refused *)
-  mutable id_mismatches : int; (* responses whose id is not their request's index *)
-}
-
-let now_ p = match Lwt.poll p with Some x -> x | None -> failwith "blocked"
-
-let ring_page () =
-  let page = Io_page.get 1 in
-  let g = now_ (Xen_os.Xen.Export.get ()) in
-  Xen_os.Xen.Export.grant_access ~domid:dom_fw ~writable:true g page;
-  (g, page)
-
-let make_peer () =
-  set_dom dom_cl;
-  let tx_gref, tx_page = ring_page () and rx_gref, rx_page = ring_page () in
-  let tx = Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct tx_page) ~idx_size:TX.total_size ~name:"peer TX") in
-  let rx = Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct rx_page) ~idx_size:RX.total_size ~name:"peer RX") in
-  let port = Xen_os.Eventchn.bind_unbound_port () dom_fw in
-  { tx; rx; tx_gref; rx_gref; port; rx_ref = Array.make 256 None; rx_cons = 0; tx_id = 0; got = []; linux_errors = [];
-    id_mismatches = 0 }
-
-(* xennet_alloc_rx_buffers: a fresh granted page for every free slot, the
-   request's id its ring index *)
-let refill p =
-  set_dom dom_cl;
-  let posted = Array.fold_left (fun a x -> if x = None then a else a + 1) 0 p.rx_ref in
-  let n = min (Ring.Rpc.Front.get_free_requests p.rx) (!arg_level - posted) in
-  for _ = 1 to n do
-    let idx = Ring.Rpc.Front.next_req_id p.rx in
-    let id = idx land 255 in
-    let page = Io_page.get 1 in
-    let g = now_ (Xen_os.Xen.Export.get ()) in
-    Xen_os.Xen.Export.grant_access ~domid:dom_fw ~writable:true g page;
-    p.rx_ref.(id) <- Some (g, page);
-    RX.Request.write { RX.Request.id; gref = Int32.of_int g } (Ring.Rpc.Front.slot p.rx idx)
-  done;
-  if n > 0 && Ring.Rpc.Front.push_requests_and_check_notify p.rx then Xen_os.Eventchn.notify () p.port
-
-(* xennet_poll and xennet_get_responses: the responses pushed, as frames,
-   by position *)
-let take p =
-  set_dom dom_cl;
-  let slots = ref [] in
-  Ring.Rpc.Front.ack_responses p.rx (fun s -> slots := Cstruct.to_string (Cstruct.sub s 0 8) :: !slots);
-  let slots = Array.of_list (List.rev !slots) in
-  let n = Array.length slots in
-  let page_bytes i raw =
-    let id = (p.rx_cons + i) land 255 in
-    match p.rx_ref.(id) with
-    | None -> failwith "a response with no request"
-    | Some (g, page) ->
-        p.rx_ref.(id) <- None;
-        ignore (Xen_os.Xen.Export.try_end_access ~release_ref:true g);
-        (match raw with
-         | None -> ""
-         | Some raw ->
-             if u16 raw 0 <> id then p.id_mismatches <- p.id_mismatches + 1;
-             let off = u16 raw 2 and st = u16 raw 6 in
-             let st = if st >= 0x8000 then st - 0x10000 else st in
-             if st < 0 || off + st > 4096 then begin
-               p.linux_errors <- Printf.sprintf "rx->offset %d, size %d" off st :: p.linux_errors;
-               ""
-             end else Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct page) off st))
-  in
-  let i = ref 0 in
-  while !i < n do
-    let r0 = slots.(!i) in
-    let acc = ref [ (r0, page_bytes !i (Some r0)) ] in
-    incr i;
-    (* xennet_get_extras *)
-    if u16 r0 4 land 8 <> 0 then begin
-      let more = ref true in
-      while !more do
-        if !i >= n then (p.linux_errors <- "Missing extra info" :: p.linux_errors; more := false)
-        else begin
-          let x = slots.(!i) in
-          let typ = Char.code x.[0] in
-          if typ = 0 || typ >= 5 then p.linux_errors <- Printf.sprintf "Invalid extra type: %d" typ :: p.linux_errors;
-          if typ = 1 then begin
-            if u16 x 2 = 0 then p.linux_errors <- "GSO size must not be zero" :: p.linux_errors;
-            if Char.code x.[4] <> 1 && Char.code x.[4] <> 2 then
-              p.linux_errors <- Printf.sprintf "Bad GSO type %d" (Char.code x.[4]) :: p.linux_errors
-          end;
-          ignore (page_bytes !i None);
-          acc := (x, "") :: !acc;
-          incr i;
-          more := Char.code x.[1] land 1 <> 0
-        end
-      done
-    end;
-    let data = ref 1 and last = ref r0 in
-    while u16 !last 4 land 4 <> 0 do
-      if !i >= n then (p.linux_errors <- "Need more slots" :: p.linux_errors; last := String.make 8 '\000')
-      else begin
-        let r = slots.(!i) in
-        acc := (r, page_bytes !i (Some r)) :: !acc;
-        incr i;
-        incr data;
-        last := r
-      end
-    done;
-    (* XEN_NETIF_NR_SLOTS_MIN, one more for a short first slot *)
-    let st0 = u16 r0 6 in
-    let max = 18 + if st0 <= 256 then 1 else 0 in
-    if !data > max then p.linux_errors <- Printf.sprintf "Too many slots (%d)" !data :: p.linux_errors;
-    p.got <- { slots = List.rev !acc } :: p.got
-  done;
-  p.rx_cons <- p.rx_cons + n;
-  (* the transmit responses *)
-  Ring.Rpc.Front.ack_responses p.tx (fun _ -> ())
-
-(* xennet_start_xmit for a frame within a page: data_validated, the
-   checksum full *)
-let send p frame =
-  set_dom dom_cl;
-  let page = Io_page.get 1 in
-  let len = String.length frame in
-  Cstruct.blit_from_string frame 0 (Io_page.to_cstruct page) 0 len;
-  let g = now_ (Xen_os.Xen.Export.get ()) in
-  Xen_os.Xen.Export.grant_access ~domid:dom_fw ~writable:false g page;
-  let idx = Ring.Rpc.Front.next_req_id p.tx in
-  TX.Request.write
-    { TX.Request.gref = Int32.of_int g; offset = 0; flags = Flags.tx_data_validated; id = p.tx_id; size = len; extras = [] }
-    (Ring.Rpc.Front.slot p.tx idx);
-  p.tx_id <- (p.tx_id + 1) land 0xffff;
-  if Ring.Rpc.Front.push_requests_and_check_notify p.tx then Xen_os.Eventchn.notify () p.port
-
 (* A SYN from the client, built here *)
 let syn k =
-  let b = Bytes.make (14 + 20 + 20) '\000' in
-  Bytes.blit_string (Macaddr.to_octets mac_fcb) 0 b 0 6;
-  Bytes.blit_string (Macaddr.to_octets mac_cl) 0 b 6 6;
-  set16 b 12 0x0800;
-  Bytes.set b 14 '\x45';
-  set16 b 16 40; set16 b 18 1; set16 b 20 0x4000; Bytes.set b 22 '\064'; Bytes.set b 23 '\006';
-  Bytes.blit_string (Ipaddr.V4.to_octets client_ip) 0 b 26 4;
-  Bytes.blit_string (Ipaddr.V4.to_octets server) 0 b 30 4;
-  set16 b 34 (client_port k); set16 b 36 server_port;
-  set16 b 38 0; set16 b 40 1000;
-  Bytes.set b 46 '\x50'; Bytes.set b 47 '\x02'; set16 b 48 64240;
-  fix_sums b;
-  Bytes.to_string b
+  tcp_frame ~macs:(mac_fcb, mac_cl) ~src:client_ip ~dst:server ~sport:(client_port k) ~dport:server_port ~seq:1000 ~ack:0
+    ~flags:0x02 ~id:1 ~window:64240 ""
 
 (* A seed after which My_nat's next port is [port] (1024 + Random.int
    64511, its pick_free_port) *)
@@ -528,7 +123,7 @@ let () =
   set_dom dom_nv;
   let nv = poll (N.test_back ~domid:dom_fw ~device_id:0 ~frontend_mac:mac_fu ~mac:mac_nvb ~mtu ~front:fu
                    ~peer_accepts_gso_v4:false ()) in
-  let peer = make_peer () in
+  let peer = create ~dom:dom_cl ~level:!arg_level in
   set_dom dom_fw;
   let fc = poll (N.test_back_rings ~domid:dom_cl ~device_id:0 ~frontend_mac:mac_cl ~mac:mac_fcb ~mtu
                    ~tx_ring_ref:(Int32.of_int peer.tx_gref) ~rx_ring_ref:(Int32.of_int peer.rx_gref)
@@ -708,6 +303,7 @@ let () =
       let lin = List.length peer.linux_errors - e0 in
       if lin > 0 then bad "%d slots xen-netfront would refuse (%s)" lin (List.hd peer.linux_errors);
       if peer.id_mismatches > 0 then bad "%d response ids not their request's" peer.id_mismatches;
+      List.iter (bad "%s") peer.tx_errors;
       let pages = N.test_rx_pages fu in
       if pages <> pages0 then bad "the uplink holds %d receive pages, not %d" pages pages0;
       let gso_out = List.length (List.filter (fun f -> gso_of f > 0) got) in
