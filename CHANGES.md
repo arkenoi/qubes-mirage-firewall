@@ -62,7 +62,8 @@
 * An aggregated frame that is dropped gives back its descriptor's slot too: the page behind it
   on the uplink's receive ring, where some 250 frames with an error response or a piece past its
   page stopped the uplink, and a client's transmit slot, once clients may send such frames
-  (patch 17).
+  (patch 17). Nothing is allocated any more for the descriptors of a frame that has none
+  (patch 20).
 * The netback can take aggregated (GSO) TCP frames from a client, up to 65,535 bytes in one
   frame, when its caller asks for them (make_backend ~accept_gso, with --client-gso): it then
   writes feature-gso-tcpv4 = 1 and holds the client's transmit ring to what Linux's netback
