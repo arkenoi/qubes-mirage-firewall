@@ -92,6 +92,12 @@
   waits for room in the old uplink's ring is let go without --client-gso too (the client whose
   frame that was could send nothing any more), and a write on it gives an error, where it
   raised an exception that ARP's timer, for one, let through.
+* The uplink's listen loop does not wait for itself without --client-gso either (patch 26).
+  What the firewall sends the netvm from that loop, such as the answer to an ARP request, waits
+  for room like any other frame once the clients' have filled the uplink's transmit ring, and
+  only the loop took the netvm's answers, which make that room: from then on no frame from the
+  netvm reached any client, and none of theirs the netvm, until that was replaced or the
+  firewall restarted.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

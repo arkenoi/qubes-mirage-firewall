@@ -88,6 +88,24 @@ let full w =
   goes_on w fl_b;
   Printf.sprintf "the netvm is replaced with the uplink's ring full (%d frames sent), an ARP reply and another client's frame waiting" n
 
+(* The netvm answers nothing for a while: client A's frames fill the uplink's
+   ring and then its own, and behind them waits what the uplink's listen loop
+   has to send on the uplink itself, its answer to the netvm's request for the
+   firewall's address. Then the netvm answers again. Only that loop takes the
+   answers, which its own frame waits for. *)
+let pause w =
+  let fl = to_server w ~sport:36200 and fl_b = to_server w ~sport:36201 ~from:(fun w -> w.b) in
+  w.answering <- false;
+  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  Nv.send w.nv (arp_request ());
+  turn w;
+  w.answering <- true;
+  turn w; (* it answers what it has read, *)
+  turn w; (* and takes what waited for that *)
+  goes_on w fl;
+  goes_on w fl_b;
+  Printf.sprintf "the netvm answers again after the uplink's ring was full (%d frames sent), with an ARP reply waiting" n
+
 (* Client B takes nothing any more: its receive ring fills, and the uplink's
    listen loop waits for room in it with the netvm's next frame. Then the
    netvm is replaced, and client B takes its frames again. *)
@@ -170,7 +188,7 @@ let waits w =
 (* with --client-gso off, on *)
 let cases =
   let both = [ false; true ] in
-  [ ("held", held, both); ("full", full, both); ("gone", gone `Netvm, both);
+  [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("gone", gone `Netvm, both);
     ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
