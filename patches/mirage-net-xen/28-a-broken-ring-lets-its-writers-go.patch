@@ -1,0 +1,45 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 9f582b2..d41aa46 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -785,16 +785,20 @@ module Unified_TX_Ops = struct
+   (* What the backend has answered since the last look: the pages come back,
+      and whoever waits for one, or for a slot, goes on. *)
+   let take_responses t =
++    (* PATCH (qubes-mirage-firewall): a status there is not breaks the ring
++       protocol, as an index out of range does *)
++    let read slot =
++      try TX.Response.read slot with Failure msg -> raise (Ring.Ring_overflow msg) in
+     match t.ending with
+     | Front { tx_ring = _fring, client ; tx_gso = None ; _ } ->
+         Lwt_ring.Front.poll client (fun slot ->
+-          let resp = TX.Response.read slot in
++          let resp = read slot in
+           (resp.TX.Response.id, resp))
+     | Front { tx_ring = _fring, client ; tx_gso = Some _ ; _ } ->
+         (* PATCH (qubes-mirage-firewall): a descriptor's slot is answered
+            with NETIF_RSP_NULL, whose id is no request's *)
+         Lwt_ring.Front.poll_filtered client (fun slot ->
+-          let resp = TX.Response.read slot in
++          let resp = read slot in
+           if resp.TX.Response.status = TX.Response.NULL then None
+           else Some (resp.TX.Response.id, resp))
+     | Back _ -> ()
+@@ -1400,12 +1404,16 @@ module Make(C: S.CONFIGURATION) = struct
+      closed device instead of looping, and tear it down (on_broken). Once:
+      the listen loop and a writer may both find it. A frontend (the
+      uplink) is only closed, until its backend restarts and the device is
+-     connected afresh. *)
++     connected afresh; whoever waits for room on it, or for an answer, is
++     told now, as nobody reads its ring from here on. *)
+   let ring_broken nf msg =
+     if not nf.t.closed then begin
+       Log.err (fun f -> f "[%s] the peer broke the ring protocol (%s); closing the device"
+                   (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") msg);
+       close nf.t;
++      (match nf.t.ending with
++       | Front { tx_ring = _, client ; _ } -> Lwt_ring.Front.shutdown client
++       | Back _ -> ());
+       nf.t.on_broken ()
+     end
+ 
