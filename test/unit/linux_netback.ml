@@ -122,12 +122,15 @@ let attach ~dom ~front_dom ((tx_ref, rx_ref), port) =
   { dom; ring = page tx_ref; rx = page rx_ref; port = Xen_os.Eventchn.bind_interdomain () front_dom (int_of_string port);
     taken = 0; answered = 0; rx_sent = 0 }
 
-(* The slots the frontend has pushed and nobody took yet, as they stand *)
+(* The slots the frontend has pushed and nobody took yet, as they stand.
+   With none left, the next one is worth an event
+   (RING_FINAL_CHECK_FOR_REQUESTS). *)
 let take t =
   let prod = Int32.to_int (Cstruct.LE.get_uint32 t.ring 0) land 0xffff_ffff in
   let slots = Array.init (prod - t.taken) (fun k ->
       Cstruct.to_string t.ring ~off:(64 + (12 * ((t.taken + k) land 255))) ~len:12) in
   t.taken <- prod;
+  Cstruct.LE.set_uint32 t.ring 4 (Int32.of_int (prod + 1));
   slots
 
 let event t = set_dom t.dom; Xen_os.Eventchn.notify () t.port

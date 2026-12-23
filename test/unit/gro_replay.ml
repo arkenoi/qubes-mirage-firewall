@@ -137,7 +137,7 @@ let () =
   let uplink = { Dispatcher.net = fu; eth = eth_fu; arp = Obj.magic (); interface;
                  fragments = Fragments.Cache.empty (256 * 1024); ip = Obj.magic (); udp = Obj.magic ();
                  vif = "device/vif/0"; backend = ""; since = 0L } in
-  let router = Dispatcher.create ~config ~clients ~nat ~uplink:(Some uplink) in
+  let router = Dispatcher.create ~client_gso:false ~config ~clients ~nat ~uplink:(Some uplink) in
   let dns_client _ = Lwt.return (Error (`Msg "no dns")) in
   let dns_responses = Lwt_mvar.create_empty () in
   ignore (Dispatcher.uplink_listen get_ts dns_responses router);

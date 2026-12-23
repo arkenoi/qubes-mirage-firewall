@@ -1,5 +1,14 @@
 ## unreleased
 
+* --client-gso=true (EXPERIMENTAL, off by default, not yet run on Xen; see the README): take
+  aggregated (GSO) TCP frames of up to 64 KB from client qubes, and forward each by one
+  decision of the rules and NAT. It goes on in one piece, with the sender's segment size, to a
+  netvm that takes such frames (Linux's netback, qubes-mirage-net with its --client-gso) once
+  the NAT table knows its flow, and to another client that takes them; otherwise in segments
+  of that size, or less on a narrower link, each with its own checksums, IP id and sequence
+  number, as Linux would cut it. A segment size below 536 is never left to a peer to cut, and
+  below 48, or on a frame TCP would not aggregate (SYN, RST, URG, a fragment, not TCP) or with
+  a wrong checksum, the frame is dropped. Without the option nothing changes.
 * Library patches are carried in patches/ and applied to the fetched sources by
   scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz); test/unit/run.sh runs the
   packet path's unit tests against a configured build tree.
@@ -55,14 +64,14 @@
   page stopped the uplink, and a client's transmit slot, once clients may send such frames
   (patch 17).
 * The netback can take aggregated (GSO) TCP frames from a client, up to 65,535 bytes in one
-  frame, when its caller asks for them (make_backend ~accept_gso; nothing does yet): it then
+  frame, when its caller asks for them (make_backend ~accept_gso, with --client-gso): it then
   writes feature-gso-tcpv4 = 1 and holds the client's transmit ring to what Linux's netback
   takes (19 requests a frame, no piece past its page, a TCP over IPv4 descriptor with a
   segment size), dropping a frame that is not so and answering its every slot, where Linux
   disables the device for some of them (patch 18).
 * The uplink's frontend can send such frames, up to 65,535 bytes, to a netvm that wrote
   feature-gso-tcpv4 = 1, laid out as Linux's netfront lays them out, when it is asked to
-  (connect ~send_gso, write_gso; nothing does yet): from 128 pages of its own, waiting for
+  (connect ~send_gso, write_gso, with --client-gso): from 128 pages of its own, waiting for
   them and for its slots before the first is written. A frame the netvm answers with an error
   is lost and counted. A frontend connected so also takes the netvm's answers while a callback
   of its listen loop waits (what the firewall sends the netvm from there, an ARP reply say, had
@@ -83,6 +92,14 @@
   recomputed independently, the descriptor's size, the flags, each connection's bytes, the
   slot limits xen-netfront applies, the uplink's pages. With -out it writes the client's
   receive slots for qubes-mirage-tor's netfront test; with -bench, the cost per MB of a case.
+* test/unit/upload_replay.ml: the other direction, with --client-gso. Two clients, one with
+  the frames of a Linux netfront and with the transmit slots qubes-mirage-tor's netfront wrote
+  for its own TCP/IP stack (recorded in test/unit/data/core-tor-tx.cap), send through the
+  firewall's netback, rules, NAT, fast and slow paths and netfront to a netvm that reads its
+  ring as Linux's xen-netback does, and to each other: every frame compared with what it is to
+  become, cut or whole, byte for byte; the drops; each limit and one over it; a netvm that
+  stops, or goes away and is replaced. With -out it writes the uplink's transmit slots for
+  qubes-mirage-net's netback test; with -bench, the cost per MB of upload.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
