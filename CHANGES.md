@@ -183,9 +183,15 @@
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
-  packet. It now runs at most one a second; packets in between get the last one's verdict
+  packet. It now runs at most ten a second; packets in between get the last one's verdict
   (dropped if it did not free enough), a verdict to forward only while more than 10% is free
   (below that, another collection, at most one every 10 ms).
+* A firewall that had been short of memory once could go on dropping every packet after the
+  shortage was over, until it was restarted, or run out of memory altogether. What a collection
+  frees stays with OCaml, and the check only counts what OCaml has given back: where a
+  collection does not free enough a compaction now follows, at most one a second. And OCaml's
+  automatic collector works on right after a forced collection. It used to rest until the
+  firewall had allocated several times the size of its heap.
 * Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
   and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
   sent, grant copies, minor and major collections, NAT entries and packets dropped for want of
