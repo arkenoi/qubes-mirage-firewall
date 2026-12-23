@@ -31,6 +31,9 @@ module Stats = struct
      [end_access_gate], as for a grant the peer still has mapped; -1 none *)
   let end_access_after = ref (-1)
   let end_access_gate = ref Lwt.return_unit
+  (* what whoever wants a free grant reference waits for, as when all are in
+     use *)
+  let free_gate = ref Lwt.return_unit
 end
 
 module Device_state = struct
@@ -237,7 +240,9 @@ module Xen = struct
     let () = for i = 8 to nr - 1 do Queue.push i free_list done
     let put r = Queue.push r free_list
     let num_free_grants () = Queue.length free_list
-    let get () = Lwt.return (Queue.pop free_list)
+    let get () =
+      if Lwt.is_sleeping !Stats.free_gate then Lwt.map (fun () -> Queue.pop free_list) !Stats.free_gate
+      else Lwt.return (Queue.pop free_list)
     let get_n n = Lwt.return (List.init n (fun _ -> Queue.pop free_list))
     let get_nonblock () = Queue.take_opt free_list
     let get_n_nonblock n = List.init n (fun _ -> Queue.pop free_list)

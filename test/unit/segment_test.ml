@@ -32,7 +32,8 @@ let limits () =
   let f = tcp_frame ~seq:1 ~ack:2 ~flags:0x18 (String.init 5000 (fun i -> Char.chr (i * 7 land 0xff))) in
   let ip f = String.sub f 14 (Wire.be16 f 16) in
   let taken ?blank ?gso_size ?(as_ = f) frame = aggregated ?blank ?gso_size frame = Ok (ip (Wire.blank as_)) in
-  let refused ?blank ?gso_size why frame = aggregated ?blank ?gso_size frame = Error why in
+  let refused ?blank ?gso_size why frame =
+    match aggregated ?blank ?gso_size frame with r -> r = Error why | exception Invalid_argument _ -> false in
   let cases = [
     ("a blank checksum", taken (Wire.blank f));
     ("a blank checksum with the field left 0", taken (set 50 0 (set 51 0 f)));
@@ -54,6 +55,8 @@ let limits () =
     ("an IPv4 header of 16 bytes", refused "a bad IPv4 header" (set 14 0x44 f));
     ("a header checksum off by one", refused "a bad IPv4 header" (set 25 (get f 25 lxor 1) f));
     ("a byte less than the length says", refused "a bad IPv4 header" (String.sub f 0 (String.length f - 1)));
+    ("a length of 39, less than both headers", refused "a bad IPv4 header" (ip_sum (set 16 0 (set 17 39 f))));
+    ("a length that ends within the TCP header", refused "a bad IPv4 header" (ip_sum (set 16 0 (set 17 25 f))));
     ("more fragments", refused "it is a fragment" (ip_sum (set 20 0x20 f)));
     ("a fragment's offset", refused "it is a fragment" (ip_sum (set 21 1 f)));
     ("UDP", refused "it is not TCP" (ip_sum (set 23 17 f)));

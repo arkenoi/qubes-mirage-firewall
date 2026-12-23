@@ -17,7 +17,7 @@
    slot limits as xennet_get_responses, xennet_get_extras and
    xennet_set_skb_gso check them.
 
-   gro_replay.exe [-clnogso] [-out FILE] CAPTURE
+   gro_replay.exe [-clnogso] [-client-gso] [-out FILE] CAPTURE
      the client takes GSO frames (feature-gso-tcpv4), or not with
      -clnogso. Each frame the client gets is checked against the netvm's,
      independently of the firewall's code: with GSO, the same frame as
@@ -33,7 +33,9 @@
      payload bytes, in order, are the netvm's; Linux's netfront would take
      every frame; the uplink's receive pages all come back. With -out the
      client's receive slots are written to FILE in the same format (for
-     qubes-mirage-tor's netfront test).
+     qubes-mirage-tor's netfront test). With -client-gso the firewall runs
+     with --client-gso, which changes nothing for what comes from the
+     netvm.
    gro_replay.exe -bench [-clnogso] [-mb N] CAPTURE CASE
      the firewall's cost per MB of payload of case CASE, replayed over and
      over, as pipeline.exe counts it. *)
@@ -48,6 +50,7 @@ module Eth = Dispatcher.Eth
 let dom_nv = 0 and dom_fw = 1 and dom_cl = 2
 
 let arg_clnogso = ref false
+let arg_client_gso = ref false
 let arg_out = ref ""
 let arg_bench = ref false
 let arg_mb = ref 64
@@ -56,6 +59,7 @@ let anon = ref []
 
 let speclist =
   [ ("-clnogso", Arg.Set arg_clnogso, " the client does not take GSO frames");
+    ("-client-gso", Arg.Set arg_client_gso, " the firewall takes GSO frames from its clients");
     ("-out", Arg.Set_string arg_out, "FILE write the client's receive slots to FILE");
     ("-bench", Arg.Set arg_bench, " the cost per MB of one case (CAPTURE CASE)");
     ("-mb", Arg.Set_int arg_mb, "N (-bench) MB of payload to replay");
@@ -137,7 +141,7 @@ let () =
   let uplink = { Dispatcher.net = fu; eth = eth_fu; arp = Obj.magic (); interface;
                  fragments = Fragments.Cache.empty (256 * 1024); ip = Obj.magic (); udp = Obj.magic ();
                  vif = "device/vif/0"; backend = ""; since = 0L } in
-  let router = Dispatcher.create ~client_gso:false ~config ~clients ~nat ~uplink:(Some uplink) in
+  let router = Dispatcher.create ~client_gso:!arg_client_gso ~config ~clients ~nat ~uplink:(Some uplink) in
   let dns_client _ = Lwt.return (Error (`Msg "no dns")) in
   let dns_responses = Lwt_mvar.create_empty () in
   ignore (Dispatcher.uplink_listen get_ts dns_responses router);

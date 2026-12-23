@@ -115,6 +115,8 @@
    (run ./gro_replay.exe -clnogso data/corenet-gro.cap)
    (run ./gro_replay.exe -level 20 data/corenet-gro.cap)
    (run ./gro_replay.exe -clnogso -level 3 data/corenet-gro.cap)
+   (run ./gro_replay.exe -client-gso data/corenet-gro.cap)
+   (run ./gro_replay.exe -client-gso -clnogso data/corenet-gro.cap)
    (run ./upload_replay.exe data/core-tor-tx.cap)
    (run ./upload_replay.exe -noblank data/core-tor-tx.cap)
    (run ./upload_replay.exe -nogso -clnogso data/core-tor-tx.cap)
