@@ -175,6 +175,24 @@ let answers w =
   goes_on w fl_b;
   "a client's frames are answered while the firewall waits to answer its ARP request"
 
+(* The netvm is replaced before it has said its address: it takes the request
+   for that and does not answer. A frame of client A's waits for it. *)
+let unknown w =
+  let fl = to_server w ~sport:37200 and fl_b = to_server w ~sport:37201 ~from:(fun w -> w.b) in
+  if not (netvm_leaves w) && w.router.client_gso then bad "the old uplink did not stop";
+  w.nv <- netvm_arrives ~gso:true ~blank:true ~dom:dom_nv2 w.config w.router;
+  if not (transmit fl.from.p (one_slot (data fl 1448)).f) then bad "client A's ring is full";
+  push fl.from.p;
+  Domains.run_until_idle ();
+  let slots = Nv.take w.nv in
+  if not (List.for_all (function Nv.Skb s -> Wire.be16 s.data 12 = 0x0806 | _ -> false) (Nv.reads slots)) then
+    bad "the netvm gets more than ARP packets";
+  Nv.answer w.nv (Nv.answers slots);
+  next_netvm ~dom:dom_nv w;
+  goes_on w fl;
+  goes_on w fl_b;
+  "the netvm is replaced before it has said its address, with a client's frame waiting for that"
+
 (* Client B takes nothing any more, and with its receive ring full it shuts
    down while one of the listen loops waits for room there: the uplink's,
    with a frame of the netvm's, or client A's, with one of its. Then B starts
@@ -244,7 +262,7 @@ let waits w =
 let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("late", late, both);
-    ("answers", answers, both);
+    ("answers", answers, both); ("unknown", unknown, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not

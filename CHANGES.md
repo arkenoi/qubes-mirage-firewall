@@ -105,6 +105,8 @@
   a client's ARP request it may have to wait for that client's receive requests, and a client
   that is a unikernel may post them only once it has had room to send, which these answers make:
   neither went on.
+* A client goes on with the next netvm if one of its frames was waiting for the address of the
+  last one, which was replaced before it had said it. That client could send nothing any more.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

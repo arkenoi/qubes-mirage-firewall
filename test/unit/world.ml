@@ -241,6 +241,7 @@ let netvm_leaves w =
   if not ok then begin
     Lwt.cancel stopped;
     set_dom dom_fw;
+    old.let_go ();
     Lwt.async (fun () -> Lwt.catch (fun () -> N.disconnect old.net) (fun _ -> Lwt.return_unit));
     turn w
   end;
