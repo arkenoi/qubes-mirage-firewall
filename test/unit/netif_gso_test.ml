@@ -386,7 +386,7 @@ let sender () =
   let up = front ~send_gso:true ~peer_gso:true ~dom:dom_fw ~backend:dom_nv in
   let gso ?(csum = Netif.Csum.blank) ?(gso_size = 1448) up ip = St.current := dom_fw; N.write_gso up ~csum ~gso_size ~header ip in
   let plain up n = St.current := dom_fw; N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:n (fun _ -> n) in
-  let ok p = match Lwt.poll p with Some (Ok ()) -> true | _ -> false in
+  let ok p = match Lwt.poll p with Some (Ok ()) -> true | _ | (exception _) -> false in
   (* The largest frame, slot by slot. *)
   let nv = netvm (up ()) in
   let whole = ip 65521 in
@@ -473,7 +473,10 @@ let sender () =
      && match linux_reads more with [ Skb (d, 1448); Skb (_, 0) ] -> d = bytes (ip ~salt:8 65521) | _ -> false);
   (* A netvm that is gone: no writer is left waiting for it, and every page
      goes back: 128 with frames it has not answered and one with an ordinary
-     one, 256 it was to fill, the two rings. *)
+     one, 256 it was to fill, the two rings. Of the two writers the first
+     waits for pages, and the second, of an ordinary frame, for the first:
+     that one's frame is lost as on a wire, and not by an exception, which
+     ARP's timer, for one, does not catch. *)
   let tenth = gso nv.up (ip 65521) and eleventh = plain nv.up 61 in
   let blocked = Lwt.is_sleeping tenth && Lwt.is_sleeping eleventh in
   let before = (St.cur ()).St.end_access in
@@ -482,12 +485,14 @@ let sender () =
   now (N.disconnect nv.up); (* twice is once *)
   let told p = match Lwt.poll p with x -> x = Some (Error `Disconnected) | exception _ -> false in
   check (Printf.sprintf "frontend: disconnected, whoever waited is told so, %d pages are no longer shared" ended)
-    (blocked && told tenth && not (Lwt.is_sleeping eleventh)
+    (blocked && told tenth && ok eleventh
      && ended = 128 + 1 + 256 + 2 && (St.cur ()).St.end_access - before = ended && !raised = 0);
   check "frontend: whoever writes after that is told so too, by an error"
     (told (gso nv.up (ip 3000)) && told (plain nv.up 60) && !raised = 0);
   (* The listen loop may be waiting for a free grant reference then, to post
-     pages for the netvm to fill: it is not left with those it still gets. *)
+     pages for the netvm to fill: it is not left with those it still gets,
+     nor are they posted all the same: a second disconnect would find them
+     and take back pages that other devices have shared meanwhile. *)
   let late = up () in
   let gate, free = Lwt.wait () in
   St.free_gate := gate;
@@ -498,6 +503,7 @@ let sender () =
   St.free_gate := Lwt.return_unit;
   Lwt.wakeup free ();
   drain ();
+  now (N.disconnect late);
   let granted = s.St.grant_access - granted and ended = s.St.end_access - ended in
   check (Printf.sprintf "frontend: disconnected while it waited for grants: %d pages shared after that, %d taken back with the rings"
            granted ended)
