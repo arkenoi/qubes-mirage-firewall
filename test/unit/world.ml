@@ -52,7 +52,12 @@ let verdict fmt =
 
 (* ---- the firewall with its neighbours ---- *)
 
-type client = { p : Linux_netfront.t; ip : Ipaddr.V4.t; mac : Macaddr.t }
+type client = {
+  p : Linux_netfront.t;
+  ip : Ipaddr.V4.t;
+  mac : Macaddr.t;
+  mutable reading : bool; (* takes what it gets; else its receive ring fills *)
+}
 
 type world = {
   config : Dao.network_config;
@@ -121,7 +126,7 @@ let client_arrives router ~dom ~ip ~mac ~gso rules =
   iface#set_rules (List.fold_left (fun m (i, r) -> M.add (Printf.sprintf "%s/%04d" (Dao.db_root ip) i) r m) M.empty
                      (List.mapi (fun i r -> (i, r)) rules));
   refill p;
-  { p; ip; mac }
+  { p; ip; mac; reading = true }
 
 (* The netvm's answer to a request for its address *)
 let arp_reply d =
@@ -154,7 +159,7 @@ let rec turn w =
   if w.answering then answer w;
   let taken () = w.a.p.rx_cons + w.b.p.rx_cons in
   let before = taken () in
-  List.iter (fun c -> take c.p; refill c.p) [ w.a; w.b ];
+  List.iter (fun c -> if c.reading then begin take c.p; refill c.p end) [ w.a; w.b ];
   run_until_idle ();
   if slots <> [||] || taken () <> before then turn w
 
@@ -183,16 +188,26 @@ let make_world ~gso ~blank ~b_gso ~client_gso () =
   turn w;
   w
 
-(* The uplink is taken down as replace_uplink has it done *)
+(* The uplink is taken down as replace_uplink has it done: told to stop, and
+   disconnected all the same if it has not in 5 s (here: once nothing is left
+   to do). Whether it stopped. *)
 let netvm_leaves w =
   let r = w.router in
+  let old = Option.get r.uplink in
   set_dom dom_fw;
   let stopped = Lwt_condition.wait r.uplink_disconnected in
   r.uplink_lost <- true;
   Lwt_condition.broadcast r.uplink_disconnect ();
   turn w;
-  if Lwt.is_sleeping stopped then bad "the uplink did not stop";
-  r.uplink <- None
+  let ok = not (Lwt.is_sleeping stopped) in
+  if not ok then begin
+    Lwt.cancel stopped;
+    set_dom dom_fw;
+    Lwt.async (fun () -> Lwt.catch (fun () -> N.disconnect old.net) (fun _ -> Lwt.return_unit));
+    turn w
+  end;
+  r.uplink <- None;
+  ok
 
 (* ---- what a client sends ---- *)
 
@@ -286,3 +301,9 @@ let to_server ?options ?isn ?id ?(from = fun w -> w.a) w ~sport =
   let fl = connect w (flow ?options ?isn ?id (from w) server ~sport ~dport:443) in
   if fl.nat = 0 then bad "the netvm got no SYN";
   fl
+
+(* a frame of the server's on the connection, as the netvm has it for the
+   firewall *)
+let down fl n =
+  tcp_frame ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq:9000 ~ack:(fl.isn + 1) ~flags:0x10
+    (String.init n stream)

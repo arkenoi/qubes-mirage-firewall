@@ -21,14 +21,16 @@ let now p = match Lwt.poll p with Some x -> x | None -> failwith "blocked"
 let dom_fw = 1 and dom_cl = 2 and dom_nv = 3
 let next_vif = ref 100
 
-(* every event pending, delivered *)
-let drain () =
+(* every event pending, delivered, and what waits for the next turn of the
+   main loop, as mirage-xen's main.ml does *)
+let rec drain () =
   let module A = Xen_os.Activations in
   while not (Queue.is_empty A.runq) do
     let p = Queue.pop A.runq in
     St.current := Hashtbl.find Xen_os.Eventchn.owner p;
     ignore (A.deliver_one p)
-  done
+  done;
+  if Lwt.paused_count () > 0 then begin Lwt.wakeup_paused (); drain () end
 
 let front ?send_gso ?(peer_gso = false) ~dom ~backend () =
   St.current := dom;

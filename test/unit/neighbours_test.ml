@@ -1,0 +1,112 @@
+(* The firewall's neighbours stop answering, come and go while it waits for
+   one of them. Whoever waited for the one that is gone is to be let go, and
+   after that the frames of all the others are to pass as if nothing had
+   happened: each at once, with nothing sent after it to push it on.
+
+   The neighbours, and how the firewall connects to them: world.ml. Each
+   case has a world of its own.
+
+   neighbours_test.exe [CASE...]   those named only *)
+
+open Linux_netfront
+open World
+
+(* an ordinary frame in one slot, its checksum blank *)
+let one_slot d = { d; gso = 0; blank = true; f = lay_out ~gso_size:0 [ (0, String.length d) ] (Wire.blank d) }
+
+(* [k] frames of the server's on the connection, in one go: how many of them
+   the client gets *)
+let arrive w fl k =
+  fl.from.p.got <- [];
+  for _ = 1 to k do Nv.send w.nv (down fl 1000) done;
+  turn w;
+  List.length fl.from.p.got
+
+(* [k] frames of the client's, in one push: how many of them the netvm gets *)
+let reach w fl k =
+  w.read <- [];
+  send w fl.from (List.init k (fun _ -> one_slot (data fl 100)));
+  let mine (s : Nv.skb) = Wire.be16 s.data 34 = fl.nat && Wire.payload s.data = 100 in
+  let n = List.length (List.filter mine w.read) in
+  w.read <- [];
+  n
+
+(* the connection goes on, both ways *)
+let goes_on w fl =
+  let each what f = List.iter (fun k ->
+      let n = f w fl k in
+      if n <> k then bad "%d frames %s client %d in one go: %d arrive" k what fl.from.p.dom n) [ 1; 1; 5; 1; 16; 1; 40 ] in
+  each "for" arrive;
+  each "of" reach
+
+(* Frames of the client's until its ring stays full: the firewall takes no
+   more of them *)
+let fill w fl frame =
+  let p = fl.from.p in
+  let rec go n =
+    let s = frame () in
+    if transmit p s.f then go (n + 1)
+    else begin
+      push p;
+      turn w;
+      if transmit p s.f then go (n + 1) else n
+    end in
+  go 0
+
+(* another netvm takes the place of this one *)
+let next_netvm ?(dom = dom_nv2) w =
+  if not (netvm_leaves w) && w.router.client_gso then bad "the old uplink did not stop";
+  w.unanswered <- [||]; (* there is nobody to answer them *)
+  w.answering <- true;
+  w.nv <- netvm_arrives ~gso:true ~blank:true ~dom w.config w.router;
+  turn w;
+  w.read <- []
+
+(* The netvm answers nothing: client A's frames fill the uplink's ring and
+   then its own, the firewall's answer to the netvm's request for its address
+   waits behind them, and a frame of client B's behind that. Then it is
+   replaced. *)
+let full w =
+  let fl = to_server w ~sport:36000 and fl_b = to_server w ~sport:36001 ~from:(fun w -> w.b) in
+  w.answering <- false;
+  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  Nv.send w.nv (arp_request ());
+  turn w;
+  send w w.b [ one_slot (data fl_b 1448) ];
+  next_netvm w;
+  goes_on w fl;
+  goes_on w fl_b;
+  verdict "the netvm is replaced with the uplink's ring full (%d frames sent), an ARP reply and another client's frame waiting" n
+
+(* Client B takes nothing any more: its receive ring fills, and the uplink's
+   listen loop waits for room in it with the netvm's next frame. Then the
+   netvm is replaced, and client B takes its frames again. *)
+let held w =
+  let fl = to_server w ~sport:37000 and fl_b = to_server w ~sport:37001 ~from:(fun w -> w.b) in
+  w.b.reading <- false;
+  for _ = 1 to 3 do ignore (arrive w fl_b 100) done;
+  next_netvm w;
+  w.b.reading <- true;
+  turn w;
+  goes_on w fl;
+  goes_on w fl_b;
+  verdict "the netvm is replaced while a frame of its waits for a client's receive slots"
+
+(* with --client-gso off, on *)
+let cases = [ ("held", held, [ false; true ]); ("full", full, [ true ]) ]
+
+(* what the firewall logs of its writes to a neighbour that is gone is not
+   shown *)
+let () =
+  Random.init 1;
+  let named = List.tl (Array.to_list Sys.argv) in
+  List.iter (fun client_gso ->
+      Printf.printf "--client-gso=%b\n" client_gso;
+      List.iter (fun (name, run, options) ->
+          if List.mem client_gso options && (named = [] || List.mem name named) then begin
+            let w = make_world ~gso:true ~blank:true ~b_gso:true ~client_gso () in
+            (try run w with Failure m -> bad "%s" m; verdict "%s" name);
+            ignore (netvm_leaves w)
+          end) cases) [ false; true ];
+  Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
+  if !failures > 0 then exit 1

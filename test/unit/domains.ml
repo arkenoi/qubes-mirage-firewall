@@ -22,8 +22,9 @@ let timed d f =
   mw.(d) <- mw.(d) +. (Gc.minor_words () -. w0);
   r
 
-(* deliver every event pending, and those that causes *)
-let run_until_idle () =
+(* deliver every event pending, and those that causes; and what waits for
+   the next turn of the main loop (Lwt.pause), as mirage-xen's main.ml does *)
+let rec run_until_idle () =
   let n = ref 0 in
   while not (Queue.is_empty A.runq) do
     incr n;
@@ -31,4 +32,8 @@ let run_until_idle () =
     let p = Queue.pop A.runq in
     let d = Hashtbl.find Xen_os.Eventchn.owner p in
     if timed d (fun () -> A.deliver_one p) then deliveries.(d) <- deliveries.(d) + 1
-  done
+  done;
+  if Lwt.paused_count () > 0 then begin
+    Lwt.wakeup_paused ();
+    run_until_idle ()
+  end
