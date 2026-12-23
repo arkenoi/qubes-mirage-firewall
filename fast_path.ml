@@ -142,6 +142,11 @@ let delta32 o n =
   let o = Int32.to_int o land 0xffff_ffff and n = Int32.to_int n land 0xffff_ffff in
   delta (o lsr 16) (n lsr 16) + delta (o land 0xffff) (n land 0xffff)
 
+(* Complete a blank checksum: over the [len] bytes from the TCP header on,
+   the pseudo-header sum in place. *)
+let complete tcp ~len =
+  Cstruct.BE.set_uint16 tcp 16 (Tcpip_checksum.ones_complement (Cstruct.sub tcp 0 len))
+
 (* Rewrite a [candidate]'s first [len] bytes in place, as translated to
    [src]:[src_port] -> [dst]:[dst_port]. [csum] is what its sender said
    about its TCP checksum (Netif.Csum); [blank_ok] whether the peer it goes
@@ -180,8 +185,7 @@ let rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum ~blank_ok =
     Cstruct.BE.set_uint16 tcp 16 (fold (field + d_pseudo));
     if blank_ok then Netif.Csum.blank
     else begin
-      (* completed over the segment, the pseudo-header sum in place *)
-      Cstruct.BE.set_uint16 tcp 16 (Tcpip_checksum.ones_complement (Cstruct.sub tcp 0 (len - 20)));
+      complete tcp ~len:(len - 20);
       Netif.Csum.none
     end
   end

@@ -8,13 +8,19 @@ class type interface = object
   method my_mac : Macaddr.t
 
   (* [size] excludes the ethernet header, and must not exceed
-     [max_frame_size]. Above the MTU, the peer segments the frame. *)
+     [max_frame_size]. Above the MTU, the peer segments the frame, at the
+     sender's [gso_size] if given, else at what the link carries. *)
   method writev :
-    ?size:int -> Ethernet.Packet.proto -> (Cstruct.t -> int) -> unit Lwt.t
+    ?size:int -> ?gso_size:int -> Ethernet.Packet.proto -> (Cstruct.t -> int) -> unit Lwt.t
 
   (* The largest frame this interface carries in one piece, ethernet header
      included, unlike [mtu] and [writev]'s [size]. *)
   method max_frame_size : int
+
+  (* The largest frame, ethernet header included, [write_ipv4] sends with a
+     GSO descriptor (Netif.max_gso_frame), 0 if the peer takes none: the
+     uplink's are not [writev]'s to send. *)
+  method max_gso_frame : int
   method mtu : int
   method my_ip : Ipaddr.V4.t
   method other_ip : Ipaddr.V4.t
@@ -22,12 +28,17 @@ class type interface = object
   (* [write_ipv4 ~csum ~gso_size ~len ip] sends the first [len] bytes of
      [ip], an IPv4 packet, in a frame of its own, telling the peer [csum] about its TCP or UDP
      checksum (one of Netif.Csum) and, if not 0, the sender's GSO segment
-     size. [Netif.Csum.blank] needs [takes_csum_blank]. *)
+     size. [Netif.Csum.blank] needs [takes_csum_blank], or [takes_gso_blank]
+     for a frame that goes with a descriptor. *)
   method write_ipv4 : csum:int -> gso_size:int -> len:int -> Cstruct.t -> unit Lwt.t
 
   (* Whether the peer takes a packet whose checksum is left blank
      (Netif.peer_takes_csum_blank). *)
   method takes_csum_blank : bool
+
+  (* The same of an aggregated TCP packet, whose segments the peer has to
+     give their checksums anyway. *)
+  method takes_gso_blank : bool
 end
 
 (** An Ethernet interface connected to a clientVM. *)

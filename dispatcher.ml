@@ -1,5 +1,6 @@
 open Lwt.Infix
 open Fw_utils
+module Csum = Netif.Csum
 module Netif = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module Eth = Ethernet.Make (Netif)
 
@@ -19,7 +20,7 @@ let send_failed failures pp =
 (* Ethernet.write refuses any size above the MTU, and an aggregated frame is
    larger than its link on purpose. For those, put the fourteen header bytes in
    ourselves and hand the frame to the device. *)
-let write_frame eth netif ~failures ~where ~dst ~proto ?size fillfn =
+let write_frame eth netif ~failures ~where ~dst ~proto ?size ?(gso_size = 0) fillfn =
   match size with
   | Some size when size > Eth.mtu eth -> (
       let hdr =
@@ -30,7 +31,8 @@ let write_frame eth netif ~failures ~where ~dst ~proto ?size fillfn =
         }
       in
       let header_size = Ethernet.Packet.sizeof_ethernet in
-      Netif.write netif ~size:(header_size + size) (fun frame ->
+      Netif.write_csum netif ~csum:Csum.none ~gso_size ~size:(header_size + size)
+        (fun frame ->
           match Ethernet.Packet.into_cstruct hdr frame with
           | Error msg ->
               Log.err (fun f -> f "%s: bad ethernet header: %s" where msg);
@@ -66,6 +68,17 @@ let write_ipv4_frame netif ~failures ~where ~src ~dst ~csum ~gso_size ~len ip =
       send_failed failures (fun f ->
           Fmt.pf f "%s: failed to send a %d byte frame: %a" where len Netif.pp_error e)
 
+(* The same for an aggregated TCP packet to the netvm: a frame larger than
+   the link, which goes with a descriptor and from pages of its own. *)
+let write_gso_frame netif ~failures ~src ~dst ~csum ~gso_size ~len ip =
+  let header = Cstruct.of_string (dst ^ src ^ "\x08\x00") in
+  Netif.write_gso netif ~csum ~gso_size ~header (Cstruct.sub ip 0 len) >|= function
+  | Ok () -> ()
+  | Error e ->
+      send_failed failures (fun f ->
+          Fmt.pf f "Write to uplink: failed to send a %d byte aggregated frame: %a" len
+            Netif.pp_error e)
+
 module Arp = Arp.Make (Eth)
 module I = Static_ipv4.Make (Eth) (Arp)
 module U = Udp.Make (I)
@@ -91,21 +104,23 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
     method set_rules new_db = rules <- Dao.read_rules new_db client_ip
     method my_mac = Eth.mac eth
     method max_frame_size = Netif.max_frame_size netif
+    method max_gso_frame = Netif.max_gso_frame netif
     method mtu = Eth.mtu eth
     method other_mac = client_mac
     method my_ip = gateway_ip
     method other_ip = client_ip
 
-    method writev ?size proto fillfn =
+    method writev ?size ?gso_size proto fillfn =
       Lwt.catch
         (fun () ->
           write_frame eth netif ~failures ~where:"error trying to send to client"
-            ~dst:client_mac ~proto ?size fillfn)
+            ~dst:client_mac ~proto ?size ?gso_size fillfn)
         uncaught
 
     method log_header = log_header
 
     method takes_csum_blank = Netif.peer_takes_csum_blank netif
+    method takes_gso_blank = Netif.peer_takes_csum_blank netif
 
     method write_ipv4 ~csum ~gso_size ~len ip =
       Lwt.catch
@@ -128,24 +143,29 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
   object
     method my_mac = Eth.mac eth
     method max_frame_size = Netif.max_frame_size netif
+    method max_gso_frame = Netif.max_gso_frame netif
     method mtu = Eth.mtu eth
     method my_ip = my_ip
     method other_ip = other_ip
 
-    method writev ?size ethertype fillfn =
+    method writev ?size ?gso_size ethertype fillfn =
       Lwt.catch
         (fun () ->
           mac >>= fun dst ->
           write_frame eth netif ~failures ~where:"Write to uplink" ~dst
-            ~proto:ethertype ?size fillfn)
+            ~proto:ethertype ?size ?gso_size fillfn)
         uncaught
 
     method takes_csum_blank = Netif.peer_takes_csum_blank netif
+    method takes_gso_blank = true
 
     method write_ipv4 ~csum ~gso_size ~len ip =
       Lwt.catch
         (fun () ->
           match Lwt.state mac_octets with
+          | _ when gso_size > 0 && len > Eth.mtu eth && Netif.max_gso_frame netif > 0 ->
+              mac_octets >>= fun dst ->
+              write_gso_frame netif ~failures ~src:my_mac ~dst ~csum ~gso_size ~len ip
           | Lwt.Return dst ->
               write_ipv4_frame netif ~failures ~where:"Write to uplink" ~src:my_mac ~dst
                 ~csum ~gso_size ~len ip
@@ -178,10 +198,11 @@ type t = {
   mutable config : Dao.network_config;
   clients : Client_eth.t;
   nat : My_nat.t;
+  client_gso : bool; (* clients may send aggregated frames (--client-gso) *)
   mutable uplink : uplink option;
 }
 
-let create ~config ~clients ~nat ~uplink =
+let create ~client_gso ~config ~clients ~nat ~uplink =
   {
     uplink_connected = Lwt_condition.create ();
     uplink_disconnect = Lwt_condition.create ();
@@ -191,6 +212,7 @@ let create ~config ~clients ~nat ~uplink =
     config;
     clients;
     nat;
+    client_gso;
     uplink;
   }
 
@@ -241,18 +263,44 @@ let resolve t = function
 
 let oversize_drops = limited ()
 
+(* Whether [iface] is sent an aggregated TCP packet of [len] bytes with
+   [gso_size] of payload to a segment as it is, when it takes one in a frame
+   of up to [largest] bytes: not one its link carries anyway, which a client
+   would get without its descriptor, nor one of segments so small that the
+   peer would have more than some 120 to make (Netif.min_gso_size). *)
+let goes_whole (iface : #interface) ~largest ~gso_size len =
+  len > iface#mtu
+  && len <= largest - Ethernet.Packet.sizeof_ethernet
+  && gso_size >= Netif.min_gso_size
+
 (* A packet with don't-fragment set that the link cannot carry whole: an
    aggregated TCP packet from the netvm, for a client that does not take
    GSO frames, is cut into segments the link carries (Segment.tcp);
    anything else is dropped, as it always was, but no longer with a
    header-only frame sent in its place (into_cstruct refused it, and the
-   fill returned 0). *)
-let rec transmit_ipv4 packet (iface : #interface) =
+   fill returned 0).
+
+   [gso_size] is 0, or a client's aggregated packet's segment size (see
+   client_handle_aggregated). Such a packet goes whole to a client that takes
+   it so, and otherwise, don't-fragment or not, in segments of this size, or
+   less on a narrower link. The uplink gets segments from here too, though it
+   may take it whole: that is send_aggregated's to do, once the NAT table
+   knows the flow. *)
+let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
   let max_payload = iface#max_frame_size - Ethernet.Packet.sizeof_ethernet in
   let (`IPv4 (ip, _)) = packet in
-  if ip.Ipv4_packet.off land 0x4000 <> 0 && Nat_packet.length packet > max_payload then
+  let gso_size =
+    if gso_size > 0 then
+      Segment.mss ~gso_size ~mtu:iface#mtu ~headers:(Segment.header_length packet)
+    else 0
+  in
+  if
+    gso_size > 0
+    && not (goes_whole iface ~largest:iface#max_frame_size ~gso_size (Nat_packet.length packet))
+  then Segment.iter_s packet ~mss:gso_size (fun p -> transmit_ipv4 ~gso_size:0 p iface)
+  else if ip.Ipv4_packet.off land 0x4000 <> 0 && Nat_packet.length packet > max_payload then
     match Segment.tcp packet ~max_len:max_payload with
-    | Some segments -> Lwt_list.iter_s (fun p -> transmit_ipv4 p iface) segments
+    | Some segments -> Lwt_list.iter_s (fun p -> transmit_ipv4 ~gso_size:0 p iface) segments
     | None ->
         limited_log oversize_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
             Log.warn (fun f ->
@@ -272,16 +320,19 @@ let rec transmit_ipv4 packet (iface : #interface) =
         if max_payload <= iface#mtu then max_payload
         else min (Nat_packet.length packet) max_payload
       in
-      iface#writev ~size `IPv4 (fun b ->
-          match Nat_packet.into_cstruct packet b with
-          | Error e ->
-              Log.warn (fun f ->
-                  f "Failed to write packet to %a: %a" Ipaddr.V4.pp
-                    iface#other_ip Nat_packet.pp_error e);
-              0
-          | Ok (n, frags) ->
-              fragments := frags;
-              n)
+      let fill b =
+        match Nat_packet.into_cstruct packet b with
+        | Error e ->
+            Log.warn (fun f ->
+                f "Failed to write packet to %a: %a" Ipaddr.V4.pp
+                  iface#other_ip Nat_packet.pp_error e);
+            0
+        | Ok (n, frags) ->
+            fragments := frags;
+            n
+      in
+      (if gso_size > 0 then iface#writev ~size ~gso_size `IPv4 fill
+       else iface#writev ~size `IPv4 fill)
       >>= fun () ->
       Lwt_list.iter_s
         (fun f ->
@@ -296,12 +347,12 @@ let rec transmit_ipv4 packet (iface : #interface) =
             (Printexc.to_string ex));
       Lwt.return_unit)
 
-let forward_ipv4 t packet =
+let forward_ipv4 ~gso_size t packet =
   let (`IPv4 (ip, _)) = packet in
   Lwt.catch
     (fun () ->
       match target t ip with
-      | Some iface -> transmit_ipv4 packet iface
+      | Some iface -> transmit_ipv4 ~gso_size packet iface
       | None -> Lwt.return_unit)
     (fun ex ->
       let dst_ip = ip.Ipv4_packet.dst in
@@ -315,17 +366,17 @@ let forward_ipv4 t packet =
 let translate t packet = My_nat.translate t.nat packet
 
 (* Add a NAT rule for the endpoints in this frame, via a random port on the firewall. *)
-let add_nat_and_forward_ipv4 t packet =
+let add_nat_and_forward_ipv4 ~gso_size t packet =
   let xl_host = t.config.our_ip in
   match My_nat.add_nat_rule_and_translate t.nat ~xl_host `NAT packet with
-  | Ok packet -> forward_ipv4 t packet
+  | Ok packet -> forward_ipv4 ~gso_size t packet
   | Error e ->
       Log.warn (fun f ->
           f "Failed to add NAT rewrite rule: %s (%a)" e Nat_packet.pp packet);
       Lwt.return_unit
 
 (* Add a NAT rule to redirect this conversation to [host:port] instead of us. *)
-let nat_to t ~host ~port packet =
+let nat_to ~gso_size t ~host ~port packet =
   match resolve t host with
   | Ipaddr.V6 _ ->
       Log.warn (fun f -> f "Cannot NAT with IPv6");
@@ -337,25 +388,25 @@ let nat_to t ~host ~port packet =
           (`Redirect (target, port))
           packet
       with
-      | Ok packet -> forward_ipv4 t packet
+      | Ok packet -> forward_ipv4 ~gso_size t packet
       | Error e ->
           Log.warn (fun f ->
               f "Failed to add NAT redirect rule: %s (%a)" e Nat_packet.pp
                 packet);
           Lwt.return_unit)
 
-let apply_rules t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
+let apply_rules ~gso_size t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
     (annotated_packet : ('a, 'b) Packet.t) : unit Lwt.t =
   let packet = Packet.to_mirage_nat_packet annotated_packet in
   rules annotated_packet >>= fun action ->
   match (action, dst) with
-  | `Accept, `Client client_link -> transmit_ipv4 packet client_link
+  | `Accept, `Client client_link -> transmit_ipv4 ~gso_size packet client_link
   | `Accept, (`External _ | `NetVM) -> (
       match t.uplink with
-      | Some uplink -> transmit_ipv4 packet uplink.interface
+      | Some uplink -> transmit_ipv4 ~gso_size packet uplink.interface
       | None -> (
           match Client_eth.lookup t.clients t.config.netvm_ip with
-          | Some iface -> transmit_ipv4 packet iface
+          | Some iface -> transmit_ipv4 ~gso_size packet iface
           | None ->
               Log.warn (fun f ->
                   f "No output interface for %a : drop" Nat_packet.pp packet);
@@ -366,12 +417,33 @@ let apply_rules t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~dst
       Lwt.return_unit
   | `NAT, _ ->
       Log.debug (fun f -> f "adding NAT rule for %a" Nat_packet.pp packet);
-      add_nat_and_forward_ipv4 t packet
-  | `NAT_to (host, port), _ -> nat_to t packet ~host ~port
+      add_nat_and_forward_ipv4 ~gso_size t packet
+  | `NAT_to (host, port), _ -> nat_to ~gso_size t packet ~host ~port
   | `Drop reason, _ ->
       Log.debug (fun f ->
           f "Dropped packet (%s) %a" (Lazy.force reason) Nat_packet.pp packet);
       Lwt.return_unit
+
+(* An established flow's aggregated packet from a client, a [candidate] with
+   a blank checksum: its header rewritten once, then whole to a peer that
+   takes it so, else in segments made where they lie. *)
+let send_aggregated (iface : interface) (c : Fast_path.candidate) ip ~gso_size ~src ~dst
+    ~src_port ~dst_port =
+  let len = c.len in
+  let gso_size = Segment.mss ~gso_size ~mtu:iface#mtu ~headers:(Segment.headers ip) in
+  let rewrite ~blank_ok =
+    Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum:Csum.blank ~blank_ok
+  in
+  if goes_whole iface ~largest:iface#max_gso_frame ~gso_size len then
+    let csum = rewrite ~blank_ok:iface#takes_gso_blank in
+    iface#write_ipv4 ~csum ~gso_size ~len ip
+  else begin
+    let blank = rewrite ~blank_ok:true in
+    let csum = if iface#takes_csum_blank then blank else Csum.none in
+    Segment.in_place ip ~len ~mss:gso_size (fun segment ~len ->
+        if csum <> blank then Fast_path.complete (Cstruct.shift segment 20) ~len:(len - 20);
+        iface#write_ipv4 ~csum ~gso_size:0 ~len segment)
+  end
 
 (* An established TCP flow's segment, rewritten in place by Fast_path and
    sent as the slow path would have sent it, after the same checks in the
@@ -401,6 +473,8 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
             | Some (src, dst, (src_port, dst_port)) -> (
                 match target_ip t dst with
                 | None -> Some Lwt.return_unit
+                | Some iface when gso_size > 0 && t.client_gso && Option.is_some from_client ->
+                    Some (send_aggregated iface c ip ~gso_size ~src ~dst ~src_port ~dst_port)
                 | Some iface
                   when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len ->
                     (* too big for the link: the slow path segments or drops it *)
@@ -414,7 +488,7 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
                     (* write_ipv4 catches what it raises *)
                     Some (iface#write_ipv4 ~csum ~gso_size ~len ip))))
 
-let ipv4_from_netvm t packet =
+let ipv4_from_netvm ~gso_size t packet =
   match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
@@ -432,21 +506,21 @@ let ipv4_from_netvm t packet =
               Lwt.return_unit
           | (`External _ | `NetVM) as src -> (
               match translate t packet with
-              | Some frame -> forward_ipv4 t frame
+              | Some frame -> forward_ipv4 ~gso_size t frame
               | None -> (
                   match Packet.of_mirage_nat_packet ~src ~dst packet with
                   | None -> Lwt.return_unit
-                  | Some packet -> apply_rules t Rules.from_netvm ~dst packet)))
+                  | Some packet -> apply_rules ~gso_size t Rules.from_netvm ~dst packet)))
       )
 
-let ipv4_from_client resolver dns_servers t ~src packet =
+let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
   match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
       (* Check for existing NAT entry for this packet *)
       match translate t packet with
       | Some frame ->
-          forward_ipv4 t frame (* Some existing connection or redirect *)
+          forward_ipv4 ~gso_size t frame (* Some existing connection or redirect *)
       | None -> (
           (* No existing NAT entry. Check the firewall rules. *)
           let (`IPv4 (ip, _transport)) = packet in
@@ -458,10 +532,10 @@ let ipv4_from_client resolver dns_servers t ~src packet =
               with
               | None -> Lwt.return_unit
               | Some firewall_packet ->
-                  apply_rules t
+                  apply_rules ~gso_size t
                     (Rules.from_client resolver dns_servers)
                     ~dst firewall_packet)
-          | `NetVM -> ipv4_from_netvm t packet
+          | `NetVM -> ipv4_from_netvm ~gso_size t packet
           | `External _ ->
               Log.warn (fun f ->
                   f "Frame from Inside has external source IP address! %a"
@@ -490,8 +564,9 @@ let client_handle_arp ~fixed_arp ~(iface : #interface) request =
                     (Printexc.to_string ex));
               Lwt.return_unit))
 
-(** Handle an IPv4 packet from the client. *)
-let client_handle_ipv4 get_ts cache ~iface ~router dns_client dns_servers packet
+(** Handle an IPv4 packet from the client, an aggregated one if [gso_size] is
+    not 0. *)
+let client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_servers packet
     =
   let cache', r = Nat_packet.of_ipv4_packet !cache ~now:(get_ts ()) packet in
   cache := cache';
@@ -505,15 +580,36 @@ let client_handle_ipv4 get_ts cache ~iface ~router dns_client dns_servers packet
       let (`IPv4 (ip, _)) = packet in
       let src = ip.Ipv4_packet.src in
       if src = iface#other_ip then
-        ipv4_from_client dns_client dns_servers router ~src:iface packet
+        ipv4_from_client ~gso_size dns_client dns_servers router ~src:iface packet
       else if iface#other_ip = router.config.netvm_ip then
         (* This can occurs when used with *BSD as netvm (and a gateway is set) *)
-        ipv4_from_netvm router packet
+        ipv4_from_netvm ~gso_size router packet
       else (
         Log.warn (fun f ->
             f "Incorrect source IP %a in IP packet from %a (dropping)"
               Ipaddr.V4.pp src Ipaddr.V4.pp iface#other_ip);
         Lwt.return_unit)
+
+let aggregate_drops = limited ()
+
+(** Handle an aggregated TCP frame from the client (--client-gso): one packet of
+    up to 64 KB with the size of the segments, [gso_size] bytes of payload each,
+    it stands for. Forwarded as those segments would be, by one decision for
+    all of them, and still in one piece if the peer it goes to takes it so. *)
+let client_handle_aggregated get_ts cache ~from_client ~iface ~router dns_client dns_servers
+    frame ~csum ~gso_size =
+  match Segment.aggregated frame ~blank:(csum = Csum.blank) ~gso_size with
+  | Error why ->
+      limited_log aggregate_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+          Log.warn (fun f ->
+              f "dropped an aggregated frame from %a: %s (%d more since the last such message)"
+                Ipaddr.V4.pp iface#other_ip why suppressed));
+      Lwt.return_unit
+  | Ok ip -> (
+      match fast_tcp router ~from_client ~csum:Csum.blank ~gso_size ip with
+      | Some sent -> sent
+      | None ->
+          client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_servers ip)
 
 (** Connect to a new client's interface and listen for incoming frames and
     firewall rule changes. *)
@@ -560,8 +656,12 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
         Netif.listen_csum backend
           (fun frame ~csum ~gso_size ->
             match
-              if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800 then
-                fast_tcp router ~from_client ~csum ~gso_size (Cstruct.shift frame 14)
+              if gso_size > 0 && router.client_gso then
+                Some
+                  (client_handle_aggregated get_ts fragment_cache ~from_client ~iface ~router
+                     dns_client dns_servers frame ~csum ~gso_size)
+              else if Cstruct.length frame >= 54 && Cstruct.BE.get_uint16 frame 12 = 0x0800
+              then fast_tcp router ~from_client ~csum ~gso_size (Cstruct.shift frame 14)
               else None
             with
             | Some sent -> sent
@@ -574,7 +674,7 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
                 match eth.Ethernet.Packet.ethertype with
                 | `ARP -> client_handle_arp ~fixed_arp ~iface payload
                 | `IPv4 ->
-                    client_handle_ipv4 get_ts fragment_cache ~iface ~router
+                    client_handle_ipv4 get_ts fragment_cache ~gso_size:0 ~iface ~router
                       dns_client dns_servers payload
                 | `IPv6 -> Lwt.return_unit (* TODO: oh no! *)))
         >|= or_raise "Listen on client interface" Netif.pp_error)
@@ -624,7 +724,7 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
       current := conn_tasks;
       let closed, notify = Lwt.wait () in
       let* backend =
-        Netif.make_backend
+        Netif.make_backend ~accept_gso:router.client_gso
           ~on_closed:(fun () ->
               if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
               Lwt.return_unit)
@@ -889,7 +989,7 @@ let rec uplink_listen get_ts dns_responses router =
                                   header.dst_port);
                             Lwt_mvar.put dns_responses
                               (header, Cstruct.to_string packet)
-                        | _ -> ipv4_from_netvm router (`IPv4 (header, packet))))
+                        | _ -> ipv4_from_netvm ~gso_size:0 router (`IPv4 (header, packet))))
                   ~ipv6:(fun _ip -> Lwt.return_unit)
                   frame)
             >|= or_raise "Uplink listen loop" Netif.pp_error)
@@ -924,12 +1024,13 @@ let read_vif_backend vif =
       Xen_os.Xs.immediate xs (fun h -> Xen_os.Xs.read h (vif ^ "/backend")))
     (fun _ -> Lwt.return "")
 
-(** Connect to our uplink backend (we must have an uplink here...). *)
-let connect ?(devid = 0) config =
+(** Connect to our uplink backend (we must have an uplink here...). With
+    [client_gso], clients' aggregated frames go to it whole if it takes them. *)
+let connect ~client_gso ?(devid = 0) config =
   let my_ip = config.Dao.our_ip in
   let gateway = config.Dao.netvm_ip in
   let vif = Fmt.str "device/vif/%d" devid in
-  Netif.connect (string_of_int devid) >>= fun net ->
+  Netif.connect ~send_gso:client_gso (string_of_int devid) >>= fun net ->
   Eth.connect net >>= fun eth ->
   Arp.connect eth >>= fun arp ->
   Arp.add_ip arp my_ip >>= fun () ->
@@ -1070,7 +1171,8 @@ let replace_uplink ~why qubesDB router old =
                 Log.info (fun f ->
                     f "new network device %d (backend %s)" devid backend);
                 Dao.read_network_config qubesDB >>= fun config ->
-                connect ~devid config >|= fun uplink -> (config, uplink))
+                connect ~client_gso:router.client_gso ~devid config >|= fun uplink ->
+                (config, uplink))
               (fun e ->
                 Log.warn (fun f ->
                     f "uplink: %s; trying again" (Printexc.to_string e));
@@ -1129,7 +1231,7 @@ let uplink_wait_update qubesDB router =
                   f "Going from netvm not connected to %s%!" netvm);
               Dao.read_network_config qubesDB >>= fun config ->
               Dao.print_network_config config;
-              connect config >>= fun uplink ->
+              connect ~client_gso:router.client_gso config >>= fun uplink ->
               update router ~config ~uplink:(Some uplink) >>= fun () ->
               Lwt_condition.broadcast router.uplink_connected ();
               Lwt.return_unit))

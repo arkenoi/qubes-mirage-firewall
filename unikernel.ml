@@ -31,6 +31,18 @@ let ipv4_dns2 =
   let doc = Arg.info ~doc:"Manual Second DNS IP setting." [ "ipv4-dns2" ] in
   Mirage_runtime.register_arg Arg.(value & opt string "10.139.1.2" doc)
 
+(* EXPERIMENTAL, off by default: never run on Xen. *)
+let client_gso =
+  let doc =
+    Arg.info
+      ~doc:
+        "Take GSO frames from client qubes (feature-gso-tcpv4): TCP of up to 64 KB in one \
+         frame, which goes on in one piece to a netvm or a client that takes such frames, and \
+         in segments of the sender's size to one that does not. EXPERIMENTAL."
+      [ "client-gso" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt bool false doc)
+
 module Dns_client = Dns_client.Make (My_dns)
 
 (* Set up networking and listen for incoming packets. *)
@@ -102,7 +114,9 @@ let start () =
   let* clients = Client_eth.create config in
 
   (* Set up routing between networks and hosts *)
-  let router = Dispatcher.create ~config ~clients ~nat ~uplink:None in
+  let router =
+    Dispatcher.create ~client_gso:(client_gso ()) ~config ~clients ~nat ~uplink:None
+  in
 
   let send_dns_query = Dispatcher.send_dns_client_query router in
   let dns_mvar = Lwt_mvar.create_empty () in

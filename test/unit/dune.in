@@ -67,10 +67,11 @@
    mirage-mtime mirage-sleep xenstore))
 
 (executables
- (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay)
+ (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
+   upload_replay)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   wire linux_netfront linux_netback domains)
+   upload_replay wire linux_netfront linux_netback domains)
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
@@ -91,7 +92,7 @@
 (rule
  (alias runtest)
  (enabled_if (= %{context_name} "default"))
- (deps data/corenet-gro.cap)
+ (deps data/corenet-gro.cap data/core-tor-tx.cap)
  (action
   (progn
    (run ./ring_test.exe)
@@ -113,4 +114,8 @@
    (run ./gro_replay.exe data/corenet-gro.cap)
    (run ./gro_replay.exe -clnogso data/corenet-gro.cap)
    (run ./gro_replay.exe -level 20 data/corenet-gro.cap)
-   (run ./gro_replay.exe -clnogso -level 3 data/corenet-gro.cap))))
+   (run ./gro_replay.exe -clnogso -level 3 data/corenet-gro.cap)
+   (run ./upload_replay.exe data/core-tor-tx.cap)
+   (run ./upload_replay.exe -noblank data/core-tor-tx.cap)
+   (run ./upload_replay.exe -nogso -clnogso data/core-tor-tx.cap)
+   (run ./upload_replay.exe -nogso -noblank data/core-tor-tx.cap))))

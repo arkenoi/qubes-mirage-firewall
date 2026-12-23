@@ -128,6 +128,31 @@ qvm-prefs --set mirage-firewall -- kernelopts '--ipv4=X.X.X.X --ipv4-gw=Y.Y.Y.Y'
 ```
 with `X.X.X.X` the IP address for mirage-firewall and `Y.Y.Y.Y` the IP address of your OpenBSD HVM.
 
+### Aggregated frames from client qubes (experimental)
+
+With `--client-gso=true` among the firewall's kernel options, client qubes may send TCP in frames of up to 64 KB, with the size of the segments each one stands for (GSO), instead of in frames of 1500 bytes.
+An upload then crosses the firewall in up to 45 times fewer frames.
+Linux clients make such frames by default once the firewall says it takes them (`feature-gso-tcpv4`).
+
+The rules and NAT decide about such a frame once.
+It then goes on in one piece to a netvm that takes it so, as a Linux `sys-net` does, or qubes-mirage-net started with its own `--client-gso=true`, and to another client qube that takes it.
+For any other, it is cut into segments of the size its sender chose.
+It takes at most 512 KB more memory, for what waits to be sent to the netvm.
+
+It is off by default, and has not run on Xen yet. To try it, once the firewall works without it:
+
+```
+qvm-prefs --set mirage-firewall -- kernelopts '--client-gso=true'
+```
+
+Restart the firewall; a client finds out what it may send when its network device connects.
+
+- In a Linux client, `ethtool -k eth0` should show `tcp-segmentation-offload: on`.
+- During an upload, the `[net]` line the firewall logs once a minute should show an average frame well over 1514 bytes for `client-rx`, and for `uplink-tx` too if the netvm takes such frames.
+- A malformed frame is dropped, and the log says so now and then (`refused ... aggregated frame(s)`, `dropped an aggregated frame from ...`). There should be none.
+
+If uploads stall with it and not without it, turn it off, and please report it with the firewall's log.
+
 ### Components
 
 This diagram show the main components (each box corresponds to a source `.ml` file with the same name):
