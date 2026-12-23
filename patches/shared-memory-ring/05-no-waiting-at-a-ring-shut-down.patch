@@ -1,0 +1,61 @@
+diff --git a/lwt/lwt_ring.ml b/lwt/lwt_ring.ml
+index ea2e754..0a52540 100644
+--- a/lwt/lwt_ring.ml
++++ b/lwt/lwt_ring.ml
+@@ -29,15 +29,17 @@ module Front = struct
+     waiters: unit Lwt.u Lwt_dllist.t;
+     string_of_id: 'b -> string;
+     mutable unknown_ids: int; (* responses with no waker, see [poll] *)
++    mutable shut: bool; (* see [shutdown] *)
+   }
+ 
+   let init string_of_id ring =
+     let wakers = Hashtbl.create 7 in
+     let waiters = Lwt_dllist.create () in
+-    { ring; wakers; waiters; string_of_id; unknown_ids = 0 }
++    { ring; wakers; waiters; string_of_id; unknown_ids = 0; shut = false }
+ 
+   let rec get_free_slot t =
+-    if Ring.Rpc.Front.get_free_requests t.ring > 0 then
++    if t.shut then fail Shutdown
++    else if Ring.Rpc.Front.get_free_requests t.ring > 0 then
+       return (Ring.Rpc.Front.next_req_id t.ring)
+     else begin
+       let th, u = Lwt.task () in
+@@ -48,7 +50,8 @@ module Front = struct
+     end 
+ 
+   let rec wait_for_free t n =
+-    if Ring.Rpc.Front.get_free_requests t.ring >= n then
++    if t.shut then fail Shutdown
++    else if Ring.Rpc.Front.get_free_requests t.ring >= n then
+       return ()
+     else begin
+       assert (n <= Ring.Rpc.Front.nr_ents t.ring);
+@@ -123,8 +126,11 @@ module Front = struct
+     return ()
+ 
+   let shutdown t =
+-    (* PATCH (qubes-mirage-firewall): each waker once, so that a ring can be
++    (* PATCH (qubes-mirage-firewall): from here on nobody can wait at the
++       ring: who was waiting for something else, a page for one, and comes to
++       it only now would never be told. Each waker once, so that a ring can be
+        shut down again, and none left for a response that comes late *)
++    t.shut <- true;
+     let wakers = Hashtbl.fold (fun _id th ths -> th :: ths) t.wakers [] in
+     Hashtbl.reset t.wakers;
+     List.iter (fun th -> Lwt.wakeup_exn th Shutdown) wakers;
+diff --git a/lwt/lwt_ring.mli b/lwt/lwt_ring.mli
+index 548fb32..e1b2ff9 100644
+--- a/lwt/lwt_ring.mli
++++ b/lwt/lwt_ring.mli
+@@ -68,6 +68,9 @@ module Front : sig
+       function says [None] for it, and it is passed over. *)
+ 
+   val shutdown : ('a, 'b) t -> unit
++  (** Whoever waits for a response or for a free slot fails with [Shutdown].
++      PATCH (qubes-mirage-firewall): so does, at once, every [write] and
++      [wait_for_free] after that. *)
+ 
+   val wait_for_free : ('a, 'b) t -> int -> unit Lwt.t
+   (** [wait_for_free frontend n] waits until at least [n] slots are free.
