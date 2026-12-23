@@ -28,6 +28,9 @@
    The flag the receiver gets says no more than the sender did:
    data_validated only if the sender said so (or blank, which implies it),
    none after a completion, as Linux sends a packet it checksummed itself.
+   Not so for an aggregated frame to a client: the device flags every one
+   data_validated, since Windows' driver needs that to give the segments it
+   cuts their checksums (Netif.write_csum).
 
    A wrong full checksum is the one difference from the slow path, which
    parses without checking any checksum and marshals a fresh one, repairing

@@ -8,8 +8,9 @@ class type interface = object
   method my_mac : Macaddr.t
 
   (* [size] excludes the ethernet header, and must not exceed
-     [max_frame_size]. Above the MTU, the peer segments the frame, at the
-     sender's [gso_size] if given, else at what the link carries. *)
+     [max_frame_size]. Above the MTU, only for TCP, the peer segments the
+     frame, at the sender's [gso_size] if given, else at what the link
+     carries. *)
   method writev :
     ?size:int -> ?gso_size:int -> Ethernet.Packet.proto -> (Cstruct.t -> int) -> unit Lwt.t
 

@@ -154,6 +154,67 @@ let options d =
   let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
   (14 + ihl + 20, thl - 20)
 
+(* ---- UDP, ICMP and IP fragments ---- *)
+
+(* the UDP checksum is right, or left out *)
+let udp_ok d =
+  let t = 14 + ip_header d and len = be16 d 16 - ip_header d in
+  be16 d (t + 6) = 0 || sum16 ~init:(sum16 d 26 8 + 17 + len) d t len = 0xffff
+
+(* A UDP datagram and an ICMP echo message, as the payload of an IP packet *)
+let udp ~src ~dst ~sport ~dport data =
+  let len = 8 + String.length data in
+  let b = Bytes.make len '\000' in
+  set16 b 0 sport; set16 b 2 dport; set16 b 4 len;
+  Bytes.blit_string data 0 b 8 (String.length data);
+  let pseudo = sum16 (Ipaddr.V4.to_octets src ^ Ipaddr.V4.to_octets dst) 0 8 + 17 + len in
+  let s = lnot (sum16 ~init:pseudo (Bytes.to_string b) 0 len) land 0xffff in
+  set16 b 6 (if s = 0 then 0xffff else s);
+  Bytes.to_string b
+
+let echo ~typ ~id ~seq data =
+  let b = Bytes.make (8 + String.length data) '\000' in
+  Bytes.set_uint8 b 0 typ; set16 b 4 id; set16 b 6 seq;
+  Bytes.blit_string data 0 b 8 (String.length data);
+  set16 b 2 (lnot (sum16 (Bytes.to_string b) 0 (Bytes.length b)) land 0xffff);
+  Bytes.to_string b
+
+(* The frames of an IP packet on a link of [link] bytes, cut as Linux's
+   ip_fragment does it: all but the last of a multiple of 8 bytes *)
+let ipv4_frames ?(link = 1500) ?(ttl = 64) ?(df = false) ?(id = 1) ?(ip_options = "") ~macs:(dst_mac, src_mac) ~src ~dst ~proto
+    payload =
+  let ihl = 20 + String.length ip_options in
+  let rec go at =
+    let left = String.length payload - at in
+    let last = left <= link - ihl in
+    let n = if last then left else (link - ihl) land lnot 7 in
+    let b = Bytes.make (14 + ihl + n) '\000' in
+    let put o s = Bytes.blit_string s 0 b o (String.length s) in
+    put 0 (Macaddr.to_octets dst_mac); put 6 (Macaddr.to_octets src_mac);
+    set16 b 12 0x0800;
+    Bytes.set_uint8 b 14 (0x40 lor (ihl / 4));
+    set16 b 16 (ihl + n); set16 b 18 id;
+    set16 b 20 ((if df then 0x4000 else 0) lor (if last then 0 else 0x2000) lor (at / 8));
+    Bytes.set_uint8 b 22 ttl; Bytes.set_uint8 b 23 proto;
+    put 26 (Ipaddr.V4.to_octets src); put 30 (Ipaddr.V4.to_octets dst); put 34 ip_options;
+    put (14 + ihl) (String.sub payload at n);
+    set16 b 24 (lnot (sum16 (Bytes.to_string b) 14 ihl) land 0xffff);
+    Bytes.to_string b :: (if last then [] else go (at + n)) in
+  go 0
+
+(* The payload of the IP packet that [frames] are, in any order: None if
+   there is a hole or an overlap in it, or no end *)
+let reassembled frames =
+  let at d = (be16 d 20 land 0x1fff) * 8 and len d = be16 d 16 - ip_header d in
+  let rec go next = function
+    | d :: rest when at d = next ->
+        let p = String.sub d (14 + ip_header d) (len d) in
+        if be16 d 20 land 0x2000 <> 0 then Option.map (fun l -> p :: l) (go (next + len d) rest)
+        else if rest = [] then Some [ p ]
+        else None
+    | _ -> None in
+  Option.map (String.concat "") (go 0 (List.sort (fun a b -> compare (at a) (at b)) frames))
+
 (* where a SACK option of two or more blocks starts, if [d] has one *)
 let sack_blocks d =
   let o, n = options d in

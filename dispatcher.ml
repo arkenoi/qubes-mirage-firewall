@@ -273,12 +273,20 @@ let goes_whole (iface : #interface) ~largest ~gso_size len =
   && len <= largest - Ethernet.Packet.sizeof_ethernet
   && gso_size >= Netif.min_gso_size
 
-(* A packet with don't-fragment set that the link cannot carry whole: an
-   aggregated TCP packet from the netvm, for a client that does not take
-   GSO frames, is cut into segments the link carries (Segment.tcp);
-   anything else is dropped, as it always was, but no longer with a
-   header-only frame sent in its place (into_cstruct refused it, and the
-   fill returned 0).
+(* A packet that the link cannot carry whole. Only a TCP packet goes whole all
+   the same, to a peer that takes GSO frames: the frame's descriptor tells it
+   how to cut the packet. For another peer, one that the netvm aggregated is
+   cut into segments the link carries (Segment.tcp), don't-fragment or not:
+   in fragments one of 64 KB would be lost on a client that stores 16 of a
+   packet, as MirageOS' stack does.
+
+   There is no descriptor for a UDP or ICMP packet, and Windows' driver drops
+   a frame longer than the link without one (Linux's takes it), so such a
+   packet, put together from the fragments it came in
+   (Nat_packet.of_ipv4_packet), leaves in fragments again. With
+   don't-fragment set it is dropped, as it always was, but no longer with a
+   header-only frame sent in its place (into_cstruct refused it, and the fill
+   returned 0).
 
    [gso_size] is 0, or a client's aggregated packet's segment size (see
    client_handle_aggregated). Such a packet goes whole to a client that takes
@@ -287,8 +295,14 @@ let goes_whole (iface : #interface) ~largest ~gso_size len =
    may take it whole: that is send_aggregated's to do, once the NAT table
    knows the flow. *)
 let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
-  let max_payload = iface#max_frame_size - Ethernet.Packet.sizeof_ethernet in
-  let (`IPv4 (ip, _)) = packet in
+  let (`IPv4 (ip, transport)) = packet in
+  let max_payload =
+    let largest = iface#max_frame_size - Ethernet.Packet.sizeof_ethernet in
+    match transport with
+    | `TCP _ -> largest
+    | `UDP _ | `ICMP _ -> min largest iface#mtu
+  in
+  let too_long = Nat_packet.length packet > max_payload in
   let gso_size =
     if gso_size > 0 then
       Segment.mss ~gso_size ~mtu:iface#mtu ~headers:(Segment.header_length packet)
@@ -298,10 +312,10 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
     gso_size > 0
     && not (goes_whole iface ~largest:iface#max_frame_size ~gso_size (Nat_packet.length packet))
   then Segment.iter_s packet ~mss:gso_size (fun p -> transmit_ipv4 ~gso_size:0 p iface)
-  else if ip.Ipv4_packet.off land 0x4000 <> 0 && Nat_packet.length packet > max_payload then
-    match Segment.tcp packet ~max_len:max_payload with
+  else
+    match if too_long then Segment.tcp packet ~max_len:max_payload else None with
     | Some segments -> Lwt_list.iter_s (fun p -> transmit_ipv4 ~gso_size:0 p iface) segments
-    | None ->
+    | None when too_long && ip.Ipv4_packet.off land 0x4000 <> 0 ->
         limited_log oversize_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
             Log.warn (fun f ->
                 f "dropped a %d-byte packet with don't-fragment set for %a, whose link \
@@ -309,17 +323,14 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
                   (Nat_packet.length packet) Ipaddr.V4.pp iface#other_ip max_payload
                   suppressed));
         Lwt.return_unit
-  else
+    | None ->
   Lwt.catch
     (fun () ->
       let fragments = ref [] in
-      (* Ask for the whole packet, capped at what the link carries in one
-         frame: below the cap it goes over whole, above it the buffer is short
-         and into_cstruct fragments (don't-fragment is handled above). *)
-      let size =
-        if max_payload <= iface#mtu then max_payload
-        else min (Nat_packet.length packet) max_payload
-      in
+      (* Ask for the whole packet, capped at what may go in one frame: below
+         the cap it goes over whole, above it the buffer is short and
+         into_cstruct fragments (don't-fragment is handled above). *)
+      let size = min (Nat_packet.length packet) max_payload in
       let fill b =
         match Nat_packet.into_cstruct packet b with
         | Error e ->

@@ -106,9 +106,16 @@
   again. Linux's netfront takes such a frame either way.
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
   cut into segments for it; it was dropped with a warning for each one, and a header-only
-  frame went to the client in its place. Other packets too big for don't-fragment are still
-  dropped, with the warning limited to one a minute. An MTU a client sets outside 576..65535
-  is taken as 1500, and nothing is cut for a link below 576 bytes.
+  frame went to the client in its place. One without don't-fragment left in IP fragments, up
+  to 45 of them, where a client on MirageOS' stack stores 16; it is cut into segments too.
+  Other packets too big for don't-fragment are still dropped, with the warning limited to one
+  a minute. An MTU a client sets outside 576..65535 is taken as 1500, and nothing is cut for a
+  link below 576 bytes.
+* UDP and ICMP packets longer than a client's link leave in IP fragments again. They went whole
+  to a client that takes GSO frames, which Linux's netfront accepts and Windows' driver drops: a
+  UDP datagram or a ping with more than 1,476 bytes of data never reached a Windows client. And
+  the first fragment carries a multiple of 8 bytes, whatever the link's MTU and the IP options
+  (patches/mirage-nat/01): with a remainder in it no one could put the packet together.
 * test/unit/gro_replay.ml: the receive slots a mirage netvm (qubes-mirage-net's software GRO
   and netback) writes, recorded in test/unit/data/corenet-gro.cap, written into the uplink's
   real netfront slot for slot and followed through the fast and slow paths and the netback to
@@ -132,11 +139,14 @@
   shared with a netvm that has left. In this test and the ones before and after it, what is on
   a ring when the firewall sends an event also has to end where a frame does.
 * test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
-  receiver.c, transcribed in test/unit/windows_rx.ml), with five settings of its adapter and
-  with and without the features its frontend announces. A download from a Linux netvm, in
-  single segments and in frames of up to 64 KB, by the fast path and by the slow one, whatever
-  the netvm says of the checksums, and with --client-gso another client's aggregated frames:
-  every byte has to come through the driver.
+  receiver.c, transcribed in test/unit/windows_rx.ml), with six settings of its adapter, with
+  links of other lengths, and with and without the features its frontend announces. Downloads
+  from a Linux netvm, in single segments and in frames of up to 64 KB, by the fast path and by
+  the slow one, whatever the netvm says of the checksums, with small segments, without
+  don't-fragment, and also when the client is slow to post its requests or Xen refuses the
+  copy of a page; with --client-gso another client's aggregated frames; and UDP datagrams and
+  pings of up to 20,000 bytes, both ways: every byte has to come through the driver. Once its
+  neighbours have left, the firewall may have nothing granted to them any more.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
