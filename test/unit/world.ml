@@ -165,6 +165,41 @@ let rec turn w =
   run_until_idle ();
   if slots <> [||] || taken () <> before then turn w
 
+(* What the firewall has pushed on a ring when it sends an event has to end
+   where a frame ends. Its peer runs on another CPU and reads the ring at any
+   time: Linux's netback disables the device for a frame without its end, and
+   Linux's and Windows' frontends throw away what there is of it and take the
+   rest for another one. *)
+let looks = ref 0
+
+let look w =
+  let half ring ~size ~flags_at cons prod =
+    let rec go i ~extra ~more =
+      if i = prod then extra || more
+      else
+        let at = 64 + (size * (i land 255)) in
+        if extra then go (i + 1) ~extra:(Cstruct.get_uint8 ring (at + 1) land 1 <> 0) ~more
+        else
+          let flags = Cstruct.LE.get_uint16 ring (at + flags_at) in
+          go (i + 1) ~extra:(flags land Linux_netfront.extra_info <> 0) ~more:(flags land Linux_netfront.more_data <> 0) in
+    if cons <> prod then incr looks;
+    go cons ~extra:false ~more:false in
+  let word ring at = Int32.to_int (Cstruct.LE.get_uint32 ring at) in
+  if half w.nv.ring ~size:12 ~flags_at:6 w.nv.taken (word w.nv.ring 0) then bad "half a frame pushed to the netvm";
+  List.iter (fun { p; _ } ->
+      Option.iter (fun page ->
+          let ring = Io_page.to_cstruct page in
+          if half ring ~size:8 ~flags_at:4 p.Linux_netfront.rx_cons (word ring 8) then bad "half a frame pushed to a client")
+        (Xen_os.Xen.granted p.Linux_netfront.rx_gref)) [ w.a; w.b ]
+
+let deliver = !Xen_os.Eventchn.deliver
+
+(* at each event of the firewall's, in the world made last *)
+let look_at_events w =
+  Xen_os.Eventchn.deliver := (fun q ->
+      if !Xen_os.Stats.current = dom_fw then look w;
+      deliver q)
+
 (* a neighbour asks for the firewall's address *)
 let arp_request () =
   let b = Bytes.make 42 '\000' in
@@ -187,6 +222,7 @@ let make_world ~gso ~blank ~b_gso ?(b_blank = false) ~client_gso () =
   let a = client_arrives router ~dom:dom_a ~ip:a_ip ~mac:mac_a ~gso:true [ "action=drop proto=tcp dstports=25-25"; "action=accept" ] in
   let b = client_arrives router ~dom:dom_b ~ip:b_ip ~mac:mac_b ~gso:b_gso ~blank:b_blank [ "action=accept" ] in
   let w = { config; router; nv; a; b; read = []; answering = true; unanswered = [||] } in
+  look_at_events w;
   turn w;
   w
 
