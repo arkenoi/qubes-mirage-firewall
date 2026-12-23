@@ -427,5 +427,16 @@ let () =
             nothing_shared ();
             verdict "%s" what
           end) cases) [ false; true ];
+  (* An uplink has a timer, ARP's of 1.5 s, which ends at its next turn once
+     the uplink is taken down. A client that has left has one as well, after
+     which its keys are looked for once more: they are gone by then. *)
+  Xen_os.Xs.reset ();
+  Unix.sleepf 1.6;
+  set_dom dom_fw;
+  Lwt_engine.iter false;
+  Domains.run_until_idle ();
+  let n = Lwt_engine.timer_count () in
+  if n > 0 then bad "%d of them go on" n;
+  verdict "no uplink that is gone leaves a timer behind";
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   if !failures > 0 then exit 1
