@@ -1,0 +1,76 @@
+diff --git a/lwt/lwt_ring.ml b/lwt/lwt_ring.ml
+index 0be339c..ea2e754 100644
+--- a/lwt/lwt_ring.ml
++++ b/lwt/lwt_ring.ml
+@@ -59,9 +59,7 @@ module Front = struct
+       wait_for_free t n
+     end
+ 
+-  let poll t respfn =
+-    Ring.Rpc.Front.ack_responses t.ring (fun slot ->
+-        let id, resp = respfn slot in
++  let answered t (id, resp) =
+         try
+           let u = Hashtbl.find t.wakers id in
+           Hashtbl.remove t.wakers id;
+@@ -78,12 +76,25 @@ module Front = struct
+           if power_of_ten n then
+             Log.warn (fun f -> f "a response for id %s, which no request is waiting for (%d such responses on this ring so far)"
+               (t.string_of_id id) n)
+-      );
++
++  let wake_waiter t =
+     (* Check for any sleepers waiting for free space *)
+     match Lwt_dllist.take_opt_l t.waiters with
+     |None -> ()
+     |Some u -> Lwt.wakeup u ()
+ 
++  let poll t respfn =
++    Ring.Rpc.Front.ack_responses t.ring (fun slot -> answered t (respfn slot));
++    wake_waiter t
++
++  (* PATCH (qubes-mirage-firewall): see the .mli. *)
++  let poll_filtered t respfn =
++    Ring.Rpc.Front.ack_responses t.ring (fun slot ->
++        match respfn slot with
++        | None -> ()
++        | Some response -> answered t response);
++    wake_waiter t
++
+   let write t reqfn =
+     get_free_slot t
+     >>= fun slot_id ->
+@@ -112,9 +123,11 @@ module Front = struct
+     return ()
+ 
+   let shutdown t =
+-    Hashtbl.iter (fun _id th ->
+-        Lwt.wakeup_exn th Shutdown
+-      ) t.wakers;
++    (* PATCH (qubes-mirage-firewall): each waker once, so that a ring can be
++       shut down again, and none left for a response that comes late *)
++    let wakers = Hashtbl.fold (fun _id th ths -> th :: ths) t.wakers [] in
++    Hashtbl.reset t.wakers;
++    List.iter (fun th -> Lwt.wakeup_exn th Shutdown) wakers;
+     (* Check for any sleepers waiting for free space *)
+     let rec loop () =
+       match Lwt_dllist.take_opt_l t.waiters with
+diff --git a/lwt/lwt_ring.mli b/lwt/lwt_ring.mli
+index b5df699..548fb32 100644
+--- a/lwt/lwt_ring.mli
++++ b/lwt/lwt_ring.mli
+@@ -59,6 +59,14 @@ module Front : sig
+       triggered via some external event such as an event channel
+       signal. *)
+ 
++  val poll_filtered : ('a,'b) t -> (buf -> ('b * 'a) option) -> unit
++  (** PATCH (qubes-mirage-firewall): [poll] for a ring some of whose slots
++      are written without [write], as part of the request before them (a
++      netif GSO descriptor). The other end answers such a slot as well, but
++      no request waits for the answer and its id says nothing (Linux's
++      netback writes only a status, over whatever bytes the slot had): the
++      function says [None] for it, and it is passed over. *)
++
+   val shutdown : ('a, 'b) t -> unit
+ 
+   val wait_for_free : ('a, 'b) t -> int -> unit Lwt.t

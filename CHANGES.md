@@ -60,6 +60,14 @@
   takes (19 requests a frame, no piece past its page, a TCP over IPv4 descriptor with a
   segment size), dropping a frame that is not so and answering its every slot, where Linux
   disables the device for some of them (patch 18).
+* The uplink's frontend can send such frames, up to 65,535 bytes, to a netvm that wrote
+  feature-gso-tcpv4 = 1, laid out as Linux's netfront lays them out, when it is asked to
+  (connect ~send_gso, write_gso; nothing does yet): from 128 pages of its own, waiting for
+  them and for its slots before the first is written. A frame the netvm answers with an error
+  is lost and counted. A frontend connected so also takes the netvm's answers while a callback
+  of its listen loop waits (what the firewall sends the netvm from there, an ARP reply say, had
+  to wait for answers that only the loop would have taken, once its transmit ring was full),
+  and disconnecting it releases whoever waits to send (patch 19, shared-memory-ring/04).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is

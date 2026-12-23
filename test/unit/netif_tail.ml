@@ -1,8 +1,8 @@
 
   (* Appended for the unit tests: build both ends of a vif in-process,
      without xenstore. *)
-  let test_front ?(peer_takes_csum_blank = false) ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 () =
-    create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 ~peer_takes_csum_blank >>= fun transport ->
+  let test_front ?(send_gso = false) ?(peer_takes_csum_blank = false) ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 () =
+    create_frontend ~send_gso ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 ~peer_takes_csum_blank >>= fun transport ->
     let get_rx_grants t n =
       let rec take acc n l = match n, l with
         | 0, rest -> (acc, rest)
