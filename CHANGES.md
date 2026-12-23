@@ -117,6 +117,8 @@
   frame that waited for something else when its uplink went, the pages of an aggregated frame
   or a free grant, came to the ring after that and waited there for good: the client could send
   nothing any more, and a page stayed shared with the netvm that had left.
+* An uplink that does not stop by itself, as after its netvm broke the ring protocol, is taken
+  down like any other when it is replaced: ARP's timer went on for good.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
@@ -161,9 +163,10 @@
 * test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and go
   away or are replaced while the firewall waits for them. After that every frame has to pass
   at once, both ways, with nothing sent after it to push it on, and no page may still be
-  shared with a netvm that has left. In this test and the ones before and after it, what is on
-  a ring when the firewall sends an event also has to end where a frame does, and the netvm
-  sends one only where the ring asks for it, as Linux's netback does.
+  shared with a netvm that has left, nor may a timer of its uplink go on. In this test and the
+  ones before and after it, what is on a ring when the firewall sends an event also has to end
+  where a frame does, and the netvm sends one only where the ring asks for it, as Linux's
+  netback does.
 * test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
   receiver.c, transcribed in test/unit/windows_rx.ml), with six settings of its adapter, with
   links of other lengths, and with and without the features its frontend announces. Downloads

@@ -943,6 +943,17 @@ let send_dns_client_query t ~src_port ~dst ~dst_port buf =
                 (Printexc.to_string ex));
           Lwt.return (Error (`Msg "DNS request not sent")))
 
+(* Takes an uplink down: whoever waits for the netvm's address goes on, ARP's
+   timer ends, and the pages the netvm has of ours are taken back. May be done
+   twice. *)
+let disconnect_uplink uplink =
+  uplink.let_go ();
+  U.disconnect uplink.udp >>= fun () ->
+  I.disconnect uplink.ip >>= fun () ->
+  Arp.disconnect uplink.arp >>= fun () ->
+  Eth.disconnect uplink.eth >>= fun () ->
+  Netif.disconnect uplink.net
+
 (** Wait for packet from our uplink (we must have an uplink here...). *)
 let rec uplink_listen get_ts dns_responses router =
   Lwt_condition.wait router.uplink_connected >>= fun () ->
@@ -1027,14 +1038,7 @@ let rec uplink_listen get_ts dns_responses router =
                 (* We can be cancelled if reconnect_uplink is achieved (via the Lwt_condition), so we need to disconnect and broadcast when it's done
                currently we delay 1s as Netif.disconnect is non-blocking... (need to fix upstream?) *)
                 Log.info (fun f -> f "disconnecting from our uplink");
-                uplink.let_go ();
-                U.disconnect uplink.udp >>= fun () ->
-                I.disconnect uplink.ip >>= fun () ->
-                (* mutable fragments : Fragments.Cache.t; *)
-                (* interface : interface; *)
-                Arp.disconnect uplink.arp >>= fun () ->
-                Eth.disconnect uplink.eth >>= fun () ->
-                Netif.disconnect uplink.net >>= fun () ->
+                disconnect_uplink uplink >>= fun () ->
                 Lwt_condition.broadcast router.uplink_disconnected ();
                 Lwt.return_unit
             | e -> Lwt.fail e)
@@ -1189,12 +1193,12 @@ let replace_uplink ~why qubesDB router old =
               ( Mirage_sleep.ns (Duration.of_sec 5) >>= fun () ->
                 Log.warn (fun f ->
                     f "the old uplink did not stop in 5 s; going on");
-                (* Netif.connect returns the device it has for an id, so
-                   drop the dead one, or the new netvm's device, often the
-                   same id, would get it back. Safe if done twice. *)
-                old.let_go ();
+                (* The loop that would do it ends with a ring the netvm has
+                   broken. Netif.connect returns the device it has for an id,
+                   so drop the dead one, or the new netvm's device, often the
+                   same id, would get it back. *)
                 Lwt.catch
-                  (fun () -> Netif.disconnect old.net)
+                  (fun () -> disconnect_uplink old)
                   (fun _ -> Lwt.return_unit) );
             ]
           >>= fun () ->
