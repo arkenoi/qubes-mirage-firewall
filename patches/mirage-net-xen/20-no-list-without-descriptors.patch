@@ -1,0 +1,61 @@
+diff --git a/lib/assemble.ml b/lib/assemble.ml
+index 002a7b3..17c33aa 100644
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -190,13 +190,19 @@ module Make_Reader(C : CHANNEL) = struct
+     { id = C.id msg; offset = C.offset msg; size = 0; gref = C.gref msg }
+ 
+   (* PATCH (qubes-mirage-firewall): the slots of the descriptors that came
+-     with a message, wherever in a packet it stands. *)
+-  let extra_ids_of_msg msg =
+-    List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) (C.extras msg)
+-
+-  let dropped msgs =
+-    Error { dropped_fragments = List.map fragment_of_msg msgs;
+-            dropped_extra_ids = List.concat_map extra_ids_of_msg msgs;
++     with a packet's messages, wherever in it they stand. Nothing is
++     allocated for a packet without one, as most are. *)
++  let rec extra_ids_of msg rest =
++    let ids = match C.extras msg with
++      | [] -> []
++      | extras -> List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) extras in
++    match rest with
++    | [] -> ids
++    | msg :: rest -> ids @ extra_ids_of msg rest
++
++  let dropped first_msg continuation_msgs =
++    Error { dropped_fragments = List.map fragment_of_msg (first_msg :: continuation_msgs);
++            dropped_extra_ids = extra_ids_of first_msg continuation_msgs;
+             why = "" }
+ 
+   let rec group_into_packets = function
+@@ -210,7 +216,7 @@ module Make_Reader(C : CHANNEL) = struct
+               (* Nothing left to resynchronise on: report what we hold and stop. *)
+               Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+                 C.name (1 + List.length frags));
+-              [ dropped (msg :: frags) ]
++              [ dropped msg frags ]
+         end else
+           make_packet msg [] :: group_into_packets rest
+ 
+@@ -234,9 +240,9 @@ module Make_Reader(C : CHANNEL) = struct
+         C.name
+         (List.length es + if Result.is_error declared_size then 1 else 0)
+         (List.length rest_sizes + 1));
+-      dropped (first_msg :: continuation_msgs)
++      dropped first_msg continuation_msgs
+     | Ok declared_size, (rest_sizes, []) ->
+-      let extra_ids = List.concat_map extra_ids_of_msg (first_msg :: continuation_msgs) in
++      let extra_ids = extra_ids_of first_msg continuation_msgs in
+       let total_size, first_fragment_size =
+         C.compute_sizes_read ~declared_size ~rest_sizes in
+       (* The TX subtraction goes negative if the peer announces sizes that do
+@@ -244,7 +250,7 @@ module Make_Reader(C : CHANNEL) = struct
+       if total_size < 0 || first_fragment_size < 0 then begin
+         Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+           C.name total_size first_fragment_size);
+-        dropped (first_msg :: continuation_msgs)
++        dropped first_msg continuation_msgs
+       end else
+         let first_fragment = {
+           id = C.id first_msg;
