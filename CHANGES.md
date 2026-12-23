@@ -98,8 +98,9 @@
   firewall's netback, rules, NAT, fast and slow paths and netfront to a netvm that reads its
   ring as Linux's xen-netback does, and to each other: every frame compared with what it is to
   become, cut or whole, byte for byte; the drops; each limit and one over it; a netvm that
-  stops, or goes away and is replaced. With -out it writes the uplink's transmit slots for
-  qubes-mirage-net's netback test; with -bench, the cost per MB of upload.
+  stops, or goes away and is replaced. With -out it writes a set of the uplink's transmit
+  slots for qubes-mirage-net's tests of its netback and of what its NIC sends; with -bench,
+  the cost per MB of upload.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every

@@ -31,8 +31,10 @@
      takes blank checksums in ordinary frames, or not with -noblank (Linux's
      does, qubes-mirage-net's and qubes-mirage-firewall's do not); client B
      takes GSO frames, or not with -clnogso. With -out the transmit slots
-     the netvm read are written to FILE, in the capture's format (for
-     qubes-mirage-net's test of its netback).
+     the netvm read are written to FILE, in the capture's format, for
+     qubes-mirage-net's tests of what it makes of them: a Linux client's
+     upload, qubes-mirage-tor's, a few frames with other segment sizes and
+     TCP options, and what is cut for a netvm that takes no GSO frames.
    upload_replay.exe -bench [-nogso] [-noblank] [-off] [-payload N] [-push N] [-mb N]
      the firewall's cost per MB of upload in frames with N bytes of payload,
      N of them a push, as pipeline.exe counts it; with -off --client-gso is
@@ -431,13 +433,15 @@ let sizes got =
   | l when List.length l > 6 -> Printf.sprintf "%d sizes from %d to %d" (List.length l) (List.hd l) (List.nth l (List.length l - 1))
   | l -> String.concat "," (List.map string_of_int l)
 
-(* What the netvm read in each case, for -out *)
-let record : (string * Nv.skb list) list ref = ref []
+(* What the netvm read, for -out *)
+let recorded : (string * Nv.skb list) list ref = ref []
+let record name l = if l <> [] then recorded := (name, l) :: !recorded
 
-(* The frames of one connection, in pushes, to the netvm *)
-let through w name fl ?kind pushes =
+(* The frames of one connection, in pushes, to the netvm; [out] picks those
+   of them that -out writes *)
+let through w name fl ?kind ?(out = fun _ -> []) pushes =
   List.iter (send w fl.from) pushes;
-  record := (name, List.rev w.read) :: !record;
+  record name (out (List.rev w.read));
   let l = List.concat pushes in
   let got = netvm_got w in
   compare_frames (List.concat_map (to_netvm ?kind ~nat:fl.nat) l) got;
@@ -456,13 +460,17 @@ let rec in_pushes most l =
 (* ---- the cases ---- *)
 
 (* As tcp_write_xmit fills a window: whole segments, 45 at most (a frame is
-   below 64 KB), then what is left with PSH, and a FIN *)
+   below 64 KB), then what is left with PSH, and a FIN. The sequence number
+   and the id wrap within a frame. *)
 let bulk w =
-  let fl = to_server w ~sport:33000 ~isn:0xffff_0000 ~id:0xff00 in
-  let l = List.map (fun k -> aggregate ~gso:1448 fl (k * 1448)) [ 1; 10; 2; 20; 40; 45; 45; 3; 45; 45; 45; 17; 45; 45 ] in
+  let whole fl = List.map (fun k -> aggregate ~gso:1448 fl (k * 1448)) in
+  let fl = to_server w ~sport:33000 ~isn:0xffff_0000 ~id:0xffd0 in
+  let l = whole fl [ 1; 10; 2; 20; 45; 3 ] in
   let tail = aggregate ~gso:1448 ~flags:0x18 fl ((9 * 1448) + 333) in
   let fin = aggregate ~gso:1448 ~flags:0x19 fl 777 in
-  through w "a Linux client's upload" fl (in_pushes 4 (l @ [ tail; fin ]))
+  through w "a Linux client's upload" fl ~out:Fun.id (in_pushes 4 (l @ [ tail; fin ]));
+  let fl = to_server w ~sport:33001 ~id:0xff00 in
+  through w "a Linux client's upload in its longest frames" fl (in_pushes 4 (whole fl [ 45; 45; 45; 17; 45; 40; 45; 45; 45 ]))
 
 (* Any length, segment size, options, TTL and TOS; PSH, CWR and ECE or not,
    an urgent pointer that means nothing, DF or not; a wrapping id *)
@@ -477,7 +485,8 @@ let every_size w =
           let maybe p bit = if int p = 0 then bit else 0 in
           aggregate ~gso ~flags:(0x10 lor maybe 3 8 lor maybe 5 0x40 lor maybe 5 0x80) ~ttl:(2 + int 253) ~tos:(maybe 2 (int 256))
             ~df:(int 4 > 0) ~urgent:(maybe 5 (int 0x10000)) fl n) in
-      through w (Printf.sprintf "any length and segment size, %d bytes of TCP options" (String.length fl.options)) fl (in_pushes 6 l)) flows
+      let few l = List.filteri (fun i _ -> i < 2) (List.filter (fun (s : Nv.skb) -> s.gso_size > 0) l) in
+      through w (Printf.sprintf "any length and segment size, %d bytes of TCP options" (String.length fl.options)) fl ~out:few (in_pushes 6 l)) flows
 
 (* What the fast path leaves to the slow one: cut for the netvm even if it
    takes GSO frames *)
@@ -704,6 +713,7 @@ let replaced w ~base =
   w.nv <- netvm_arrives ~dom:dom_nv2 w.config w.router;
   turn w;
   through w (Printf.sprintf "the next netvm, which %s" (if !arg_nogso then "takes no GSO frames" else "takes GSO frames")) next
+    ~out:(fun l -> if !arg_nogso then l else [])
     (List.map (fun n -> [ aggregate ~gso:1448 next n ]) [ 65160; 1448; 30000 ])
 
 (* Two clients at once, a push of each in turn *)
@@ -757,7 +767,7 @@ let core_tor w (c : Wire.case) =
               | None -> bad "a frame before its SYN"
           end) push_) c.batches;
   let l = List.map sent (List.concat c.batches) in
-  record := (c.name, List.rev w.read) :: !record;
+  record c.name (List.rev w.read);
   let got = netvm_got w in
   compare_frames (List.rev !want) got;
   (* the payload of each connection *)
@@ -832,8 +842,7 @@ let option_off () =
   netvm_leaves w;
   settled w w.a;
   if grants () <> base + idle_uplink then bad "%d pages with the netvm that left" (grants () - base - idle_uplink);
-  verdict "its uplink taken down";
-  record := []
+  verdict "its uplink taken down"
 
 let () =
   Arg.parse (Arg.align speclist) (fun a -> anon := !anon @ [ a ]) "upload_replay.exe [options] CAPTURE";
@@ -863,9 +872,9 @@ let () =
   let n = grants () - base - idle_uplink in
   if n > 256 then bad "more than 256";
   verdict "%d pages granted to the netvm for sending, 256 for receiving and two rings" n;
+  replaced w ~base;
   if !arg_out <> "" then
     write_capture ~format:tx_format !arg_out
-      (List.rev_map (fun (name, l) -> { name; batches = List.map (fun (s : Nv.skb) -> [ { slots = s.slots } ]) l }) !record);
-  replaced w ~base;
+      (List.rev_map (fun (name, l) -> { name; batches = List.map (fun (s : Nv.skb) -> [ { slots = s.slots } ]) l }) !recorded);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   exit (if !failures = 0 then 0 else 1)
