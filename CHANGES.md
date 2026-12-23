@@ -119,6 +119,10 @@
   nothing any more, and a page stayed shared with the netvm that had left.
 * An uplink that does not stop by itself, as after its netvm broke the ring protocol, is taken
   down like any other when it is replaced: ARP's timer went on for good.
+* After a restart of the netvm the firewall waits until the new one has written what it can do.
+  It could connect just before that and take it for a netvm that can do nothing: with
+  --client-gso no aggregated frames went to that netvm any more, and the firewall computed the
+  checksums that were left to the netvm.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

@@ -318,8 +318,18 @@ module Xs = struct
       (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
     | Some x -> Lwt.return x
     | None -> Lwt_condition.wait !changed >>= fun () -> wait () f
+  (* the names of the nodes under [path] *)
+  let directory () path =
+    let under = path ^ "/" in
+    let name key _ l =
+      if String.starts_with ~prefix:under key then
+        let n = String.length under in
+        List.hd (String.split_on_char '/' (String.sub key n (String.length key - n))) :: l
+      else l in
+    match List.sort_uniq compare (Hashtbl.fold name store []) with
+    | [] -> Lwt.fail (Xs_protocol.Enoent path)
+    | l -> Lwt.return l
   let no () = Lwt.fail_with "not simulated"
-  let directory () _ = no ()
   let suspend () = no ()
   let resume () = no ()
   let mkdir () _ = no ()

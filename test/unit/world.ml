@@ -82,21 +82,30 @@ let xs_read path = Linux_netfront.now (Xen_os.Xs.read () path)
 
 let client_back dom = Printf.sprintf "backend/vif/%d/0" dom
 
-(* Domain [dom] is our netvm from now on: dom0's keys and its backend's,
-   and what replace_uplink and the unikernel's main do about it. It takes GSO
-   frames with [gso], and blank checksums in ordinary frames with [blank]. *)
+(* Domain [dom] is our netvm from now on, in the order in which Xen and Linux
+   do it: dom0 makes the device, the netvm's backend writes what it can do and
+   only then waits for the frontend (state 2), and is connected once that is
+   (4). With what replace_uplink and the unikernel's main do about it. It takes
+   GSO frames with [gso], and blank checksums in ordinary frames with [blank]. *)
 let netvm_arrives ~gso ~blank ~dom config (router : Dispatcher.t) =
   let back = Printf.sprintf "/local/domain/%d/backend/vif/%d/0" dom dom_fw in
-  xs_write back
-    ([ ("feature-rx-copy", "1"); ("feature-sg", "1"); ("state", "4") ]
-     @ (if gso then [ ("feature-gso-tcpv4", "1") ] else [])
-     @ if blank then [ ("feature-ipv6-csum-offload", "1") ] else []);
-  xs_write "device/vif/0" [ ("backend", back); ("backend-id", string_of_int dom); ("mac", Macaddr.to_string mac_fu) ];
+  let writes dir l = set_dom dom_fw; xs_write dir l; run_until_idle () in
   xs_write_key "domid" (string_of_int dom_fw);
   set_dom dom_fw;
-  let connecting = Dispatcher.connect ~client_gso:router.client_gso config in
-  run_until_idle ();
-  Linux_netfront.now (Dispatcher.update router ~config ~uplink:(Some (Linux_netfront.now connecting)));
+  let connecting =
+    Lwt.bind (Dispatcher.wait_fresh_vif ()) (fun (devid, _) ->
+        Dispatcher.connect ~client_gso:router.client_gso ~devid config) in
+  writes back [ ("state", "1") ];
+  writes "device/vif/0" [ ("backend-id", string_of_int dom); ("mac", Macaddr.to_string mac_fu); ("backend", back) ];
+  writes back
+    ([ ("feature-rx-copy", "1"); ("feature-sg", "1") ]
+     @ (if gso then [ ("feature-gso-tcpv4", "1") ] else [])
+     @ if blank then [ ("feature-ipv6-csum-offload", "1") ] else []);
+  writes back [ ("state", "2") ];
+  writes back [ ("state", "4") ];
+  let uplink = Linux_netfront.now connecting in
+  if N.peer_takes_csum_blank uplink.net <> blank then bad "the uplink came up without knowing what its netvm can do";
+  Linux_netfront.now (Dispatcher.update router ~config ~uplink:(Some uplink));
   let key k = xs_read ("device/vif/0/" ^ k) in
   let nv = Nv.attach ~dom ~front_dom:dom_fw
       ((Int32.of_string (key "tx-ring-ref"), Int32.of_string (key "rx-ring-ref")), key "event-channel") in
