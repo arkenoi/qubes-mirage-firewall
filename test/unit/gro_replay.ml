@@ -140,7 +140,7 @@ let () =
   let interface = new Dispatcher.netvm_iface eth_fu fu (Lwt.return mac_nvb) ~my_ip:fw_ip ~other_ip:netvm_ip in
   let uplink = { Dispatcher.net = fu; eth = eth_fu; arp = Obj.magic (); interface;
                  fragments = Fragments.Cache.empty (256 * 1024); ip = Obj.magic (); udp = Obj.magic ();
-                 vif = "device/vif/0"; backend = ""; since = 0L } in
+                 vif = "device/vif/0"; backend = ""; since = 0L; let_go = ignore } in
   let router = Dispatcher.create ~client_gso:!arg_client_gso ~config ~clients ~nat ~uplink:(Some uplink) in
   let dns_client _ = Lwt.return (Error (`Msg "no dns")) in
   let dns_responses = Lwt_mvar.create_empty () in

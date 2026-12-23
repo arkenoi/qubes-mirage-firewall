@@ -187,6 +187,7 @@ type uplink = {
   vif : string; (* our network device in xenstore, e.g. device/vif/0 *)
   backend : string; (* its backend's xenstore path, in the netvm; "" unknown *)
   since : int64; (* Mirage_mtime.elapsed_ns when it was connected *)
+  let_go : unit -> unit; (* of who waits for the netvm's address to send to it *)
 }
 
 type t = {
@@ -1019,6 +1020,7 @@ let rec uplink_listen get_ts dns_responses router =
                 (* We can be cancelled if reconnect_uplink is achieved (via the Lwt_condition), so we need to disconnect and broadcast when it's done
                currently we delay 1s as Netif.disconnect is non-blocking... (need to fix upstream?) *)
                 Log.info (fun f -> f "disconnecting from our uplink");
+                uplink.let_go ();
                 U.disconnect uplink.udp >>= fun () ->
                 I.disconnect uplink.ip >>= fun () ->
                 (* mutable fragments : Fragments.Cache.t; *)
@@ -1068,6 +1070,14 @@ let connect ~client_gso ?(devid = 0) config =
         Lwt.return (Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff")
     | Ok mac -> Lwt.return mac
   in
+  (* Arp.disconnect leaves a query without an answer for ever, and a client's
+     listen loop may be waiting for this one *)
+  let gone, leave = Lwt.wait () in
+  let let_go () =
+    if Lwt.is_sleeping gone then
+      Lwt.wakeup_later_exn leave (Failure "our uplink is gone")
+  in
+  let netvm_mac = Lwt.choose [ netvm_mac; gone ] in
   let interface =
     new netvm_iface eth net netvm_mac ~my_ip ~other_ip:config.Dao.netvm_ip
   in
@@ -1076,7 +1086,7 @@ let connect ~client_gso ?(devid = 0) config =
   Log.info (fun f -> f "uplink connected on %s (backend %s)" vif backend);
   let since = Mirage_mtime.elapsed_ns () in
   Lwt.return
-    { net; eth; arp; interface; fragments; ip; udp; vif; backend; since }
+    { net; eth; arp; interface; fragments; ip; udp; vif; backend; since; let_go }
 
 (* Resolves, with the reason, once the netvm behind [uplink] is gone or
    replaced. mirage-net-xen's netfront never notices its backend going, and
@@ -1175,6 +1185,7 @@ let replace_uplink ~why qubesDB router old =
                 (* Netif.connect returns the device it has for an id, so
                    drop the dead one, or the new netvm's device, often the
                    same id, would get it back. Safe if done twice. *)
+                old.let_go ();
                 Lwt.catch
                   (fun () -> Netif.disconnect old.net)
                   (fun _ -> Lwt.return_unit) );
