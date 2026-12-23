@@ -110,9 +110,13 @@
   anything either. Now only the reply waits, one for each client.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
-* A netvm that breaks the ring protocol has its device closed as well, and a client whose frame
-  waited for room there goes on at once, not only with the next netvm (patches 07 and 28). An
+* A netvm that breaks the ring protocol has its device closed, as before, but a client whose
+  frame waited for room there goes on at once, not only with the next netvm (patch 28). An
   answer with a status there is not counts as that; it ended the firewall.
+* Nobody comes to wait any more at a ring that was shut down (shared-memory-ring/05). A client's
+  frame that waited for something else when its uplink went, the pages of an aggregated frame
+  or a free grant, came to the ring after that and waited there for good: the client could send
+  nothing any more, and a page stayed shared with the netvm that had left.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

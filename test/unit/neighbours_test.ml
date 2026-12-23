@@ -273,25 +273,68 @@ let unknown w =
 (* The netvm breaks the rings' protocol, while a frame of client A's waits for
    room in the uplink's: it has answered more than there was, or with a status
    there is not. That closes the uplink, and what waited for it is lost, but
-   client A goes on: with client B at once, and with the next netvm. *)
-let breaks how w =
+   client A goes on: with client B at once, and with the next netvm. With
+   [pages] it is an aggregated frame that waits, for the pages of those before
+   it, which it gets when the uplink is closed already; the ring is full too,
+   and a frame of client B's waits behind that one. *)
+let breaks ?(pages = false) how w =
   let fl = to_server w ~sport:37300 and fl_b = to_server w ~sport:37301 ~from:(fun w -> w.b) in
-  let to_b = flow w.a b_ip ~sport:7000 ~dport:80 in
+  let to_b = flow w.a b_ip ~sport:7000 ~dport:80 and to_a = flow w.b a_ip ~sport:7001 ~dport:80 in
   w.answering <- false;
-  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  let n =
+    if not pages then fill w fl (fun () -> one_slot (data fl 1448))
+    else begin
+      let large k = List.init k (fun _ -> paged ~gso:1448 (data ~segs:45 fl 65160)) in
+      send w w.a (large 8);
+      send w w.b (List.init 120 (fun _ -> one_slot (data fl_b 1448)));
+      if Array.length w.unanswered <> 256 then bad "%d of the uplink's 256 slots are in use" (Array.length w.unanswered);
+      send w w.a (large 1);
+      send w w.b [ one_slot (data fl_b 1448) ];
+      130
+    end in
   (match how with
    | `Index -> Cstruct.LE.set_uint32 w.nv.ring 8 (Int32.of_int (w.nv.answered + 1000)); Nv.event w.nv
    | `Status -> Nv.answer w.nv [ (0, 2) ]);
   turn w;
-  w.b.p.got <- [];
-  send w w.a (List.init 5 (fun _ -> one_slot (data to_b 100)));
-  let k = List.length w.b.p.got in
-  if k <> 5 then bad "5 frames for another client after that: %d arrive" k;
+  List.iter (fun (from, to_, fl) ->
+      to_.p.got <- [];
+      send w from (List.init 5 (fun _ -> one_slot (data fl 100)));
+      let k = List.length to_.p.got in
+      if k <> 5 then bad "5 frames of client %d for the other one after that: %d arrive" from.p.dom k)
+    [ (w.a, w.b, to_b); (w.b, w.a, to_a) ];
   next_netvm ~closed:true w;
   goes_on w fl;
   goes_on w fl_b;
-  Printf.sprintf "the netvm %s, with the uplink's ring full (%d frames sent): the clients go on"
+  Printf.sprintf "the netvm %s, with the uplink's ring full (%d frames sent)%s: the clients go on"
     (match how with `Index -> "answers more than there was" | `Status -> "answers with a status there is not") n
+    (if pages then " and an aggregated frame waiting for pages" else "")
+
+(* Every grant is in use when a frame of client A's needs one more page for
+   the uplink, and by the time there is one again the netvm has left: it does
+   not get the page. *)
+let grant w =
+  let fl = to_server w ~sport:37400 in
+  w.answering <- false;
+  for _ = 1 to 20 do ignore (transmit w.a.p (one_slot (data fl 1448)).f) done;
+  let gate, open_ = Lwt.wait () in
+  Xen_os.Stats.free_gate := gate;
+  w.read <- [];
+  push w.a.p;
+  turn w;
+  let n = List.length w.read in
+  if n >= 20 then bad "no frame waits for a grant";
+  if not (netvm_leaves w) then bad "the old uplink did not stop";
+  Xen_os.Stats.free_gate := Lwt.return_unit;
+  set_dom dom_fw;
+  Lwt.wakeup open_ ();
+  turn w;
+  nothing_shared ();
+  w.unanswered <- [||];
+  w.answering <- true;
+  w.nv <- netvm_arrives ~gso:true ~blank:true ~dom:dom_nv2 w.config w.router;
+  turn w;
+  goes_on w fl;
+  Printf.sprintf "the netvm leaves while a client's frame (after %d) waits for a free grant" n
 
 (* Client B takes nothing any more, and with its receive ring full it shuts
    down while one of the listen loops waits for room there: the uplink's,
@@ -364,7 +407,8 @@ let cases =
   [ ("held", held, both); ("full", full, both); ("pause", pause `At_once, both);
     ("slowly", pause `Slowly, both); ("together", pause `Together, both); ("order", order, both); ("late", late, both);
     ("answers", answers, both); ("arp", arp `Reads, both); ("arp-gone", arp `Leaves, both); ("unknown", unknown, both);
-    ("index", breaks `Index, both); ("status", breaks `Status, both);
+    ("index", breaks `Index, both); ("status", breaks `Status, both); ("pages", breaks ~pages:true `Index, [ true ]);
+    ("grant", grant, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
