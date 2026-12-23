@@ -1,0 +1,56 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 4b1339e..ce96a39 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -45,7 +45,6 @@ type gso_tx = {
+ type ending =
+   | Front of {
+       tx_pool: Shared_page_pool.t ;
+-      send_gso: bool ; (* asked to (see Make.connect) *)
+       tx_gso: gso_tx option ;
+       rx_map: (int, Xen_os.Xen.Gntref.t * Io_page.t) Hashtbl.t ;
+       (* PATCH (qubes-mirage-firewall): the two ring pages' grants, until
+@@ -1060,7 +1059,7 @@ module Make(C: S.CONFIGURATION) = struct
+                gso_refused = 0 }
+       else None
+     in
+-    let ending = Front { tx_pool ; send_gso ; tx_gso ; rx_map = Hashtbl.create 256 ;
++    let ending = Front { tx_pool ; tx_gso ; rx_map = Hashtbl.create 256 ;
+                          ring_grants = [ tx_gnt ; rx_gnt ] ; rx_ring ; tx_ring } in
+     Lwt.return {
+       vif_id; peer_domid = backend_id;
+@@ -1757,8 +1756,8 @@ module Make(C: S.CONFIGURATION) = struct
+               to the drain (Copies.around) before it resolves *)
+            let p = Lwt.finalize (fun () -> p) (fun () -> Copies.leave (); Lwt.return_unit) in
+            match nf.t.ending with
+-           | Front { send_gso = true ; _ } -> Unified_TX_Ops.take_responses_until p nf.t after
+-           | Front _ | Back _ -> p
++           | Front _ -> Unified_TX_Ops.take_responses_until p nf.t after
++           | Back _ -> p
+          end
+          else (Copies.leave (); p))
+       >>= fun () ->
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 589ee73..f50cb9a 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -51,13 +51,13 @@ module Make (C : S.CONFIGURATION) : sig
+   val connect : ?send_gso:bool -> string -> t Lwt.t
+   (** PATCH (qubes-mirage-firewall): with [send_gso] (off by default) the
+       device can also send GSO frames, by {!write_gso}, if the backend wrote
+-      feature-gso-tcpv4 = 1. What a transmit ring full of frames would hold
+-      up without it goes on, whether the backend did or not: the backend's
+-      answers are taken also while a callback of {!listen} waits.
++      feature-gso-tcpv4 = 1.
+ 
+-      With or without it, {!disconnect} ends the wait of whoever has a frame
+-      to send, and takes back every page the backend was given, each as soon
+-      as the backend has let go of it. *)
++      With or without it, a callback of {!listen} may send on this device: the
++      backend's answers, which make room in a full transmit ring, are taken
++      also while a callback waits. And {!disconnect} ends the wait of whoever
++      has a frame to send, and takes back every page the backend was given,
++      each as soon as the backend has let go of it. *)
+ 
+   (* For Backend *)
+   (* Fires once the connection is over and torn down. The vif still exists, so the
