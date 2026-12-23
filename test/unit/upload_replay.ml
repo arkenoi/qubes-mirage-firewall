@@ -298,6 +298,28 @@ let dropped w =
   known.off <- 0;
   through w "the same connection after them" known [ [ aggregate ~gso:1448 known 65160 ] ]
 
+(* Frames of client A's with no hop left, of a connection that the NAT table
+   has: dropped, and nothing changes for the others. Each of them had the
+   connection given a new port, by draws that only a port in use for the same
+   server could end: A then got the answers to client B's connections. *)
+let expired w =
+  let fl = to_server w ~sport:36500 in
+  let theirs = List.init 64 (fun k -> to_server w ~sport:(36501 + k) ~from:(fun w -> w.b)) in
+  for _ = 1 to 20 do send w w.a (List.init 20 (fun _ -> linux (data ~ttl:0 { fl with off = 0 } 10))) done;
+  if netvm_got w <> [] then bad "sent on";
+  settled w w.a;
+  send w w.a [ linux (data fl 100) ];
+  (match netvm_got w with
+   | [ (d, _, _) ] -> if be16 d 34 <> fl.nat then bad "the connection has port %d now, not %d" (be16 d 34) fl.nat
+   | l -> bad "the frame after them: %d arrive" (List.length l));
+  w.a.p.got <- []; w.b.p.got <- [];
+  List.iter (fun t -> Nv.send w.nv (down t 10)) theirs;
+  turn w;
+  let a = List.length w.a.p.got and b = List.length w.b.p.got in
+  if (a, b) <> (0, 64) then bad "of 64 frames for client B's connections B gets %d, A %d" b a;
+  w.a.p.got <- []; w.b.p.got <- [];
+  verdict "400 frames of a connection with no hop left: dropped, and it and 64 others keep their ports"
+
 (* Between clients of the firewall *)
 let client_to_client w =
   let fl = flow w.a b_ip ~sport:37000 ~dport:8080 in
@@ -604,5 +626,10 @@ let () =
   if !arg_out <> "" then
     write_capture ~format:tx_format !arg_out
       (List.rev_map (fun (name, l) -> { name; batches = List.map (fun (s : Nv.skb) -> [ { slots = s.slots } ]) l }) !recorded);
+  (* cases that came later: what they draw at random leaves the capture as
+     it was *)
+  expired w;
+  netvm_leaves w;
+  expired (make_world ~client_gso:false ());
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   exit (if !failures = 0 then 0 else 1)

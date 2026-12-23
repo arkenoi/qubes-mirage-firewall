@@ -25,6 +25,11 @@
   promote copied a path of the tree for every packet. Same entries kept and evicted. Each key
   field is hashed apart from a secret seed drawn at boot, so that a client cannot put its flows
   into one bucket.
+* NAT: a frame with a TTL of 0, of a connection that has its entry, is dropped. It was taken
+  for a new connection's first: the rules were asked, and the connection was given another
+  port, drawn until it was one in use for the same server, the answers to which then went to
+  the client that had sent the frame. A client could take other clients' connections over in
+  this way. An entry is now added only for a flow that has none.
 * Forward an established TCP flow's segments without parsing them into packet records and
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
   CWR/ECE and the urgent pointer still cleared); anything

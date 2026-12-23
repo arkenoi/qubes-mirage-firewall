@@ -506,8 +506,9 @@ let ipv4_from_netvm ~gso_size t packet =
               Lwt.return_unit
           | (`External _ | `NetVM) as src -> (
               match translate t packet with
-              | Some frame -> forward_ipv4 ~gso_size t frame
-              | None -> (
+              | Ok frame -> forward_ipv4 ~gso_size t frame
+              | Error `TTL_exceeded -> Lwt.return_unit
+              | Error `Untranslated -> (
                   match Packet.of_mirage_nat_packet ~src ~dst packet with
                   | None -> Lwt.return_unit
                   | Some packet -> apply_rules ~gso_size t Rules.from_netvm ~dst packet)))
@@ -519,9 +520,10 @@ let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
   | `Ok -> (
       (* Check for existing NAT entry for this packet *)
       match translate t packet with
-      | Some frame ->
+      | Ok frame ->
           forward_ipv4 ~gso_size t frame (* Some existing connection or redirect *)
-      | None -> (
+      | Error `TTL_exceeded -> Lwt.return_unit
+      | Error `Untranslated -> (
           (* No existing NAT entry. Check the firewall rules. *)
           let (`IPv4 (ip, _transport)) = packet in
           match classify t (Ipaddr.V4 ip.Ipv4_packet.src) with

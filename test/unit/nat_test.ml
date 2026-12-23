@@ -128,4 +128,25 @@ let () =
   let fp = fullest T.hash_ports ports and fi = fullest T.hash_id ids in
   check (Printf.sprintf "nat table: keys whose fields cancel out spread over buckets (fullest of 8192: %d ports, %d ids)" fp fi)
     (fp <= 40 && fi <= 40);
+  (* My_nat: a flow that has its entry is given no other. mirage-nat's add,
+     asked for one, draws ports until one is in use for the same server, and
+     gives this flow the answers to that one. *)
+  let nat = My_nat.create ~max_entries:5000 in
+  let client k = clients.(min k 1) in
+  let add k = (* the [k]th flow's port at the firewall *)
+    match My_nat.add_nat_rule_and_translate nat ~xl_host:fw `NAT
+            (packet ~proto:`Tcp ~src:(client k) ~dst:servers.(0) ~sport:(10000 + k) ~dport:443) with
+    | Ok (`IPv4 (_, `TCP (h, _))) -> h.Tcp.Tcp_packet.src_port
+    | _ -> 0 in
+  let ports = Array.init 500 add in
+  let again = List.init 500 (fun _ -> add 0) in
+  let answered k =
+    match My_nat.translate nat (packet ~proto:`Tcp ~src:servers.(0) ~dst:fw ~sport:443 ~dport:ports.(k)) with
+    | Ok (`IPv4 (ip, `TCP (h, _))) ->
+      Ipaddr.V4.compare ip.Ipv4_packet.dst (client k) = 0 && h.Tcp.Tcp_packet.dst_port = 10000 + k
+    | _ -> false in
+  let others = List.length (List.filter answered (List.init 499 succ)) in
+  check (Printf.sprintf "my_nat: a flow added again 500 times: ports it had %d; of 499 others still have theirs %d"
+           (List.length (List.sort_uniq compare (ports.(0) :: again))) others)
+    (List.for_all (( = ) ports.(0)) again && ports.(0) <> 0 && answered 0 && others = 499);
   exit (if !failures = 0 then 0 else 1)
