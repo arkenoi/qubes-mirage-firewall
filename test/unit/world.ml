@@ -354,6 +354,6 @@ let to_server ?options ?isn ?id ?(from = fun w -> w.a) w ~sport =
 
 (* a frame of the server's on the connection, as the netvm has it for the
    firewall *)
-let down fl n =
-  tcp_frame ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq:9000 ~ack:(fl.isn + 1) ~flags:0x10
+let down ?ip_options fl n =
+  tcp_frame ?ip_options ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq:9000 ~ack:(fl.isn + 1) ~flags:0x10
     (String.init n stream)

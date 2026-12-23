@@ -98,6 +98,9 @@
   only the loop took the netvm's answers, which make that room: from then on no frame from the
   netvm reached any client, and none of theirs the netvm, until that was replaced or the
   firewall restarted.
+* A frame from the netvm for a client that has left is dropped. It went back to the netvm, sent
+  from the uplink's listen loop as well: it could stop that loop in the same way, or for up to
+  9 s if the netvm was a new one whose address was not known yet.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

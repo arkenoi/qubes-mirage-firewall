@@ -106,6 +106,34 @@ let pause w =
   goes_on w fl_b;
   Printf.sprintf "the netvm answers again after the uplink's ring was full (%d frames sent), with an ARP reply waiting" n
 
+(* Two frames were on their way when client B left, one for the fast path and
+   one that it does not take. They do not go back to the netvm, and what comes
+   behind them does not wait: neither for room in the uplink's ring, full of
+   client A's frames that the netvm does not answer, nor, with the next netvm,
+   for the address that this one has yet to say. *)
+let late w =
+  let fl = to_server w ~sport:36300 and fl_b = to_server w ~sport:36301 ~from:(fun w -> w.b) in
+  let come () =
+    List.iter (Nv.send w.nv) [ down fl_b 1000; down ~ip_options:"\001\001\001\000" fl_b 1000 ];
+    let n = arrive w fl 5 in
+    if n <> 5 then bad "behind a frame for a client that has left come 5: %d arrive" n in
+  client_leaves w w.b;
+  w.answering <- false;
+  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  w.read <- [];
+  come ();
+  w.answering <- true;
+  turn w;
+  turn w;
+  if List.exists (fun (s : Nv.skb) -> String.sub s.data 30 4 = Ipaddr.V4.to_octets b_ip) w.read then
+    bad "a frame for a client that has left goes back to the netvm";
+  goes_on w fl;
+  if not (netvm_leaves w) then bad "the old uplink did not stop";
+  w.nv <- netvm_arrives ~gso:true ~blank:true ~dom:dom_nv2 w.config w.router;
+  come ();
+  goes_on w fl;
+  Printf.sprintf "frames for a client that has left are dropped, and nothing waits (the uplink's ring full: %d frames sent)" n
+
 (* Client B takes nothing any more: its receive ring fills, and the uplink's
    listen loop waits for room in it with the netvm's next frame. Then the
    netvm is replaced, and client B takes its frames again. *)
@@ -188,8 +216,8 @@ let waits w =
 (* with --client-gso off, on *)
 let cases =
   let both = [ false; true ] in
-  [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("gone", gone `Netvm, both);
-    ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
+  [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("late", late, both);
+    ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
    shown *)

@@ -221,9 +221,17 @@ let update t ~config ~uplink =
   t.uplink <- uplink;
   Lwt.return_unit
 
-let target_ip t dst_ip =
+(* Where a packet from the netvm goes: to a client, or nowhere if that client
+   has left. It would be of no use to the netvm, and the netvm's next frames
+   would wait until it has taken this one back. *)
+let target_client t dst_ip =
   match Client_eth.lookup t.clients dst_ip with
   | Some client_link -> Some (client_link :> interface)
+  | None -> None
+
+let target_ip t dst_ip =
+  match target_client t dst_ip with
+  | Some _ as client -> client
   | None -> (
       (* if dest is not a client, transfer it to our uplink *)
       match t.uplink with
@@ -243,8 +251,6 @@ let target_ip t dst_ip =
                     Ipaddr.V4.pp t.config.netvm_ip);
               None)
       | Some uplink -> Some uplink.interface)
-
-let target t buf = target_ip t buf.Ipv4_packet.dst
 
 let add_client t = Client_eth.add_client t.clients
 let remove_client t = Client_eth.remove_client t.clients
@@ -358,11 +364,11 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
             (Printexc.to_string ex));
       Lwt.return_unit)
 
-let forward_ipv4 ~gso_size t packet =
+let forward_ipv4 ?(target = target_ip) ~gso_size t packet =
   let (`IPv4 (ip, _)) = packet in
   Lwt.catch
     (fun () ->
-      match target t ip with
+      match target t ip.Ipv4_packet.dst with
       | Some iface -> transmit_ipv4 ~gso_size packet iface
       | None -> Lwt.return_unit)
     (fun ex ->
@@ -482,7 +488,9 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
             match My_nat.lookup_tcp t.nat (c.src, c.dst, (c.src_port, c.dst_port)) with
             | None -> None
             | Some (src, dst, (src_port, dst_port)) -> (
-                match target_ip t dst with
+                let target =
+                  if Option.is_none from_client then target_client else target_ip in
+                match target t dst with
                 | None -> Some Lwt.return_unit
                 | Some iface when gso_size > 0 && t.client_gso && Option.is_some from_client ->
                     Some (send_aggregated iface c ip ~gso_size ~src ~dst ~src_port ~dst_port)
@@ -517,7 +525,7 @@ let ipv4_from_netvm ~gso_size t packet =
               Lwt.return_unit
           | (`External _ | `NetVM) as src -> (
               match translate t packet with
-              | Ok frame -> forward_ipv4 ~gso_size t frame
+              | Ok frame -> forward_ipv4 ~target:target_client ~gso_size t frame
               | Error `TTL_exceeded -> Lwt.return_unit
               | Error `Untranslated -> (
                   match Packet.of_mirage_nat_packet ~src ~dst packet with
