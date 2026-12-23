@@ -34,6 +34,7 @@ let rec run_until_idle () =
     if timed d (fun () -> A.deliver_one p) then deliveries.(d) <- deliveries.(d) + 1
   done;
   if Lwt.paused_count () > 0 then begin
+    St.current := 1; (* only the firewall pauses; what it then shares is its own *)
     Lwt.wakeup_paused ();
     run_until_idle ()
   end
