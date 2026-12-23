@@ -3,6 +3,7 @@
    by a ring's far end slot by slot. The peer is played by hand: the test
    writes the slots itself, so that it can write them wrong. *)
 
+open Lwt.Infix
 module N = Dispatcher.Netif
 module St = Xen_os.Stats
 module Xen = Xen_os.Xen
@@ -17,7 +18,7 @@ let u32 buf off = Int32.to_int (Cstruct.LE.get_uint32 buf off) land 0xffff_ffff
 let set_u32 buf off v = Cstruct.LE.set_uint32 buf off (Int32.of_int (v land 0xffff_ffff))
 let now p = match Lwt.poll p with Some x -> x | None -> failwith "blocked"
 
-let dom_fw = 1 and dom_cl = 2
+let dom_fw = 1 and dom_cl = 2 and dom_nv = 3
 let next_vif = ref 100
 
 (* every event pending, delivered *)
@@ -29,11 +30,11 @@ let drain () =
     ignore (A.deliver_one p)
   done
 
-let front ~dom ~backend =
+let front ?send_gso ?(peer_gso = false) ~dom ~backend () =
   St.current := dom;
   incr next_vif;
-  now (N.test_front ~vif_id:!next_vif ~backend_id:backend ~mac:(mac "00:16:3e:5e:6c:14")
-         ~mtu:1500 ~peer_accepts_gso_v4:false ())
+  now (N.test_front ?send_gso ~vif_id:!next_vif ~backend_id:backend ~mac:(mac "00:16:3e:5e:6c:14")
+         ~mtu:1500 ~peer_accepts_gso_v4:peer_gso ())
 
 (* The transmit ring of a client played by hand: 256 slots of 12 bytes from
    byte 64 of the shared page, req_prod at 0, rsp_prod at 8. *)
@@ -57,7 +58,7 @@ let connected dev fc =
   c
 
 let client ?(gso = true) () =
-  let dev = front ~dom:dom_cl ~backend:dom_fw in
+  let dev = front ~dom:dom_cl ~backend:dom_fw () in
   St.current := dom_fw;
   connected dev
     (now (N.test_back ~accepts_gso_v4:gso ~domid:dom_cl ~device_id:!next_vif
@@ -67,7 +68,7 @@ let client ?(gso = true) () =
 (* The same through the handshake of a vif on Xen: the backend's side of
    it over xenstore's table, with the key it wrote for its client. *)
 let served ?accept_gso () =
-  let dev = front ~dom:dom_cl ~backend:dom_fw in
+  let dev = front ~dom:dom_cl ~backend:dom_fw () in
   let back = Printf.sprintf "backend/vif/%d/%d" dom_cl !next_vif in
   let own = Printf.sprintf "/local/domain/%d/device/vif/%d" dom_cl !next_vif in
   let (tx, rx), port = N.test_rings dev in
@@ -278,7 +279,7 @@ let linux_reads (a : string array) =
   let n = Array.length a in
   let u16 k o = Char.code a.(k).[o] lor (Char.code a.(k).[o + 1] lsl 8) in
   let gref k = u16 k 0 lor (u16 k 2 lsl 16) and offset k = u16 k 4 and flags k = u16 k 6 and size k = u16 k 10 in
-  let page g = Array.find_opt (fun (g', _) -> g' = g) pages_ in
+  let page g = Option.map Io_page.to_cstruct (Xen.granted g) in
   let result = ref [] in
   let say r = result := r :: !result in
   let exception Disabled in
@@ -328,7 +329,7 @@ let linux_reads (a : string array) =
            match List.map (fun k -> k, (if k = first then !left else size k), page (gref k)) pieces with
            | l when List.for_all (fun (_, len, p) -> len = 0 || p <> None) l ->
              say (Skb (String.concat "" (List.map (fun (k, len, p) -> match p with
-                 | Some (_, b) when len > 0 -> Cstruct.to_string b ~off:(offset k) ~len
+                 | Some b when len > 0 -> Cstruct.to_string b ~off:(offset k) ~len
                  | _ -> "") l),
                        match !gso with Some (s, _) -> s | None -> 0))
            | _ -> say Dropped (* a copy that fails *)
@@ -397,6 +398,232 @@ let against_linux () =
            pushes !slots_ !skbs !dropped !fatal !wrong !lost)
     (!wrong = 0 && !lost = 0 && !skbs > 10_000 && !dropped > 1_000 && !fatal > 1_000)
 
+(* The transmit side: our frontend (the uplink), asked to send GSO frames to
+   a netvm that takes them, here played by hand: it reads the slots as they
+   stand and answers as Linux's netback does. *)
+type netvm = {
+  up : N.t;
+  ring : Cstruct.t;
+  port : Xen_os.Eventchn.t; (* the netvm's end of the event channel *)
+  mutable taken : int;
+  mutable answered : int;
+}
+
+let listening up callback =
+  St.current := dom_fw;
+  Lwt.on_any (N.listen_csum up callback)
+    (fun r -> check "an uplink that stops listening" (r = Ok ()))
+    (fun ex -> check ("an uplink that stops listening: " ^ Printexc.to_string ex) false)
+
+let netvm ?(callback = fun _ ~csum:_ ~gso_size:_ -> Lwt.return_unit) up =
+  listening up callback;
+  St.current := dom_nv;
+  let port = Xen_os.Eventchn.bind_interdomain () dom_fw (int_of_string (snd (N.test_rings up))) in
+  { up; ring = N.test_tx_sring up; port; taken = 0; answered = 0 }
+
+(* The slots the frontend has pushed and nobody took yet, as they stand. *)
+let take nv =
+  let prod = u32 nv.ring 0 in
+  let r = Array.init (prod - nv.taken) (fun k ->
+      Cstruct.to_string nv.ring ~off:(64 + 12 * ((nv.taken + k) land 255)) ~len:12) in
+  nv.taken <- prod;
+  r
+
+let wake nv = St.current := dom_nv; Xen_os.Eventchn.notify () nv.port; drain (); St.current := dom_fw
+
+(* One response a slot: the id of a request with its status, or NULL for a
+   descriptor, [stale] standing where the id would be. *)
+let answer nv l =
+  List.iter (fun (id, status) ->
+      let at = 64 + 12 * (nv.answered land 255) in
+      Cstruct.LE.set_uint16 nv.ring at id; Cstruct.LE.set_uint16 nv.ring (at + 2) status;
+      nv.answered <- nv.answered + 1) l;
+  set_u32 nv.ring 8 nv.answered;
+  wake nv
+
+let u16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
+
+(* The slots of a push told apart: each request's id, or a descriptor *)
+let ids slots =
+  let rec go k = if k >= Array.length slots then [] else
+      let id = `Request (u16 slots.(k) 8) in
+      if u16 slots.(k) 6 land extra_info <> 0 then id :: `Descriptor :: go (k + 2) else id :: go (k + 1) in
+  go 0
+
+let answers ?(status = fun _ -> okay) ~stale slots =
+  List.mapi (fun k -> function `Request id -> (id, status k) | `Descriptor -> (stale, null)) (ids slots)
+
+let sender () =
+  let raised = ref 0 in
+  let hook = !Lwt.async_exception_hook in
+  Lwt.async_exception_hook := (fun _ -> incr raised);
+  let header = Cstruct.of_string "\xfe\xff\xff\xff\xff\xff\x00\x16\x3e\x5e\x6c\x05\x08\x00" in
+  let ip ?(salt = 0) n = Cstruct.of_string (String.init n (fun i -> Char.chr ((i * 7 + i / 251 + salt) land 0xff))) in
+  let bytes ip = Cstruct.to_string header ^ Cstruct.to_string ip in
+  let up = front ~send_gso:true ~peer_gso:true ~dom:dom_fw ~backend:dom_nv in
+  let gso ?(csum = Netif.Csum.blank) ?(gso_size = 1448) up ip = St.current := dom_fw; N.write_gso up ~csum ~gso_size ~header ip in
+  let plain up n = St.current := dom_fw; N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:n (fun _ -> n) in
+  let ok p = match Lwt.poll p with Some (Ok ()) -> true | _ -> false in
+  (* The largest frame, slot by slot. *)
+  let nv = netvm (up ()) in
+  let whole = ip 65521 in
+  let sent = gso nv.up whole in
+  let slots = take nv in
+  let descriptor_slot gso_size =
+    let slot = Bytes.make 12 '\000' in
+    Bytes.set_uint8 slot 0 1; Bytes.set_uint16_le slot 2 gso_size; Bytes.set_uint8 slot 4 1;
+    Bytes.to_string slot in
+  let expected = Array.init 17 (fun k ->
+      if k = 1 then descriptor_slot 1448 else begin
+        let slot = Bytes.make 12 '\000' in
+        Bytes.set_uint16_le slot 6 (if k = 0 then csum_blank lor data_validated lor extra_info lor more_data
+                                    else if k < 16 then more_data else 0);
+        Bytes.set_uint16_le slot 10 (if k = 0 then 65535 else if k < 16 then 4096 else 4095);
+        Bytes.to_string slot
+      end) in
+  let but_gref_and_id k s =
+    if k = 1 then s else String.mapi (fun i c -> if i < 4 || i = 8 || i = 9 then '\000' else c) s in
+  let ids_ = List.filter_map (function `Request id -> Some id | `Descriptor -> None) (ids slots) in
+  check (Printf.sprintf "frontend: 65,535 bytes in %d slots, as Linux's netfront lays them out" (Array.length slots))
+    (ok sent && Array.mapi but_gref_and_id slots = expected
+     && List.length (List.sort_uniq compare ids_) = 16 && List.for_all (fun id -> id >= 256) ids_);
+  check "frontend: the same bytes read from them as xenvif_tx_build_gops reads them"
+    (linux_reads slots = [ Skb (bytes whole, 1448) ]);
+  (* NETIF_RSP_NULL is written over whatever the slot had, so that the id
+     read with it can be that of a request still out. *)
+  answer nv (answers ~stale:0 slots);
+  let first = plain nv.up 60 in
+  let second = plain nv.up 61 in
+  let p = take nv in
+  let g = gso nv.up (ip 9000) in
+  let slots = take nv in
+  answer nv (answers ~stale:(u16 p.(1) 8) slots);
+  let busy = List.map (fun n -> ignore (plain nv.up n); u16 (take nv).(0) 8) [ 62; 63 ] in
+  check "frontend: a descriptor's NULL answers no request"
+    (ok first && ok second && ok g && !raised = 0
+     && List.for_all (fun id -> id <> u16 p.(0) 8 && id <> u16 p.(1) 8) busy);
+  answer nv (List.map (fun id -> (id, okay)) (u16 p.(0) 8 :: u16 p.(1) 8 :: busy));
+  (* Frames the netvm refuses, in any of their slots or all of them, are
+     lost, as on a wire. *)
+  let warned = ref 0 in
+  Logs.set_level (Some Logs.Warning);
+  Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> incr warned; over (); msgf (fun ?header:_ ?tags:_ fmt ->
+      Format.ikfprintf (fun _ -> k ()) Format.str_formatter fmt)) };
+  for i = 1 to 100 do
+    ignore (gso nv.up (ip ~salt:i (4200 + 3000 * (i mod 20))));
+    let slots = take nv in
+    answer nv (answers slots ~stale:i ~status:(fun k ->
+        if i mod 3 = 0 then error else if k = Array.length slots - 1 then error else if i mod 3 = 1 then okay else 0xfffe))
+  done;
+  Logs.set_level None;
+  check (Printf.sprintf "frontend: 100 frames refused, %d messages, nothing raised" !warned) (!warned = 3 && !raised = 0);
+  (* What cannot be sent so. *)
+  let refuses f = match f () with exception Invalid_argument _ -> true | _ -> false in
+  check "frontend: 65,536 bytes, or a segment size of 0, are a mistake"
+    (refuses (fun () -> gso nv.up (ip 65522)) && refuses (fun () -> gso ~gso_size:0 nv.up (ip 3000))
+     && refuses (fun () -> gso ~gso_size:65536 nv.up (ip 3000)) && Array.length (take nv) = 0);
+  let not_so = [ front ~dom:dom_fw ~backend:dom_nv ~peer_gso:true (); front ~send_gso:true ~dom:dom_fw ~backend:dom_nv () ] in
+  check "frontend: none to a netvm that does not take them, nor unless told to"
+    (N.max_gso_frame nv.up = 65535 && N.max_frame_size nv.up = 1514
+     && List.for_all (fun up -> N.max_gso_frame up = 0 && refuses (fun () -> gso up (ip 3000))) not_so);
+  (* No more than 128 pages of them are on the ring: the next frame waits
+     for its pages, and what comes after it for its turn. *)
+  let nv = netvm (up ()) in
+  let eight = List.init 8 (fun k -> gso nv.up (ip ~salt:k 65521)) in
+  let ninth = gso nv.up (ip ~salt:8 65521) in
+  let after = plain nv.up 60 in
+  let slots = take nv in
+  let grefs = Array.to_list slots |> List.mapi (fun k s -> (k, s)) |> List.filter (fun (k, _) -> k mod 17 <> 1)
+              |> List.map (fun (_, s) -> String.sub s 0 4) |> List.sort_uniq compare in
+  check (Printf.sprintf "frontend: eight frames of 64 KB in %d slots and %d pages, the ninth waits" (Array.length slots)
+           (List.length grefs))
+    (List.for_all ok eight && Array.length slots = 8 * 17 && List.length grefs = 128
+     && Lwt.is_sleeping ninth && Lwt.is_sleeping after);
+  answer nv (answers ~stale:7 (Array.sub slots 0 17));
+  let more = take nv in
+  check "frontend: one answered, the ninth goes out whole, the frame behind it after it"
+    (ok ninth && ok after && Array.length more = 18
+     && match linux_reads more with [ Skb (d, 1448); Skb (_, 0) ] -> d = bytes (ip ~salt:8 65521) | _ -> false);
+  (* A netvm that is gone: no writer is left waiting for it, and every page
+     goes back. *)
+  let tenth = gso nv.up (ip 65521) and eleventh = plain nv.up 61 in
+  let blocked = Lwt.is_sleeping tenth && Lwt.is_sleeping eleventh in
+  let ended = (St.cur ()).St.end_access in
+  now (N.disconnect nv.up);
+  let ended = (St.cur ()).St.end_access - ended in
+  check (Printf.sprintf "frontend: disconnected, whoever waited is told so, %d pages are no longer shared" ended)
+    (blocked && Lwt.poll tenth = Some (Error `Disconnected) && not (Lwt.is_sleeping eleventh)
+     && Lwt.poll (gso nv.up (ip 3000)) = Some (Error `Disconnected) && ended = 129 && !raised = 0);
+  (* A ring full of ordinary frames: 17 slots have to come free. *)
+  let nv = netvm (up ()) in
+  let many = List.init 250 (fun _ -> plain nv.up 60) in
+  let g = gso nv.up (ip 65521) in
+  let slots = take nv in
+  let out = Array.length slots in
+  answer nv (answers ~stale:0 (Array.sub slots 0 10));
+  let still = Lwt.is_sleeping g && Array.length (take nv) = 0 in
+  answer nv (answers ~stale:0 (Array.sub slots 10 1));
+  let more = take nv in
+  check "frontend: 250 ordinary frames out, a frame of 17 slots waits for the eleventh answer"
+    (List.for_all ok many && out = 250 && still && ok g && linux_reads more = [ Skb (bytes (ip 65521), 1448) ]);
+  (* Into the netvm's backend that is another of these (core-net-u's, or a
+     firewall's), at every size around a page's end. *)
+  let up_ = up () in
+  St.current := dom_nv;
+  let c = connected up_ (now (N.test_back ~accepts_gso_v4:true ~domid:dom_fw ~device_id:!next_vif
+                                 ~frontend_mac:(mac "00:16:3e:5e:6c:05") ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500
+                                 ~front:up_ ~peer_accepts_gso_v4:false ())) in
+  listening up_ (fun _ ~csum:_ ~gso_size:_ -> Lwt.return_unit);
+  let wrong = ref 0 and n = ref 0 and from = ref 0 in
+  List.iter (fun size ->
+      incr n;
+      let ip = ip ~salt:!n (size - 14) in
+      let gso_size = 1 + (!n * 977) land 0xffff and csum = [| Netif.Csum.none; Netif.Csum.validated; Netif.Csum.blank |].(!n mod 3) in
+      c.got <- [];
+      let p = gso ~csum ~gso_size up_ ip in
+      let prod = u32 c.tx 0 in
+      let slots = Array.init (prod - !from) (fun k -> Cstruct.to_string c.tx ~off:(64 + 12 * ((!from + k) land 255)) ~len:12) in
+      from := prod;
+      drain ();
+      if not (ok p && linux_reads slots = [ Skb (bytes ip, gso_size) ] && slots.(1) = descriptor_slot gso_size
+              && c.got = [ (bytes ip, csum, gso_size) ]) then incr wrong)
+    (List.concat_map (fun pages -> List.filter (fun s -> s > 14 && s <= 65535) [ pages * 4096 - 1; pages * 4096; pages * 4096 + 1 ])
+       (List.init 17 Fun.id) @ List.init 500 (fun i -> 15 + (i * 7919) mod 65521));
+  check (Printf.sprintf "frontend: %d frames of up to 65,535 bytes to a backend that takes them: %d read otherwise" !n !wrong)
+    (!wrong = 0 && u32 c.tx 0 = u32 c.tx 8 && !raised = 0);
+  Lwt.async_exception_hook := hook
+
+(* What a callback of the uplink sends on the uplink itself (an ARP or ICMP
+   reply) has to wait while a client's frame waits for room there. The
+   responses that make room are to be taken all the same. *)
+let answered_from_the_callback ~name ~send_gso ~peer_gso ~fill ~writer () =
+  let up = front ~send_gso ~peer_gso ~dom:dom_fw ~backend:dom_nv () in
+  let handled = ref 0 in
+  let nv = netvm up ~callback:(fun _ ~csum:_ ~gso_size:_ ->
+      N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:42 (fun _ -> 42) >>= fun _ ->
+      incr handled; Lwt.return_unit) in
+  drain ();
+  St.current := dom_nv;
+  let bk = now (N.test_back ~domid:dom_fw ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:05")
+                  ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:up ~peer_accepts_gso_v4:false ()) in
+  drain ();
+  St.current := dom_fw;
+  fill up;
+  let blocked = writer up in
+  let waits = Lwt.is_sleeping blocked in
+  (* one frame for the uplink, and the answers after it *)
+  St.current := dom_nv;
+  ignore (N.write_csum bk ~csum:Netif.Csum.none ~gso_size:0 ~size:42 (fun _ -> 42));
+  drain ();
+  let slots = take nv in
+  answer nv (answers ~stale:0 slots);
+  let slots' = take nv in
+  answer nv (answers ~stale:0 slots');
+  wake nv;
+  check (Printf.sprintf "%s: %d slots answered, then %d more; the reply %s" name (Array.length slots) (Array.length slots')
+           (if !handled = 1 then "went out" else "NEVER WENT OUT"))
+    (waits && not (Lwt.is_sleeping blocked) && !handled = 1)
+
 let () =
   Logs.set_level None;
   (* A frame dropped for what its slots say: every slot it took is answered,
@@ -427,6 +654,14 @@ let () =
     (List.length r = n + 1 && unanswered c = 0 && c.got = []);
   reader ();
   against_linux ();
+  sender ();
+  let plain up = N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:60 (fun _ -> 60) in
+  answered_from_the_callback ~name:"an uplink's reply while its ring is full" ~send_gso:true ~peer_gso:false
+    ~fill:(fun up -> for _ = 1 to 256 do ignore (plain up) done) ~writer:plain ();
+  let gso up =
+    N.write_gso up ~csum:Netif.Csum.blank ~gso_size:1448 ~header:(Cstruct.create 14) (Cstruct.create 65521) in
+  answered_from_the_callback ~name:"an uplink's reply while eight GSO frames are out and one waits" ~send_gso:true
+    ~peer_gso:true ~fill:(fun up -> for _ = 1 to 8 do ignore (gso up) done) ~writer:gso ();
   (* The receive ring's side of it: our frontend (the uplink) and a netvm
      that answers one page of an aggregated frame with an error, as it does
      when its copy into that page failed. The frame is dropped; the page
@@ -442,7 +677,7 @@ let () =
     [ (raw 0 0 (1 lor 4 lor 8) 4096, page); (raw 1 1448 1 0, ""); (raw 0 0 4 4096, page); last ] in
   let whole = frame (raw 0 0 0 100, String.make 100 'x') in
   let try_bad name bad =
-    let cl = front ~dom:dom_cl ~backend:dom_fw in
+    let cl = front ~dom:dom_cl ~backend:dom_fw () in
     St.current := dom_fw;
     let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
                     ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:true ()) in

@@ -1,7 +1,7 @@
 
   (** Appended for the unit tests: both ends of a vif, in-process. *)
   val test_front :
-    ?peer_takes_csum_blank:bool ->
+    ?send_gso:bool -> ?peer_takes_csum_blank:bool ->
     vif_id:int -> backend_id:int -> mac:Macaddr.t -> mtu:int -> peer_accepts_gso_v4:bool -> unit -> t Lwt.t
 
   val test_rings : t -> (int32 * int32) * string
