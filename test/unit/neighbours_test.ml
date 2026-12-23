@@ -180,32 +180,77 @@ let order w =
   goes_on w fl;
   "a client that has taken nothing for a while gets the netvm's frames in order"
 
-(* Client B has no receive request posted, and the firewall's answer to its
-   request for the firewall's address waits for one. What B sent before that
-   is answered all the same: a frontend that waits for room to send posts
-   nothing until then. *)
+(* how many of the client's transmit requests the firewall has answered *)
+let answered c =
+  let ring = Io_page.to_cstruct (Option.get (Xen_os.Xen.granted c.p.tx_gref)) in
+  Int32.to_int (Cstruct.LE.get_uint32 ring 8)
+
+(* Client B takes nothing: whatever is for it waits for one of its receive
+   requests *)
+let b_full w fl_b =
+  w.b.reading <- false;
+  for _ = 1 to 4 do ignore (arrive w fl_b 64) done
+
+(* A frame of client A's for client B waits for room in B's receive ring. What
+   A sent before it is answered all the same: a frontend that waits for room to
+   send may post nothing until then. *)
 let answers w =
   let fl = to_server w ~sport:37100 and fl_b = to_server w ~sport:37101 ~from:(fun w -> w.b) in
-  let p = w.b.p in
-  let answered () =
-    let ring = Io_page.to_cstruct (Option.get (Xen_os.Xen.granted p.tx_gref)) in
-    Int32.to_int (Cstruct.LE.get_uint32 ring 8) in
-  w.b.reading <- false;
-  for _ = 1 to 4 do ignore (arrive w fl_b 64) done;
-  let arp = arp_request ~mac:w.b.mac ~ip:w.b.ip () in
-  let before = answered () and got = List.length p.got in
-  let frames k = List.init k (fun _ -> one_slot (data fl_b 1448)) in
-  let arp = { d = arp; gso = 0; blank = false; f = lay_out ~flags:0 ~gso_size:0 [ (0, String.length arp) ] arp } in
-  send w w.b (frames 100 @ [ arp ] @ frames 100);
-  let n = answered () - before in
-  if n < 101 || n = 201 then bad "%d of the client's 201 frames are answered while the firewall waits to answer the 101st" n;
+  let to_b = flow w.a b_ip ~sport:7000 ~dport:80 in
+  b_full w fl_b;
+  let before = answered w.a in
+  let frames k = List.init k (fun _ -> one_slot (data fl 1448)) in
+  send w w.a (frames 100 @ [ one_slot (data to_b 100) ] @ frames 100);
+  let n = answered w.a - before in
+  if n < 101 || n = 201 then bad "%d of client A's 201 frames are answered while the 101st waits" n;
   w.b.reading <- true;
   turn w;
-  if not (List.exists (fun f -> Wire.be16 (bytes_of f) 12 = 0x0806) (List.filteri (fun i _ -> i < List.length p.got - got) p.got)) then
-    bad "the client gets no ARP reply";
+  let n = answered w.a - before in
+  if n <> 201 then bad "%d of client A's 201 frames are answered once client B takes its own" n;
   goes_on w fl;
   goes_on w fl_b;
-  "a client's frames are answered while the firewall waits to answer its ARP request"
+  "a client's frames are answered while one of them waits for another client"
+
+(* Client B asks for the firewall's address while it takes nothing, and the
+   answer waits for one of its receive requests. Nothing else does: what B
+   sends is taken, more requests among it, which are given no more answers
+   than that one while it waits, and the other clients' frames pass. A Mirage
+   client that sends from its own listen loop takes nothing until there is
+   room in its transmit ring. Then B takes its frames again, or it shuts down
+   and starts anew. *)
+let arp how w =
+  let fl = to_server w ~sport:37150 and fl_b = to_server w ~sport:37151 ~from:(fun w -> w.b) in
+  let ask =
+    let d = arp_request ~mac:w.b.mac ~ip:w.b.ip () in
+    { d; gso = 0; blank = false; f = lay_out ~flags:0 ~gso_size:0 [ (0, String.length d) ] d } in
+  let frames k = List.init k (fun _ -> one_slot (data fl_b 1448)) in
+  let replies () = List.length (List.filter (fun f -> Wire.be16 (bytes_of f) 12 = 0x0806) w.b.p.got) in
+  b_full w fl_b;
+  let before = answered w.b in
+  w.b.p.got <- [];
+  send w w.b (frames 100 @ [ ask; ask ] @ frames 100 @ [ ask ]);
+  let n = answered w.b - before in
+  if n <> 203 then bad "%d of the client's 203 frames are answered while the answer to its ARP requests waits" n;
+  let n = arrive w fl 5 in
+  if n <> 5 then bad "5 frames for another client meanwhile: %d arrive" n;
+  (match how with
+   | `Reads ->
+     w.b.reading <- true;
+     turn w;
+     if replies () <> 1 then bad "%d ARP replies to three requests" (replies ());
+     w.b.p.got <- [];
+     send w w.b [ ask ];
+     if replies () <> 1 then bad "%d ARP replies to the next request" (replies ());
+     goes_on w fl;
+     goes_on w fl_b
+   | `Leaves ->
+     client_leaves w w.b;
+     goes_on w fl;
+     w.b <- client_arrives w.router ~dom:dom_b2 ~ip:b_ip ~mac:mac_b ~gso:true [ "action=accept" ];
+     turn w;
+     goes_on w (to_server w ~sport:37152 ~from:(fun w -> w.b)));
+  "only the answer waits for a client that asks for the firewall's address and takes nothing"
+  ^ (match how with `Reads -> "" | `Leaves -> ", until it shuts down")
 
 (* The netvm is replaced before it has said its address: it takes the request
    for that and does not answer. A frame of client A's waits for it. *)
@@ -318,7 +363,7 @@ let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("pause", pause `At_once, both);
     ("slowly", pause `Slowly, both); ("together", pause `Together, both); ("order", order, both); ("late", late, both);
-    ("answers", answers, both); ("unknown", unknown, both);
+    ("answers", answers, both); ("arp", arp `Reads, both); ("arp-gone", arp `Leaves, both); ("unknown", unknown, both);
     ("index", breaks `Index, both); ("status", breaks `Status, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
