@@ -3,8 +3,10 @@
    summed); the listen loops' wake-ups and the frames received per wake-up;
    the event-channel notifications sent, the grant copies made and the
    hypercalls that made them (patches/mirage-net-xen/10 batches them); minor
-   and major collections; the NAT table's entries; and the packets dropped
-   because memory was short. From counters mirage-net-xen keeps for it
+   and major collections; the NAT table's entries; the memory that holds
+   frames for clients which have not taken them yet, and the frames dropped
+   because one of them held too much; and the packets dropped because memory
+   was short. From counters mirage-net-xen keeps for it
    (Netif.Totals, patches/mirage-net-xen/03) and others the firewall keeps
    anyway. On Xen a forwarder pays per frame and per wake-up more than per
    byte, so this is what its CPU goes to. *)
@@ -22,6 +24,8 @@ type t = {
   notifications : int;
   grant_copies : int;
   copy_hypercalls : int;
+  waiting : int; (* bytes, now *)
+  waiting_dropped : int;
   minor : int;
   major : int;
   memory_drops : int;
@@ -39,6 +43,8 @@ let take ~now =
     notifications = !Netif.Totals.notifications;
     grant_copies = !Netif.Totals.grant_copies;
     copy_hypercalls = !Netif.Totals.copy_hypercalls;
+    waiting = !Netif.Totals.waiting;
+    waiting_dropped = !Netif.Totals.waiting_dropped;
     minor = gc.Gc.minor_collections;
     major = gc.Gc.major_collections;
     memory_drops = !Memory_pressure.critical_drops;
@@ -63,7 +69,7 @@ let line ~prev:p ~cur:c ~nat:(tcp, udp, icmp) =
   Printf.sprintf
     "[net] %s, %s; %s, %s; wakes uplink=%.0f/s clients=%.0f/s frames/wake=%.2f; \
      notifications=%.0f/s grant-copies=%.0f/s in %.0f/s hypercalls; gc minor=%d major=%d; nat tcp=%d udp=%d \
-     icmp=%d; memory-drops=%d"
+     icmp=%d; client-queues=%dKB dropped=%d; memory-drops=%d"
     (part "uplink-rx" secs (c.uplink.rx_frames - p.uplink.rx_frames) (c.uplink.rx_bytes - p.uplink.rx_bytes))
     (part "uplink-tx" secs (c.uplink.tx_frames - p.uplink.tx_frames) (c.uplink.tx_bytes - p.uplink.tx_bytes))
     (part "client-rx" secs (c.clients.rx_frames - p.clients.rx_frames) (c.clients.rx_bytes - p.clients.rx_bytes))
@@ -72,7 +78,8 @@ let line ~prev:p ~cur:c ~nat:(tcp, udp, icmp) =
     (per_wake c p)
     (rate c.notifications p.notifications) (rate c.grant_copies p.grant_copies)
     (rate c.copy_hypercalls p.copy_hypercalls)
-    (c.minor - p.minor) (c.major - p.major) tcp udp icmp (c.memory_drops - p.memory_drops)
+    (c.minor - p.minor) (c.major - p.major) tcp udp icmp ((c.waiting + 1023) / 1024)
+    (c.waiting_dropped - p.waiting_dropped) (c.memory_drops - p.memory_drops)
 
 (* Log the line every [interval] for ever. Nothing in here may end or fail:
    it runs beside the firewall, under Lwt.async. *)

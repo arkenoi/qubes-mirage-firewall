@@ -117,6 +117,13 @@ https://www.qubes-os.org/doc/software-update-dom0/ says:
 > there are no significant security implications in this choice. By default,
 > this role is assigned to the firewallvm.
 
+### Slow and paused clients
+
+A client that does not take its frames, because it is paused or busy, does not hold up the others.
+The firewall keeps up to 512 KB for such a client, and up to 4 MB for all of them together, and drops what goes beyond that, as a Linux `sys-firewall` does.
+The `[net]` line in its log, once a minute, shows how much is waiting (`client-queues`) and how many frames were dropped (`dropped`).
+A download that is faster than its client loses a few frames in this way all the time; that is how TCP finds its pace.
+
 ### Configure firewall with OpenBSD-like netvm
 
 OpenBSD is currently unable to be used as netvm, so if you want to use a BSD as your sys-net VM, you'll need to set its netvm to qubes-mirage-firewall (see https://github.com/mirage/qubes-mirage-firewall/issues/146 for more information).

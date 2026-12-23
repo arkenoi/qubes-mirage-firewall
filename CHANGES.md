@@ -108,6 +108,13 @@
   that is a unikernel may post such a request only once the firewall has taken what it sends:
   then neither went on, and with the next frame from the netvm for that client nobody else got
   anything either. Now only the reply waits, one for each client.
+* The firewall does not wait for a client to take its frames (patch 29). What a client has
+  posted no receive requests for waits in a queue of its own, up to 512 KB of it and 4 MB for
+  all clients together; what goes beyond that is dropped, as Linux's netback does it. The
+  uplink's listen loop had waited instead: a client that took nothing, a paused qube say,
+  stopped everybody's downloads as soon as the netvm had some 250 frames for it, and a slow one
+  held them all to its own pace. Two clients on MirageOS' own stack with TCP both ways between
+  them stopped each other for good, and then everybody else.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed, as before, but a client whose
@@ -188,8 +195,8 @@
   (below that, another collection, at most one every 10 ms).
 * Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
   and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
-  sent, grant copies, minor and major collections, NAT entries and packets dropped for want of
-  memory.
+  sent, grant copies, minor and major collections, NAT entries, what waits for slow clients and
+  the frames dropped for them, and packets dropped for want of memory.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

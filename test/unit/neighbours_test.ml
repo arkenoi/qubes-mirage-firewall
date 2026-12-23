@@ -185,15 +185,21 @@ let answered c =
   let ring = Io_page.to_cstruct (Option.get (Xen_os.Xen.granted c.p.tx_gref)) in
   Int32.to_int (Cstruct.LE.get_uint32 ring 8)
 
+(* the memory that holds frames for clients, and the frames there was no room
+   for *)
+let waiting () = !Netif.Totals.waiting
+let dropped () = !Netif.Totals.waiting_dropped
+
 (* Client B takes nothing: whatever is for it waits for one of its receive
    requests *)
 let b_full w fl_b =
   w.b.reading <- false;
   for _ = 1 to 4 do ignore (arrive w fl_b 64) done
 
-(* A frame of client A's for client B waits for room in B's receive ring. What
-   A sent before it is answered all the same: a frontend that waits for room to
-   send may post nothing until then. *)
+(* A frame of client A's for client B waits for room in B's receive ring.
+   Whatever A sends is answered all the same: a frontend that waits for room
+   to send may post nothing until then. And B gets the frame once it takes its
+   own again. *)
 let answers w =
   let fl = to_server w ~sport:37100 and fl_b = to_server w ~sport:37101 ~from:(fun w -> w.b) in
   let to_b = flow w.a b_ip ~sport:7000 ~dport:80 in
@@ -202,22 +208,21 @@ let answers w =
   let frames k = List.init k (fun _ -> one_slot (data fl 1448)) in
   send w w.a (frames 100 @ [ one_slot (data to_b 100) ] @ frames 100);
   let n = answered w.a - before in
-  if n < 101 || n = 201 then bad "%d of client A's 201 frames are answered while the 101st waits" n;
+  if n <> 201 then bad "%d of client A's 201 frames are answered while the 101st waits" n;
+  w.b.p.got <- [];
   w.b.reading <- true;
   turn w;
-  let n = answered w.a - before in
-  if n <> 201 then bad "%d of client A's 201 frames are answered once client B takes its own" n;
+  let n = List.length (List.filter (fun f -> Wire.be16 (bytes_of f) 34 = 7000) w.b.p.got) in
+  if n <> 1 then bad "client B gets client A's frame %d times once it takes its own" n;
   goes_on w fl;
   goes_on w fl_b;
   "a client's frames are answered while one of them waits for another client"
 
 (* Client B asks for the firewall's address while it takes nothing, and the
-   answer waits for one of its receive requests. Nothing else does: what B
-   sends is taken, more requests among it, which are given no more answers
-   than that one while it waits, and the other clients' frames pass. A Mirage
-   client that sends from its own listen loop takes nothing until there is
-   room in its transmit ring. Then B takes its frames again, or it shuts down
-   and starts anew. *)
+   answers wait for its receive requests. Nothing else does: what B sends is
+   taken, and the other clients' frames pass. A Mirage client that sends from
+   its own listen loop takes nothing until there is room in its transmit
+   ring. Then B takes its frames again, or it shuts down and starts anew. *)
 let arp how w =
   let fl = to_server w ~sport:37150 and fl_b = to_server w ~sport:37151 ~from:(fun w -> w.b) in
   let ask =
@@ -237,7 +242,7 @@ let arp how w =
    | `Reads ->
      w.b.reading <- true;
      turn w;
-     if replies () <> 1 then bad "%d ARP replies to three requests" (replies ());
+     if replies () <> 3 then bad "%d ARP replies to three requests" (replies ());
      w.b.p.got <- [];
      send w w.b [ ask ];
      if replies () <> 1 then bad "%d ARP replies to the next request" (replies ());
@@ -249,8 +254,142 @@ let arp how w =
      w.b <- client_arrives w.router ~dom:dom_b2 ~ip:b_ip ~mac:mac_b ~gso:true [ "action=accept" ];
      turn w;
      goes_on w (to_server w ~sport:37152 ~from:(fun w -> w.b)));
-  "only the answer waits for a client that asks for the firewall's address and takes nothing"
+  "only the answers wait for a client that asks for the firewall's address and takes nothing"
   ^ (match how with `Reads -> "" | `Leaves -> ", until it shuts down")
+
+(* The netvm sends to both clients in turn, and client B takes its frames
+   only now and then, or never. Client A does not notice: each of its frames
+   arrives in the turn that brought it, and what it sends reaches the netvm. *)
+let apart how w =
+  let fl = to_server w ~sport:37700 and fl_b = to_server w ~sport:37701 ~from:(fun w -> w.b) in
+  let from_b = ref 0 and late = ref 0 and stuck = ref 0 in
+  w.b.reading <- false;
+  w.b.p.got <- [];
+  for t = 1 to 60 do
+    w.a.p.got <- [];
+    let sent = ref 0 in
+    for _ = 1 to 30 do
+      List.iter (fun fl -> if Nv.posted w.nv > 0 then begin
+          Nv.send w.nv (down fl 1000);
+          if fl.from == w.a then incr sent
+        end) [ fl_b; fl ]
+    done;
+    turn w;
+    if !sent < 30 then incr stuck;
+    if List.length w.a.p.got <> 30 then incr late;
+    from_b := !from_b + reach w fl 5;
+    match how with
+    | `Every n when t mod n = 0 -> w.b.reading <- true; turn w; w.b.reading <- false
+    | _ -> ()
+  done;
+  if !stuck > 0 then bad "in %d of 60 turns the firewall leaves the netvm no room for 60 frames" !stuck;
+  if !late > 0 then bad "in %d of 60 turns client A does not get its 30 frames" !late;
+  if !from_b <> 300 then bad "%d of client A's 300 frames reach the netvm" !from_b;
+  w.b.reading <- true;
+  turn w;
+  goes_on w fl;
+  goes_on w fl_b;
+  match how with
+  | `Never -> "a client gets its frames at once while another one takes none"
+  | `Every n -> Printf.sprintf "a client gets its frames at once while another one takes its own every %dth turn" n
+
+(* [n] numbered frames of the server's for the client on the connection, which
+   takes nothing: the numbers *)
+let numbered w fl n =
+  let seqs = List.init n (fun k -> 9000 + (1000 * k)) in
+  fl.from.p.got <- [];
+  fl.from.reading <- false;
+  List.iteri (fun k seq -> Nv.send w.nv (down ~seq fl 1000); if k mod 50 = 49 then turn w) seqs;
+  seqs
+
+(* Client B takes nothing while the netvm sends it 2,000 frames. Its receive
+   ring takes 256, up to 512 KB wait in the firewall's memory, and the others
+   are dropped. When it takes its frames again, it gets those that waited, in
+   order and without a gap, and nothing is held any more. *)
+let kept w =
+  let fl = to_server w ~sport:37800 ~from:(fun w -> w.b) in
+  let before = dropped () in
+  let seqs = numbered w fl 2000 in
+  let held = waiting () and lost = dropped () - before in
+  if held > 512 * 1024 || held < 510 * 1024 then bad "%d bytes are held for a client that takes nothing" held;
+  w.b.reading <- true;
+  turn w;
+  let got = List.rev_map (fun f -> Wire.be32 (bytes_of f) 38) w.b.p.got in
+  let n = List.length got in
+  if n + lost <> 2000 then bad "of 2000 frames the client gets %d, and %d are counted as dropped" n lost;
+  if got <> List.filteri (fun k _ -> k < n) seqs then bad "the client does not get the first %d frames in order" n;
+  if waiting () <> 0 then bad "%d bytes are still held" (waiting ());
+  goes_on w fl;
+  "what a client has not taken waits for it, 512 KB at most"
+
+(* As above, while others hold most of the 4 MB there are for all clients: B
+   is given half of what they leave, so that the next one gets a share too. *)
+let share w =
+  let fl = to_server w ~sport:37810 ~from:(fun w -> w.b) in
+  let all = 4 * 1024 * 1024 and others = 3500 * 1024 in
+  Netif.Totals.waiting := waiting () + others;
+  ignore (numbered w fl 1000);
+  let held = waiting () - others and half = (all - others) / 2 in
+  if abs (held - half) > 1500 then bad "%d bytes are held for a client while others leave %d" held (all - others);
+  w.b.reading <- true;
+  turn w;
+  Netif.Totals.waiting := waiting () - others;
+  if waiting () <> 0 then bad "%d bytes are still held" (waiting ());
+  goes_on w fl;
+  "all clients share the memory in which frames wait"
+
+(* Frames of all sizes for client B, twice, aggregated ones among them and
+   ones with a blank checksum: first it takes each at once, then only now and
+   then. The second time it gets what it got the first time, with the same
+   flags and segment sizes and in the same order, but for the frames that are
+   counted as dropped. *)
+let mixed w =
+  let fl = to_server w ~sport:37820 ~from:(fun w -> w.b) in
+  let frames = List.init 1500 (fun k ->
+      let n = match int 4 with 0 -> 1449 + int 62000 | 1 -> 1449 + int 3000 | 2 -> int 100 | _ -> int 1449 in
+      let d = down ~seq:(70000 * k) fl n and gso = if n > 1448 then 1448 else 0 in
+      if int 2 = 0 then (Wire.blank d, 3, gso) else (d, 1, gso)) in
+  let pass ~pauses =
+    w.b.p.got <- [];
+    w.b.reading <- not pauses;
+    List.iteri (fun k (frame, flags, gso_size) ->
+        if pauses && k > 300 && int 20 = 0 then w.b.reading <- not w.b.reading;
+        if int 10 = 0 || Nv.posted w.nv < 20 then turn w;
+        Nv.send w.nv ~flags ~gso_size frame) frames;
+    w.b.reading <- true;
+    turn w;
+    List.rev_map (fun f -> (bytes_of f, first_flags f, gso_of f)) w.b.p.got in
+  let before = dropped () in
+  let all = pass ~pauses:false in
+  if List.length all <> 1500 || dropped () <> before then bad "%d of 1500 frames arrive at once" (List.length all);
+  let some = pass ~pauses:true in
+  let rec within a b = match (a, b) with
+    | [], _ -> true
+    | _, [] -> false
+    | x :: a', y :: b' -> if x = y then within a' b' else within a b' in
+  let lost = dropped () - before in
+  if not (within some all) then bad "the client gets other frames when it pauses, or in another order";
+  if List.length some + lost <> 1500 then bad "it gets %d of 1500 frames, and %d are counted as dropped" (List.length some) lost;
+  if lost = 0 || lost > 1300 then bad "%d of 1500 frames are dropped, which tests nothing" lost;
+  if waiting () <> 0 then bad "%d bytes are still held" (waiting ());
+  goes_on w fl;
+  "frames of all sizes wait for a client that pauses, and reach it as they are"
+
+(* Client B claims more receive requests than its ring holds, while frames
+   wait for it. Its device is closed, what waited is let go, and the others
+   go on. *)
+let broken w =
+  let fl = to_server w ~sport:37830 and fl_b = to_server w ~sport:37831 ~from:(fun w -> w.b) in
+  ignore (numbered w fl_b 400);
+  if waiting () = 0 then bad "nothing waits for the client";
+  let ring = Io_page.to_cstruct (Option.get (Xen_os.Xen.granted w.b.p.rx_gref)) in
+  set_dom w.b.p.dom;
+  Cstruct.LE.set_uint32 ring 0 (Int32.add (Cstruct.LE.get_uint32 ring 0) 1000l);
+  Xen_os.Eventchn.notify () w.b.p.port;
+  turn w;
+  if waiting () <> 0 then bad "%d bytes are held for a client whose device is closed" (waiting ());
+  goes_on w fl;
+  "a client breaks the ring protocol while frames wait for it"
 
 (* The netvm is replaced before it has said its address: it takes the request
    for that and does not answer. A frame of client A's waits for it. *)
@@ -349,12 +488,14 @@ let gone who w =
     | `Netvm -> ignore (arrive w fl_b 100)
     | `Client -> send w w.a (List.init 100 (fun _ -> one_slot (data to_b 100)))
   done;
+  if waiting () = 0 then bad "nothing waits for the client";
   client_leaves w w.b;
+  if waiting () <> 0 then bad "%d bytes are held for a client that has left" (waiting ());
   goes_on w fl;
   w.b <- client_arrives w.router ~dom:dom_b2 ~ip:b_ip ~mac:mac_b ~gso:true [ "action=accept" ];
   turn w;
   goes_on w (to_server w ~sport:38002 ~from:(fun w -> w.b));
-  Printf.sprintf "a client shuts down while a frame of %s waits for its receive slots, and starts again"
+  Printf.sprintf "a client shuts down while frames of %s wait for its receive slots, and starts again"
     (match who with `Netvm -> "the netvm's" | `Client -> "another client's")
 
 (* Ten netvms, one after the other. There are 2,040 grants for all pages
@@ -406,6 +547,8 @@ let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("pause", pause `At_once, both);
     ("slowly", pause `Slowly, both); ("together", pause `Together, both); ("order", order, both); ("late", late, both);
+    ("apart", apart `Never, both); ("apart-10", apart (`Every 10), both); ("apart-20", apart (`Every 20), both);
+    ("kept", kept, both); ("share", share, both); ("mixed", mixed, both); ("broken", broken, both);
     ("answers", answers, both); ("arp", arp `Reads, both); ("arp-gone", arp `Leaves, both); ("unknown", unknown, both);
     ("index", breaks `Index, both); ("status", breaks `Status, both); ("pages", breaks ~pages:true `Index, [ true ]);
     ("grant", grant, both);
