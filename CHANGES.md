@@ -107,6 +107,9 @@
   neither went on.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
+* A netvm that breaks the ring protocol has its device closed as well, and a client whose frame
+  waited for room there goes on at once, not only with the next netvm (patches 07 and 28). An
+  answer with a status there is not counts as that; it ended the firewall.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

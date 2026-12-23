@@ -62,9 +62,10 @@ let base = ref 0
 let nothing_shared () =
   if grants () <> !base then bad "%d pages still shared with the netvm that left" (grants () - !base)
 
-(* another netvm takes the place of this one *)
-let next_netvm ?(dom = dom_nv2) w =
-  if not (netvm_leaves w) && w.router.client_gso then bad "the old uplink did not stop";
+(* another netvm takes the place of this one, whose uplink may be [closed]
+   already *)
+let next_netvm ?(dom = dom_nv2) ?(closed = false) w =
+  if not (netvm_leaves w) && w.router.client_gso && not closed then bad "the old uplink did not stop";
   nothing_shared ();
   w.unanswered <- [||]; (* there is nobody to answer them *)
   w.answering <- true;
@@ -193,6 +194,29 @@ let unknown w =
   goes_on w fl_b;
   "the netvm is replaced before it has said its address, with a client's frame waiting for that"
 
+(* The netvm breaks the rings' protocol, while a frame of client A's waits for
+   room in the uplink's: it has answered more than there was, or with a status
+   there is not. That closes the uplink, and what waited for it is lost, but
+   client A goes on: with client B at once, and with the next netvm. *)
+let breaks how w =
+  let fl = to_server w ~sport:37300 and fl_b = to_server w ~sport:37301 ~from:(fun w -> w.b) in
+  let to_b = flow w.a b_ip ~sport:7000 ~dport:80 in
+  w.answering <- false;
+  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  (match how with
+   | `Index -> Cstruct.LE.set_uint32 w.nv.ring 8 (Int32.of_int (w.nv.answered + 1000)); Nv.event w.nv
+   | `Status -> Nv.answer w.nv [ (0, 2) ]);
+  turn w;
+  w.b.p.got <- [];
+  send w w.a (List.init 5 (fun _ -> one_slot (data to_b 100)));
+  let k = List.length w.b.p.got in
+  if k <> 5 then bad "5 frames for another client after that: %d arrive" k;
+  next_netvm ~closed:true w;
+  goes_on w fl;
+  goes_on w fl_b;
+  Printf.sprintf "the netvm %s, with the uplink's ring full (%d frames sent): the clients go on"
+    (match how with `Index -> "answers more than there was" | `Status -> "answers with a status there is not") n
+
 (* Client B takes nothing any more, and with its receive ring full it shuts
    down while one of the listen loops waits for room there: the uplink's,
    with a frame of the netvm's, or client A's, with one of its. Then B starts
@@ -263,6 +287,7 @@ let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("late", late, both);
     ("answers", answers, both); ("unknown", unknown, both);
+    ("index", breaks `Index, both); ("status", breaks `Status, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
