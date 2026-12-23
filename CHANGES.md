@@ -42,9 +42,10 @@
   pseudo-header sum updated for the new addresses and goes on flagged blank to a peer that
   takes that (one that writes feature-ipv6-csum-offload and not feature-no-csum-offload, as
   Linux's netfront and netback do); for any other peer, a mirage-net-xen one among them, it is
-  completed once. data_validated is passed on as the sender said it. A packet with a wrong
-  IPv4 header checksum is left to the slow path. mirage-net-xen gives a listener each frame's
-  checksum flags and takes them on write (patches/mirage-net-xen/09).
+  completed once. data_validated is passed on as the sender said it (an aggregated frame goes
+  to a client with it in any case, see below). A packet with a wrong IPv4 header checksum is
+  left to the slow path. mirage-net-xen gives a listener each frame's checksum flags and takes
+  them on write (patches/mirage-net-xen/09).
 * Grant copies in batches, one GNTTABOP_copy hypercall for many, as Linux's netback makes
   them (mirage-xen's Import.Batch, patches/mirage-xen/01; patches/mirage-net-xen/10): the
   frames a drain of the uplink writes to clients wait in a batch, each from a page of its own
@@ -97,6 +98,12 @@
   room in it (patch 22). Nothing woke that writer any more, and a writer is a listen loop:
   with the uplink's, no frame from the netvm reached any client, with another client's none of
   that client's got through, until a new vif was given the old one's event channel port.
+* An aggregated (GSO) frame goes to a client flagged data_validated, whatever its sender said
+  of its checksum and also when the firewall computed that itself, as Linux's netback flags
+  every one (patch 25). Windows' driver cuts such a frame into segments, each with the TCP
+  checksum of the whole, and makes that anew only if the flag is there: without it a Windows
+  client dropped every segment as damaged, and a download crept along by single segments sent
+  again. Linux's netfront takes such a frame either way.
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
   cut into segments for it; it was dropped with a warning for each one, and a header-only
   frame went to the client in its place. Other packets too big for don't-fragment are still
@@ -123,6 +130,12 @@
   away or are replaced while the firewall waits for them. After that every frame has to pass
   at once, both ways, with nothing sent after it to push it on, and no page may still be
   shared with a netvm that has left.
+* test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
+  receiver.c, transcribed in test/unit/windows_rx.ml), with five settings of its adapter and
+  with and without the features its frontend announces. A download from a Linux netvm, in
+  single segments and in frames of up to 64 KB, by the fast path and by the slow one, whatever
+  the netvm says of the checksums, and with --client-gso another client's aggregated frames:
+  every byte has to come through the driver.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every

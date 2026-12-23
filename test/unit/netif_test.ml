@@ -299,15 +299,16 @@ let () =
            (String.concat " " (List.rev_map (fun s -> Printf.sprintf "%c%d" s.[59] (String.length s)) !got)))
     (List.rev_map (fun s -> (s.[59], String.length s)) !got = [ ('p', 60); ('q', 5000); ('r', 60) ]);
   (* its descriptor, byte for byte as xen/io/netif.h has it: after the
-     first response, which is flagged for it, of type GSO (1), none after
-     it, the segments' size, the protocol TCPv4 (1). Linux's netfront takes
-     TCPv6's number (2) for this frame too, but then its stack will not
-     segment it (tcp4_gso_segment). *)
+     first response, which is flagged for it (extra_info 8, more_data 4)
+     and, though nothing was said of the frame's checksum, data_validated
+     (1); of type GSO (1), none after it, the segments' size, the protocol
+     TCPv4 (1). Linux's netfront takes TCPv6's number (2) for this frame
+     too, but then its stack will not segment it (tcp4_gso_segment). *)
   let hex s = String.concat " " (List.map (fun c -> Printf.sprintf "%02x" (Char.code c)) (List.of_seq (String.to_seq s))) in
   let flags s = Char.code s.[4] and status s = Char.code s.[6] lor (Char.code s.[7] lsl 8) in
   check (Printf.sprintf "batch: the aggregated one's responses (%s, %s) and between them its GSO descriptor: 1,460 bytes a segment, TCPv4 (%s)"
            (hex first) (hex second) (hex descriptor))
-    (flags first land 12 = 12 && status first = 4096 && flags second land 12 = 0 && status second = 904
+    (flags first = 13 && status first = 4096 && flags second = 0 && status second = 904
      && String.sub descriptor 0 6 = "\001\000\xb4\x05\001\000");
   (* the other way: three frames from the client in one drain of the
      firewall's backend, one hypercall; the third's copy fails (the first

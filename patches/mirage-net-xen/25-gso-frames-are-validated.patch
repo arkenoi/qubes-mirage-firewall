@@ -1,0 +1,39 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index f320309..4b1339e 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -677,9 +677,16 @@ module Unified_TX_Ops = struct
+               } in
+               let has_more = (rest <> []) in
+               let is_first = (offset = 0) in
++              (* PATCH (qubes-mirage-firewall): a GSO frame is always flagged
++                 data_validated, as Linux's netback flags every one. Windows'
++                 driver cuts the frame into segments, each with the whole
++                 frame's TCP checksum, and makes that anew only if the flag
++                 is there: without it all of them are dropped as damaged.
++                 Linux's netfront, which cuts nothing, takes a GSO frame for
++                 undamaged whatever the flags say. *)
+               let flags =
+                 Flags.((if has_more then more_data else empty)
+-                       ++ (if is_first && use_gso then extra_info else empty)
++                       ++ (if is_first && use_gso then extra_info ++ rx_data_validated else empty)
+                        ++ (if is_first then csum_flags else empty))
+               in
+               Copies.add_fix t ~slot:slot_id ~req_id:req.RX.Request.id ~flags ~k;
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 1d7bc6e..589ee73 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -99,8 +99,10 @@ module Make (C : S.CONFIGURATION) : sig
+     t -> csum:int -> gso_size:int -> size:int -> (Cstruct.t -> int) -> (unit, error) result Lwt.t
+   (** [write] that flags the frame with [csum] (one of {!Csum}); [gso_size],
+       if not 0, caps the segment size a GSO descriptor asks the peer for.
+-      [Csum.blank] needs {!peer_takes_csum_blank}: raises Invalid_argument
+-      otherwise. *)
++      A frame that gets a descriptor is flagged {!Csum.validated} also with
++      {!Csum.none}, as a peer that cuts it needs the flag to make the
++      segments' checksums. [Csum.blank] needs {!peer_takes_csum_blank}:
++      raises Invalid_argument otherwise. *)
+ 
+   (** {2 Aggregated (GSO) frames}
+ 

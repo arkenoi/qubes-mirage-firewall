@@ -23,19 +23,19 @@
      independently of the firewall's code: with GSO, the same frame as
      the firewall's rewrite gives it (MACs, the client's address and port,
      TTL less one, both checksums recomputed over the whole frame here),
-     its first slot flagged data_validated (as the netvm flagged it) and
-     not csum_blank, a descriptor exactly when it is longer than the
-     link, carrying the netvm's segment size if that is from 536 up to
-     the link's own and the link's otherwise; without GSO, the frames
-     that fit unchanged in the same way and each longer one cut into
-     segments as Linux's tcp_gso_segment cuts it at the link's size (here
-     too), with both checksums right. And for both: every connection's
-     payload bytes, in order, are the netvm's; Linux's netfront would take
-     every frame; the uplink's receive pages all come back. With -out the
-     client's receive slots are written to FILE in the same format (for
-     qubes-mirage-tor's netfront test). With -client-gso the firewall runs
-     with --client-gso, which changes nothing for what comes from the
-     netvm.
+     its first slot flagged data_validated (as the netvm flagged it, and
+     as every frame with a descriptor is) and not csum_blank, a
+     descriptor exactly when it is longer than the link, carrying the
+     netvm's segment size if that is from 536 up to the link's own and
+     the link's otherwise; without GSO, the frames that fit unchanged in
+     the same way and each longer one cut into segments as Linux's
+     tcp_gso_segment cuts it at the link's size (here too), with both
+     checksums right. And for both: every connection's payload bytes, in
+     order, are the netvm's; Linux's netfront would take every frame; the
+     uplink's receive pages all come back. With -out the client's receive
+     slots are written to FILE in the same format (for qubes-mirage-tor's
+     netfront test). With -client-gso the firewall runs with --client-gso,
+     which changes nothing for what comes from the netvm.
    gro_replay.exe -bench [-clnogso] [-mb N] CAPTURE CASE
      the firewall's cost per MB of payload of case CASE, replayed over and
      over, as pipeline.exe counts it. *)
@@ -91,9 +91,9 @@ let rewrite d =
 (* The fast path leaves a segment with two SACK blocks or more to the slow
    path, which parses and marshals it with mirage-tcpip's options: the
    blocks come back in reverse order (fast_path.ml), the frame is flagged
-   with nothing (a checksum it computed itself) and a GSO descriptor gets
-   the link's own segment size, the netvm's not carried there. Pinned, so
-   that a change shows. *)
+   with nothing (a checksum it computed itself) unless it goes with a GSO
+   descriptor, and that gets the link's own segment size, the netvm's not
+   carried there. Pinned, so that a change shows. *)
 let slow_path d = sack_blocks d <> None
 
 let failures = ref 0
@@ -269,8 +269,8 @@ let () =
               let e = if slow then reverse_sack (rewrite din) else rewrite din in
               if dout <> e then bad "frame %d: not the rewrite of the netvm's (%s)" i (first_diff dout e);
               if not (ipv4_ok dout && tcp_ok dout) then bad "frame %d: a wrong checksum" i;
-              let fl = first_flags fo land 3 in
-              if fl <> (if slow then 0 else 1) then bad "frame %d: checksum flags %#x" i fl;
+              let fl = first_flags fo land 3 and wanted = if slow && String.length dout <= 14 + mtu then 0 else 1 in
+              if fl <> wanted then bad "frame %d: checksum flags %#x, not %#x" i fl wanted;
               let g = gso_of fo and gin = gso_of fi in
               let want =
                 if String.length dout <= 14 + mtu then 0
