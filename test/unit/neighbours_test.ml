@@ -260,19 +260,24 @@ let arp how w =
 (* The netvm sends to both clients in turn, and client B takes its frames
    only now and then, or never. Client A does not notice: each of its frames
    arrives in the turn that brought it, and what it sends reaches the netvm. *)
-let apart how w =
+let apart ?(big = false) how w =
   let fl = to_server w ~sport:37700 and fl_b = to_server w ~sport:37701 ~from:(fun w -> w.b) in
-  let from_b = ref 0 and late = ref 0 and stuck = ref 0 in
+  let from_b = ref 0 and late = ref 0 and stuck = ref 0 and for_b = ref 0 in
+  let before = dropped () in
+  (* a big frame takes 12 pages and a descriptor: when 19 of them fill B's
+     ring, 9 requests are left, which are not enough for the next one *)
+  let to_b = down fl_b (if big then 33 * 1448 else 1000) and slots = if big then 13 else 1 in
   w.b.reading <- false;
   w.b.p.got <- [];
   for t = 1 to 60 do
     w.a.p.got <- [];
     let sent = ref 0 in
-    for _ = 1 to 30 do
-      List.iter (fun fl -> if Nv.posted w.nv > 0 then begin
-          Nv.send w.nv (down fl 1000);
-          if fl.from == w.a then incr sent
-        end) [ fl_b; fl ]
+    for k = 1 to 30 do
+      if (not big || k mod 10 = 0) && Nv.posted w.nv >= slots then begin
+        Nv.send w.nv ~gso_size:(if big then 1448 else 0) to_b;
+        incr for_b
+      end;
+      if Nv.posted w.nv > 0 then begin Nv.send w.nv (down fl 1000); incr sent end
     done;
     turn w;
     if !sent < 30 then incr stuck;
@@ -282,43 +287,52 @@ let apart how w =
     | `Every n when t mod n = 0 -> w.b.reading <- true; turn w; w.b.reading <- false
     | _ -> ()
   done;
-  if !stuck > 0 then bad "in %d of 60 turns the firewall leaves the netvm no room for 60 frames" !stuck;
+  if !stuck > 0 then bad "in %d of 60 turns the firewall leaves the netvm no room for its frames" !stuck;
   if !late > 0 then bad "in %d of 60 turns client A does not get its 30 frames" !late;
   if !from_b <> 300 then bad "%d of client A's 300 frames reach the netvm" !from_b;
   w.b.reading <- true;
   turn w;
+  let got = List.length w.b.p.got and lost = dropped () - before in
+  if !for_b < 180 then bad "the netvm could send client B only %d frames" !for_b;
+  if got + lost <> !for_b then bad "of %d frames client B gets %d, and %d are counted as dropped" !for_b got lost;
   goes_on w fl;
   goes_on w fl_b;
-  match how with
-  | `Never -> "a client gets its frames at once while another one takes none"
-  | `Every n -> Printf.sprintf "a client gets its frames at once while another one takes its own every %dth turn" n
+  Printf.sprintf "a client gets its frames at once while another one takes %s%s"
+    (match how with `Never -> "none" | `Every n -> Printf.sprintf "its own every %dth turn" n)
+    (if big then ", frames of 48 KB" else "")
 
 (* [n] numbered frames of the server's for the client on the connection, which
    takes nothing: the numbers *)
-let numbered w fl n =
+let numbered ?(len = 1000) w fl n =
   let seqs = List.init n (fun k -> 9000 + (1000 * k)) in
   fl.from.p.got <- [];
   fl.from.reading <- false;
-  List.iteri (fun k seq -> Nv.send w.nv (down ~seq fl 1000); if k mod 50 = 49 then turn w) seqs;
+  List.iteri (fun k seq -> Nv.send w.nv (down ~seq fl len); if k mod 50 = 49 then turn w) seqs;
   seqs
 
-(* Client B takes nothing while the netvm sends it 2,000 frames. Its receive
+(* Client B takes nothing while the netvm sends it 3,000 frames. Its receive
    ring takes 256, up to 512 KB wait in the firewall's memory, and the others
    are dropped. When it takes its frames again, it gets those that waited, in
-   order and without a gap, and nothing is held any more. *)
+   order and without a gap, and nothing is held any more. The next time it
+   gets as many again. The memory is more than the frames' bytes: with short
+   ones it is mostly what describes them, 30 words for each. *)
 let kept w =
   let fl = to_server w ~sport:37800 ~from:(fun w -> w.b) in
-  let before = dropped () in
-  let seqs = numbered w fl 2000 in
-  let held = waiting () and lost = dropped () - before in
-  if held > 512 * 1024 || held < 510 * 1024 then bad "%d bytes are held for a client that takes nothing" held;
-  w.b.reading <- true;
-  turn w;
-  let got = List.rev_map (fun f -> Wire.be32 (bytes_of f) 38) w.b.p.got in
-  let n = List.length got in
-  if n + lost <> 2000 then bad "of 2000 frames the client gets %d, and %d are counted as dropped" n lost;
-  if got <> List.filteri (fun k _ -> k < n) seqs then bad "the client does not get the first %d frames in order" n;
-  if waiting () <> 0 then bad "%d bytes are still held" (waiting ());
+  let most = 512 * 1024 in
+  let round len =
+    let before = dropped () in
+    let seqs = numbered ~len w fl 3000 in
+    let held = waiting () and lost = dropped () - before in
+    if held > most || held < most - 2048 then bad "%d bytes are held for a client that takes nothing" held;
+    w.b.reading <- true;
+    turn w;
+    let got = List.rev_map (fun f -> Wire.be32 (bytes_of f) 38) w.b.p.got in
+    let n = List.length got in
+    if n + lost <> 3000 then bad "of 3000 frames the client gets %d, and %d are counted as dropped" n lost;
+    if got <> List.filteri (fun k _ -> k < n) seqs then bad "the client does not get the first %d frames in order" n;
+    if (n - 256) * (54 + len + 240) > most then bad "%d frames with %d bytes of data have waited in %d bytes of memory" (n - 256) len held;
+    if waiting () <> 0 then bad "%d bytes are still held" (waiting ()) in
+  List.iter round [ 1000; 1000; 10; 1000 ];
   goes_on w fl;
   "what a client has not taken waits for it, 512 KB at most"
 
@@ -548,6 +562,7 @@ let cases =
   [ ("held", held, both); ("full", full, both); ("pause", pause `At_once, both);
     ("slowly", pause `Slowly, both); ("together", pause `Together, both); ("order", order, both); ("late", late, both);
     ("apart", apart `Never, both); ("apart-10", apart (`Every 10), both); ("apart-20", apart (`Every 20), both);
+    ("apart-big", apart ~big:true `Never, both); ("apart-big-10", apart ~big:true (`Every 10), both);
     ("kept", kept, both); ("share", share, both); ("mixed", mixed, both); ("broken", broken, both);
     ("answers", answers, both); ("arp", arp `Reads, both); ("arp-gone", arp `Leaves, both); ("unknown", unknown, both);
     ("index", breaks `Index, both); ("status", breaks `Status, both); ("pages", breaks ~pages:true `Index, [ true ]);

@@ -270,6 +270,36 @@ let () =
   write_s fc (frame 60 'f');
   check "batch: a frame outside a drain is copied and pushed at once"
     (calls () - c0 = 1 && get (N.test_rx_sring cl) 8 = rsp_prod0 + 6);
+  (* a client that has posted no receive request yet: a frame waits for it,
+     as long as its writer made it and not as long as it announced; one that
+     its writer could not make does not. Once the device is closed, nothing
+     is held for it, and nothing more is taken. *)
+  let held () = !Netif.Totals.waiting in
+  let cl, fc = client () in
+  let write_n c ~size len =
+    St.current := dom_fw;
+    match Lwt.state (N.write fc ~size (fun b -> Cstruct.memset b (Char.code c); len)) with
+    | Lwt.Return (Ok ()) -> true
+    | Lwt.Return (Error _) | Lwt.Fail _ | Lwt.Sleep -> false in
+  let before = held () in
+  let ok = List.map (fun (c, size, len, ok) -> write_n c ~size len = ok)
+      [ ('a', 1514, 60, true); ('b', 9000, 5000, true); ('c', 60, 0, true); ('d', 60, 61, false); ('e', 8192, 8192, true); ('f', 60, 60, true) ] in
+  check "waiting: nobody waits to write for a client that has posted nothing" (List.for_all Fun.id ok && held () > before);
+  drain ();
+  got := [];
+  St.current := dom_cl;
+  ignore (N.listen cl ~header_size:14 (fun f -> got := Cstruct.to_string f :: !got; Lwt.return_unit));
+  drain ();
+  check (Printf.sprintf "waiting: it gets the frames in order, as long as they are (%s)"
+           (String.concat " " (List.rev_map (fun s -> Printf.sprintf "%c:%d" s.[0] (String.length s)) !got)))
+    (List.rev !got = [ frame 60 'a'; frame 5000 'b'; frame 8192 'e'; frame 60 'f' ] && held () = before);
+  let _, fc = client () in
+  write_s fc (frame 60 'x');
+  let waited = held () > before in
+  N.test_close fc;
+  let left = held () in
+  write_s fc (frame 60 'y');
+  check "waiting: nothing is held for a device that is closed" (waited && left = before && held () = before);
   (* a device closed before the batch runs: its ring is left alone *)
   let cl, fc = batch_pair () in
   let rsp_prod0 = get (N.test_rx_sring cl) 8 in
