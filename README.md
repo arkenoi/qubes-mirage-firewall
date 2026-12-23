@@ -137,7 +137,7 @@ Linux clients make such frames by default once the firewall says it takes them (
 The rules and NAT decide about such a frame once.
 It then goes on in one piece to a netvm that takes it so, as a Linux `sys-net` does, or qubes-mirage-net started with its own `--client-gso=true`, and to another client qube that takes it.
 For any other, it is cut into segments of the size its sender chose.
-It takes at most 512 KB more memory, for what waits to be sent to the netvm.
+It takes at most 512 KB more memory for what waits to be sent to the netvm, and up to about 160 KB more for each client that is uploading while the netvm is slow to take it.
 
 It is off by default, and has not run on Xen yet. To try it, once the firewall works without it:
 

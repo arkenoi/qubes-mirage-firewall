@@ -12,8 +12,10 @@
 open Linux_netfront
 open World
 
-(* an ordinary frame in one slot, its checksum blank *)
-let one_slot d = { d; gso = 0; blank = true; f = lay_out ~gso_size:0 [ (0, String.length d) ] (Wire.blank d) }
+(* a frame that starts a page, its checksum blank: as few slots as can be,
+   one for an ordinary frame *)
+let paged ?(gso = 0) d = { d; gso; blank = true; f = lay_out ~gso_size:gso [ (0, String.length d) ] (Wire.blank d) }
+let one_slot d = paged d
 
 (* [k] frames of the server's on the connection, in one go: how many of them
    the client gets *)
@@ -137,11 +139,39 @@ let changes w =
   done;
   "the netvm is replaced ten times, and gives back every page each time"
 
+(* The netvm answers nothing for a while, and both clients send all they can,
+   first in ordinary frames and then, if they may, in frames of 64 KB. What
+   the firewall has written waits in the uplink's pages, which it keeps; what
+   it has read and not written, in each client's listen loop, a chunk of at
+   most 64 pages of frames. The README says how much memory that is. *)
+let waits w =
+  let on = w.router.client_gso in
+  let fls = [ to_server w ~sport:36100; to_server w ~sport:36101 ~from:(fun w -> w.b) ] in
+  let unsent () = Netif.Totals.(backends.rx_bytes - frontends.tx_bytes) in
+  let kept frame =
+    let before = unsent () in
+    w.answering <- false;
+    List.iter (fun fl -> ignore (fill w fl (fun () -> frame fl))) fls;
+    let each = (unsent () - before) / 2 and pages = grants () - !base - idle_uplink in
+    w.answering <- true;
+    turn w; (* it answers what it has read, *)
+    turn w; (* and takes what waited for that *)
+    if unsent () <> before then bad "%d bytes still wait once the netvm answers" (unsent () - before);
+    (pages, each) in
+  let expect what want (pages, each) =
+    if (pages, each) <> want then
+      bad "%s: %d pages at the uplink and %d bytes in each client's loop, not %d and %d" what pages each (fst want) (snd want) in
+  expect "ordinary frames" (128, 64 * 1514) (kept (fun fl -> one_slot (data fl 1448)));
+  if on then expect "aggregated frames" (2 * 128, 4 * 65226) (kept (fun fl -> paged ~gso:1448 (data ~segs:45 fl 65160)));
+  List.iter (goes_on w) fls;
+  if on then "what waits for a netvm that answers nothing: with aggregated frames 128 pages (512 KB) and, for each client, 160 KB more than with ordinary ones"
+  else "what waits for a netvm that answers nothing: 128 pages (512 KB) and, for each client, 95 KB"
+
 (* with --client-gso off, on *)
 let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("gone", gone `Netvm, both);
-    ("gone-client", gone `Client, both); ("changes", changes, both) ]
+    ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
    shown *)
