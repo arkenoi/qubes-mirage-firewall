@@ -74,6 +74,7 @@ let netvm_arrives ~dom config router =
   netvm_arrives ~gso:(not !arg_nogso) ~blank:(not !arg_noblank) ~dom config router
 let make_world ~client_gso () =
   make_world ~gso:(not !arg_nogso) ~blank:(not !arg_noblank) ~b_gso:(not !arg_clnogso) ~client_gso ()
+let netvm_leaves w = if not (netvm_leaves w) then bad "the uplink did not stop"
 
 (* ---- what is to become of it ---- *)
 

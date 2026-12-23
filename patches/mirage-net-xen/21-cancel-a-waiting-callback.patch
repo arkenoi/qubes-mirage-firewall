@@ -1,0 +1,56 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 01e9def..7320db9 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -775,13 +775,26 @@ module Unified_TX_Ops = struct
+      loop, waits, and may do so for the loop itself: what it sends on this
+      device (an ARP or ICMP reply) has its turn after a client's frame that
+      waits for room, which only responses make. So they are taken at each
+-     event for as long as [p] waits. [after] is the last event seen. *)
++     event for as long as [p] waits. [after] is the last event seen.
++
++     Cancelled, it fails only once the whole cancel is over. Lwt.cancel marks
++     every wait it finds as cancelled, [p]'s and this one, and runs their
++     callbacks only then, one after the other. A caller told here at once
++     would disconnect the device in the middle of that. The disconnect wakes
++     the frame that waits for room, which hands tx_mutex to the next writer
++     in line; when that is [p]'s, which is cancelled but not told yet, it
++     never takes the lock and nobody has it again. *)
+   let take_responses_until p t after =
+     let finished = p >|= fun () -> after in
+     let rec go after =
+       take_responses t;
+       if Lwt.is_sleeping p then
+-        Lwt.choose [ finished; Xen_os.Activations.after t.evtchn after ] >>= go
++        (* bound: this wait, and one that the last drain's choose left at the
++           port, gone with the event that starts the next drain *)
++        Lwt.try_bind
++          (fun () -> Lwt.choose [ finished; Xen_os.Activations.after t.evtchn after ])
++          go
++          (fun ex -> Lwt.pause () >>= fun () -> Lwt.fail ex)
+       else p
+     in
+     go after
+@@ -1690,13 +1703,15 @@ module Make(C: S.CONFIGURATION) = struct
+        | p ->
+          (* allocation free unless a callback waited (Copies.around has
+             left the drain then, and comes back to it before p resolves) *)
+-         if Lwt.is_sleeping p then
+-           Lwt.finalize
+-             (fun () ->
+-               match nf.t.ending with
+-               | Front { send_gso = true ; _ } -> Unified_TX_Ops.take_responses_until p nf.t after
+-               | Front _ | Back _ -> p)
+-             (fun () -> Copies.leave (); Lwt.return_unit)
++         if Lwt.is_sleeping p then begin
++           (* the drain ends when [p] does, not when this loop stops waiting
++              for it: a cancel ends that wait first, and [p] still comes back
++              to the drain (Copies.around) before it resolves *)
++           let p = Lwt.finalize (fun () -> p) (fun () -> Copies.leave (); Lwt.return_unit) in
++           match nf.t.ending with
++           | Front { send_gso = true ; _ } -> Unified_TX_Ops.take_responses_until p nf.t after
++           | Front _ | Back _ -> p
++         end
+          else (Copies.leave (); p))
+       >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
