@@ -135,15 +135,23 @@ let take t =
 
 let event t = set_dom t.dom; Xen_os.Eventchn.notify () t.port
 
-(* Responses, an id and a status each, and an event *)
+(* The responses of a ring up to [prod] are there; an event only if the
+   frontend has asked for one at any of the new ones, rsp_event at 12
+   (RING_PUSH_RESPONSES_AND_CHECK_NOTIFY) *)
+let push_responses t ring prod =
+  let word at = Int32.to_int (Cstruct.LE.get_uint32 ring at) in
+  let before = word 8 in
+  Cstruct.LE.set_uint32 ring 8 (Int32.of_int prod);
+  if (prod - word 12) land 0xffff_ffff < (prod - before) land 0xffff_ffff then event t
+
+(* Responses, an id and a status each *)
 let answer t l =
   List.iter (fun (id, status) ->
       let at = 64 + (12 * (t.answered land 255)) in
       Cstruct.LE.set_uint16 t.ring at id;
       Cstruct.LE.set_uint16 t.ring (at + 2) status;
       t.answered <- t.answered + 1) l;
-  Cstruct.LE.set_uint32 t.ring 8 (Int32.of_int t.answered);
-  event t
+  push_responses t t.ring t.answered
 
 (* A frame to the frontend, into the pages it posted next, as xen-netback
    writes one (xenvif_rx_skb): 4 KB a slot, its checksum's flags on the first
@@ -171,5 +179,4 @@ let send ?(flags = 1) ?(gso_size = 0) t frame =
     end;
     if at + len < n then data (at + len) in
   data 0;
-  Cstruct.LE.set_uint32 t.rx 8 (Int32.of_int t.rx_sent);
-  event t
+  push_responses t t.rx t.rx_sent

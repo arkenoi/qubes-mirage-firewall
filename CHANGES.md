@@ -155,7 +155,8 @@
   away or are replaced while the firewall waits for them. After that every frame has to pass
   at once, both ways, with nothing sent after it to push it on, and no page may still be
   shared with a netvm that has left. In this test and the ones before and after it, what is on
-  a ring when the firewall sends an event also has to end where a frame does.
+  a ring when the firewall sends an event also has to end where a frame does, and the netvm
+  sends one only where the ring asks for it, as Linux's netback does.
 * test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
   receiver.c, transcribed in test/unit/windows_rx.ml), with six settings of its adapter, with
   links of other lengths, and with and without the features its frontend announces. Downloads

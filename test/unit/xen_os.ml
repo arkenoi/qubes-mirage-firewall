@@ -294,7 +294,9 @@ module Xs = struct
   type client = unit
   type handle = unit
   let store : (string, string) Hashtbl.t = Hashtbl.create 16
-  let changed : unit Lwt_condition.t = Lwt_condition.create ()
+  let changed : unit Lwt_condition.t ref = ref (Lwt_condition.create ())
+  (* empty again, and nobody waits for a change of the one there was *)
+  let reset () = Hashtbl.reset store; changed := Lwt_condition.create ()
   let make () = Lwt.return_unit
   let immediate () f = f ()
   let transaction = immediate
@@ -304,18 +306,18 @@ module Xs = struct
     | None -> Lwt.fail (Xs_protocol.Enoent path)
   let write () path v =
     Hashtbl.replace store path v;
-    Lwt_condition.broadcast changed ();
+    Lwt_condition.broadcast !changed ();
     Lwt.return_unit
   let rm () path =
     Hashtbl.remove store path;
-    Lwt_condition.broadcast changed ();
+    Lwt_condition.broadcast !changed ();
     Lwt.return_unit
   let rec wait () f =
     let open Lwt.Infix in
     Lwt.catch (fun () -> f () >|= Option.some)
       (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
     | Some x -> Lwt.return x
-    | None -> Lwt_condition.wait changed >>= fun () -> wait () f
+    | None -> Lwt_condition.wait !changed >>= fun () -> wait () f
   let no () = Lwt.fail_with "not simulated"
   let directory () _ = no ()
   let suspend () = no ()
