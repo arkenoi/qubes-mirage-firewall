@@ -432,11 +432,9 @@ let replaced w ~base =
   w.nv.answered <- w.nv.taken; (* there is no netvm to answer *)
   w.unanswered <- [||];
   settled w w.a; settled w w.b;
-  (* what it received in and the two rings stay granted (a TODO of
-     mirage-net-xen's), but for the page the request came in *)
-  let released = before - grants () and left = grants () - base - (idle_uplink - 1) in
-  if left <> 0 then bad "%d pages still granted for sending" left;
-  verdict "the netvm goes away: %d and %d frames of two clients answered, and more after them; %d pages for sending released" l l_b released;
+  let released = before - grants () and left = grants () - base in
+  if left <> 0 then bad "%d pages still shared with it" left;
+  verdict "the netvm goes away: %d and %d frames of two clients answered, and more after them; %d pages taken back" l l_b released;
   arg_nogso := not !arg_nogso;
   w.answering <- true;
   w.read <- [];
@@ -571,7 +569,7 @@ let option_off () =
     [ List.init 20 (fun _ -> aggregate ~gso:1448 fl (1 + int 1448)) ];
   netvm_leaves w;
   settled w w.a;
-  if grants () <> base + idle_uplink then bad "%d pages with the netvm that left" (grants () - base - idle_uplink);
+  if grants () <> base then bad "%d pages still shared with the netvm that left" (grants () - base);
   verdict "its uplink taken down"
 
 let () =

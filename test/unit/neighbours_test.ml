@@ -1,7 +1,8 @@
 (* The firewall's neighbours stop answering, come and go while it waits for
    one of them. Whoever waited for the one that is gone is to be let go, and
    after that the frames of all the others are to pass as if nothing had
-   happened: each at once, with nothing sent after it to push it on.
+   happened: each at once, with nothing sent after it to push it on. And no
+   page stays shared with a netvm that has left.
 
    The neighbours, and how the firewall connects to them: world.ml. Each
    case has a world of its own.
@@ -53,9 +54,16 @@ let fill w fl frame =
     end in
   go 0
 
+(* what was shared before the case's world was made *)
+let base = ref 0
+
+let nothing_shared () =
+  if grants () <> !base then bad "%d pages still shared with the netvm that left" (grants () - !base)
+
 (* another netvm takes the place of this one *)
 let next_netvm ?(dom = dom_nv2) w =
   if not (netvm_leaves w) && w.router.client_gso then bad "the old uplink did not stop";
+  nothing_shared ();
   w.unanswered <- [||]; (* there is nobody to answer them *)
   w.answering <- true;
   w.nv <- netvm_arrives ~gso:true ~blank:true ~dom w.config w.router;
@@ -76,7 +84,7 @@ let full w =
   next_netvm w;
   goes_on w fl;
   goes_on w fl_b;
-  verdict "the netvm is replaced with the uplink's ring full (%d frames sent), an ARP reply and another client's frame waiting" n
+  Printf.sprintf "the netvm is replaced with the uplink's ring full (%d frames sent), an ARP reply and another client's frame waiting" n
 
 (* Client B takes nothing any more: its receive ring fills, and the uplink's
    listen loop waits for room in it with the netvm's next frame. Then the
@@ -90,7 +98,7 @@ let held w =
   turn w;
   goes_on w fl;
   goes_on w fl_b;
-  verdict "the netvm is replaced while a frame of its waits for a client's receive slots"
+  "the netvm is replaced while a frame of its waits for a client's receive slots"
 
 (* Client B takes nothing any more, and with its receive ring full it shuts
    down while one of the listen loops waits for room there: the uplink's,
@@ -110,14 +118,30 @@ let gone who w =
   w.b <- client_arrives w.router ~dom:dom_b2 ~ip:b_ip ~mac:mac_b ~gso:true [ "action=accept" ];
   turn w;
   goes_on w (to_server w ~sport:38002 ~from:(fun w -> w.b));
-  verdict "a client shuts down while a frame of %s waits for its receive slots, and starts again"
+  Printf.sprintf "a client shuts down while a frame of %s waits for its receive slots, and starts again"
     (match who with `Netvm -> "the netvm's" | `Client -> "another client's")
+
+(* Ten netvms, one after the other. There are 2,040 grants for all pages
+   shared, and an uplink has 258 of them before it sends anything. *)
+let changes w =
+  let fl = to_server w ~sport:39000 and fl_b = to_server w ~sport:39001 ~from:(fun w -> w.b) in
+  for k = 1 to 10 do
+    if w.router.client_gso then begin
+      w.read <- [];
+      send w w.a (List.init 3 (fun _ -> aggregate ~gso:1448 fl 65160));
+      if List.length w.read <> 3 then bad "3 aggregated frames: %d arrive" (List.length w.read)
+    end;
+    next_netvm ~dom:(if k land 1 = 1 then dom_nv2 else dom_nv) w;
+    goes_on w fl;
+    goes_on w fl_b
+  done;
+  "the netvm is replaced ten times, and gives back every page each time"
 
 (* with --client-gso off, on *)
 let cases =
   let both = [ false; true ] in
-  [ ("held", held, both); ("full", full, [ true ]);
-    ("gone", gone `Netvm, both); ("gone-client", gone `Client, both) ]
+  [ ("held", held, both); ("full", full, both); ("gone", gone `Netvm, both);
+    ("gone-client", gone `Client, both); ("changes", changes, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
    shown *)
@@ -128,9 +152,12 @@ let () =
       Printf.printf "--client-gso=%b\n" client_gso;
       List.iter (fun (name, run, options) ->
           if List.mem client_gso options && (named = [] || List.mem name named) then begin
+            base := grants ();
             let w = make_world ~gso:true ~blank:true ~b_gso:true ~client_gso () in
-            (try run w with Failure m -> bad "%s" m; verdict "%s" name);
-            ignore (netvm_leaves w)
+            let what = try run w with Failure m -> bad "%s" m; name in
+            ignore (netvm_leaves w);
+            nothing_shared ();
+            verdict "%s" what
           end) cases) [ false; true ];
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   if !failures > 0 then exit 1

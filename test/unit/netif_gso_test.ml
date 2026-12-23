@@ -468,15 +468,20 @@ let sender () =
     (ok ninth && ok after && Array.length more = 18
      && match linux_reads more with [ Skb (d, 1448); Skb (_, 0) ] -> d = bytes (ip ~salt:8 65521) | _ -> false);
   (* A netvm that is gone: no writer is left waiting for it, and every page
-     goes back. *)
+     goes back: 128 with frames it has not answered and one with an ordinary
+     one, 256 it was to fill, the two rings. *)
   let tenth = gso nv.up (ip 65521) and eleventh = plain nv.up 61 in
   let blocked = Lwt.is_sleeping tenth && Lwt.is_sleeping eleventh in
-  let ended = (St.cur ()).St.end_access in
+  let before = (St.cur ()).St.end_access in
   now (N.disconnect nv.up);
-  let ended = (St.cur ()).St.end_access - ended in
+  let ended = (St.cur ()).St.end_access - before in
+  now (N.disconnect nv.up); (* twice is once *)
+  let told p = match Lwt.poll p with x -> x = Some (Error `Disconnected) | exception _ -> false in
   check (Printf.sprintf "frontend: disconnected, whoever waited is told so, %d pages are no longer shared" ended)
-    (blocked && Lwt.poll tenth = Some (Error `Disconnected) && not (Lwt.is_sleeping eleventh)
-     && Lwt.poll (gso nv.up (ip 3000)) = Some (Error `Disconnected) && ended = 129 && !raised = 0);
+    (blocked && told tenth && not (Lwt.is_sleeping eleventh)
+     && ended = 128 + 1 + 256 + 2 && (St.cur ()).St.end_access - before = ended && !raised = 0);
+  check "frontend: whoever writes after that is told so too, by an error"
+    (told (gso nv.up (ip 3000)) && told (plain nv.up 60) && !raised = 0);
   (* A ring full of ordinary frames: 17 slots have to come free. *)
   let nv = netvm (up ()) in
   let many = List.init 250 (fun _ -> plain nv.up 60) in

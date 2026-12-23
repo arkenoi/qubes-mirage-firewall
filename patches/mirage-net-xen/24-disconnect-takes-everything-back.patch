@@ -1,0 +1,120 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 430609a..f320309 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -48,6 +48,9 @@ type ending =
+       send_gso: bool ; (* asked to (see Make.connect) *)
+       tx_gso: gso_tx option ;
+       rx_map: (int, Xen_os.Xen.Gntref.t * Io_page.t) Hashtbl.t ;
++      (* PATCH (qubes-mirage-firewall): the two ring pages' grants, until
++         disconnect ends them *)
++      mutable ring_grants : Xen_os.Xen.Gntref.t list ;
+       tx_ring : (TX.Response.t, int) Ring.Rpc.Front.t * (TX.Response.t, int) Lwt_ring.Front.t ;
+       rx_ring : (RX.Response.t, int) Ring.Rpc.Front.t * (RX.Response.t, int) Lwt_ring.Front.t ;
+     }
+@@ -952,6 +955,15 @@ module Unified_RX_Ops = struct
+       if Ring.Rpc.Back.push_responses_and_check_notify tx_ring then
+         notify nf.t.evtchn
+ 
++  (* PATCH (qubes-mirage-firewall): take pages back from a backend that will
++     not answer for them any more. Each on its own, in the background: the
++     backend may still have one mapped, and end_access waits until it lets go
++     of it.
++     bound: 258 for each device, and in all the grants there are. *)
++  let end_grants gnts =
++    List.iter (fun gnt ->
++        Lwt.async (fun () -> Xen_os.Xen.Export.end_access ~release_ref:true gnt)) gnts
++
+   (* Frontend: hand the peer more pages to fill. Backend: bank the requests the
+      peer has posted, so a later write has grants to copy into. *)
+   let post_receive nf =
+@@ -965,6 +977,10 @@ module Unified_RX_Ops = struct
+       if to_refill <= 0 then Lwt.return_unit
+       else
+         nf.get_rx_grants nf.t to_refill >>= fun grants ->
++        (* PATCH (qubes-mirage-firewall): disconnected while it waited for a
++           free grant reference: disconnect has not seen these pages *)
++        if nf.t.closed then end_grants (List.map fst grants);
++        check_open nf.t;
+         List.iter (fun (gnt, page) ->
+           (* The id is ours to choose and is only sixteen bits wide, so skip any
+              the peer has not answered for yet. *)
+@@ -1037,7 +1053,8 @@ module Make(C: S.CONFIGURATION) = struct
+                gso_refused = 0 }
+       else None
+     in
+-    let ending = Front { tx_pool ; send_gso ; tx_gso ; rx_map = Hashtbl.create 256 ; rx_ring ; tx_ring } in
++    let ending = Front { tx_pool ; send_gso ; tx_gso ; rx_map = Hashtbl.create 256 ;
++                         ring_grants = [ tx_gnt ; rx_gnt ] ; rx_ring ; tx_ring } in
+     Lwt.return {
+       vif_id; peer_domid = backend_id;
+       mac; mtu;
+@@ -1401,11 +1418,14 @@ module Make(C: S.CONFIGURATION) = struct
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
+           | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Error `Disconnected)
+           | ex -> Lwt.fail ex)
++    (* PATCH (qubes-mirage-firewall): an error, as for a backend, not an
++       exception: ARP's timer, for one, does not catch any *)
++    | Front _ when nf.t.closed -> Lwt.return (Error `Disconnected)
+     | Front _ ->
+       Lwt.catch
+         (fun () -> write_locked nf ~csum ~gso_size ~size fillf)
+         (function
+-          | Lwt_ring.Shutdown -> Lwt.return (Lwt.fail Lwt_ring.Shutdown)
++          | Lwt_ring.Shutdown | Netback_shutdown -> Lwt.return (Lwt.fail Lwt_ring.Shutdown)
+           | e -> Lwt.fail e)
+       >>= fun released ->
+       Lwt.on_failure released (function
+@@ -1774,19 +1794,23 @@ module Make(C: S.CONFIGURATION) = struct
+      to Xenstore? XXX *)
+   let disconnect nf =
+     match nf.t.ending with
+-    | Front { tx_pool ; send_gso ; tx_gso ; tx_ring = _, client ; _ } ->
++    | Front ({ tx_pool ; tx_gso ; rx_map ; tx_ring = _, client ; _ } as front) ->
+       Log.info (fun f -> f "disconnect");
+-      (* TODO: free pages still in [rx_map] *)
++      (* PATCH (qubes-mirage-firewall): nothing comes from the backend any
++         more. Whoever waits for its answer, or for room for a frame, is told
++         so (a client's listen loop waits in write_gso), and every page it had
++         from us is taken back: those that frames went out in, those it was to
++         fill, the two rings. The last two are 258 of the 2,040 grants there
++         are, and 1 MB, for each netvm we have had. May be called twice. *)
++      close nf.t;
+       Shared_page_pool.shutdown tx_pool;
+-      if send_gso then begin
+-        (* PATCH (qubes-mirage-firewall): no response comes any more. Whoever
+-           waits for one, or for room, is told so (a client's listen loop
+-           waits in write_gso), and every page is released, each once the
+-           backend has let go of it (end_access). *)
+-        close nf.t;
+-        Option.iter (fun gso -> Shared_page_pool.shutdown gso.gso_pool) tx_gso;
+-        Lwt_ring.Front.shutdown client
+-      end;
++      Option.iter (fun gso -> Shared_page_pool.shutdown gso.gso_pool) tx_gso;
++      Lwt_ring.Front.shutdown client;
++      let gnts = Hashtbl.fold (fun _id (gnt, _page) gnts -> gnt :: gnts) rx_map front.ring_grants in
++      Hashtbl.reset rx_map;
++      front.ring_grants <- [];
++      nf.t.free_pages <- [];
++      Unified_RX_Ops.end_grants gnts;
+       Hashtbl.remove devices nf.t.vif_id;
+       Lwt.return_unit
+     | Back _ ->
+diff --git a/lib/netif.mli b/lib/netif.mli
+index 69fc10f..1d7bc6e 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -53,8 +53,11 @@ module Make (C : S.CONFIGURATION) : sig
+       device can also send GSO frames, by {!write_gso}, if the backend wrote
+       feature-gso-tcpv4 = 1. What a transmit ring full of frames would hold
+       up without it goes on, whether the backend did or not: the backend's
+-      answers are taken also while a callback of {!listen} waits, and
+-      {!disconnect} ends the wait of whoever has a frame to send. *)
++      answers are taken also while a callback of {!listen} waits.
++
++      With or without it, {!disconnect} ends the wait of whoever has a frame
++      to send, and takes back every page the backend was given, each as soon
++      as the backend has let go of it. *)
+ 
+   (* For Backend *)
+   (* Fires once the connection is over and torn down. The vif still exists, so the

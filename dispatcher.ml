@@ -1134,8 +1134,9 @@ let wait_fresh_vif () =
    and uplink_listen takes the new one up. One at a time: the same change
    can be noticed through QubesDB (another IP) and through xenstore (another
    backend), and a second trigger mid-replacement would wait for
-   uplink_disconnected forever. At most one replacement in 10 s: each one may
-   leave the old netfront's receive pages behind. *)
+   uplink_disconnected forever. At most one replacement in 10 s: each one
+   leaves an event channel port behind, and the old netfront's pages until
+   that netvm has let go of them (Netif.disconnect). *)
 let replace_uplink ~why qubesDB router old =
   Lwt_mutex.with_lock router.uplink_lock (fun () ->
       match router.uplink with

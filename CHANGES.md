@@ -80,6 +80,12 @@
   to wait for answers that only the loop would have taken, once its transmit ring was full),
   and disconnecting it releases whoever waits to send, that callback too (patches 19 and 21,
   shared-memory-ring/04).
+* The uplink's frontend takes back all it shared with a netvm when that is replaced (patch 24).
+  The 256 pages it receives in and its two rings had stayed shared: 1 MB, and 258 of the 2,040
+  grants there are, for each netvm, so that the seventh new one never got its device. Whoever
+  waits for room in the old uplink's ring is let go without --client-gso too (the client whose
+  frame that was could send nothing any more), and a write on it gives an error, where it
+  raised an exception that ARP's timer, for one, let through.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
@@ -110,7 +116,8 @@
   the cost per MB of upload.
 * test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and go
   away or are replaced while the firewall waits for them. After that every frame has to pass
-  at once, both ways, with nothing sent after it to push it on.
+  at once, both ways, with nothing sent after it to push it on, and no page may still be
+  shared with a netvm that has left.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
