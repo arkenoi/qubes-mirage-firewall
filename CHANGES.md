@@ -101,10 +101,13 @@
 * A frame from the netvm for a client that has left is dropped. It went back to the netvm, sent
   from the uplink's listen loop as well: it could stop that loop in the same way, or for up to
   9 s if the netvm was a new one whose address was not known yet.
-* A client's frames are answered before the firewall waits with one of them (patch 27). To answer
-  a client's ARP request it may have to wait for that client's receive requests, and a client
-  that is a unikernel may post them only once it has had room to send, which these answers make:
-  neither went on.
+* What a client has sent is answered before the firewall waits with one of its frames, one for
+  another client that takes nothing at the time, say, and not only after that (patch 27).
+* A client's ARP request does not hold up the firewall. The reply needs one of that client's
+  receive requests, and until it was out the firewall took nothing more from the client. One
+  that is a unikernel may post such a request only once the firewall has taken what it sends:
+  then neither went on, and with the next frame from the netvm for that client nobody else got
+  anything either. Now only the reply waits, one for each client.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed as well, and a client whose frame

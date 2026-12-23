@@ -44,9 +44,9 @@ index f50cb9a..9ab2beb 100644
        {!Csum.blank} holds a pseudo-header sum in its TCP or UDP checksum
        field.
  
-+      The callback may wait. What the peer sent before that is answered
-+      meanwhile, so that a frontend which needs those answers to go on does
-+      not wait for the callback while the callback waits for it.
++      The callback may wait, and the peer's later frames wait with it. What
++      the peer sent before is answered first, for a frontend that posts what
++      the callback waits for only once it has those answers.
 +
        With [~in_place:true] (default false), a frontend hands a frame that
        came in one page to the callback in that page, not in a copy: the
