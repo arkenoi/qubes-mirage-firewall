@@ -565,26 +565,26 @@ let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
               Lwt.return_unit))
 
 (** Handle an ARP message from the client. *)
-let client_handle_arp ~fixed_arp ~reply ~(iface : #interface) request =
+let client_handle_arp ~fixed_arp ~(iface : #interface) request =
   match Arp_packet.decode request with
   | Error e ->
       Log.warn (fun f ->
-          f "Ignored unknown ARP message: %a" Arp_packet.pp_error e)
+          f "Ignored unknown ARP message: %a" Arp_packet.pp_error e);
+      Lwt.return_unit
   | Ok arp -> (
       match Client_eth.ARP.input fixed_arp arp with
-      | Some response when not (Lwt.is_sleeping !reply) ->
-          reply :=
-            Lwt.catch
-              (fun () ->
-                iface#writev `ARP (fun b ->
-                    Arp_packet.encode_into response b;
-                    Arp_packet.size))
-              (fun ex ->
-                Log.warn (fun f ->
-                    f "Failed to write APR to %a: %s" Ipaddr.V4.pp iface#other_ip
-                      (Printexc.to_string ex));
-                Lwt.return_unit)
-      | _ -> ())
+      | None -> Lwt.return_unit
+      | Some response ->
+          Lwt.catch
+            (fun () ->
+              iface#writev `ARP (fun b ->
+                  Arp_packet.encode_into response b;
+                  Arp_packet.size))
+            (fun ex ->
+              Log.warn (fun f ->
+                  f "Failed to write APR to %a: %s" Ipaddr.V4.pp iface#other_ip
+                    (Printexc.to_string ex));
+              Lwt.return_unit))
 
 (** Handle an IPv4 packet from the client, an aggregated one if [gso_size] is
     not 0. *)
@@ -671,11 +671,6 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
 
   let fixed_arp = Client_eth.ARP.create ~net:client_eth iface in
   let fragment_cache = ref (Fragments.Cache.empty (256 * 1024)) in
-  (* The last reply to the client's ARP requests. The listen loop does not
-     wait for it: it goes to the client itself, and that may post the receive
-     request it needs only once the loop has answered what it sent. While it
-     waits, further requests get no reply. *)
-  let arp_reply = ref Lwt.return_unit in
   let listener =
     Lwt.catch
       (fun () ->
@@ -699,9 +694,7 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
                 Lwt.return_unit
             | Ok (eth, payload) -> (
                 match eth.Ethernet.Packet.ethertype with
-                | `ARP ->
-                    client_handle_arp ~fixed_arp ~reply:arp_reply ~iface payload;
-                    Lwt.return_unit
+                | `ARP -> client_handle_arp ~fixed_arp ~iface payload
                 | `IPv4 ->
                     client_handle_ipv4 get_ts fragment_cache ~gso_size:0 ~iface ~router
                       dns_client dns_servers payload

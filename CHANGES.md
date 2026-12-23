@@ -101,13 +101,13 @@
 * A frame from the netvm for a client that has left is dropped. It went back to the netvm, sent
   from the uplink's listen loop as well: it could stop that loop in the same way, or for up to
   9 s if the netvm was a new one whose address was not known yet.
-* What a client has sent is answered before the firewall waits with one of its frames, one for
-  another client that takes nothing at the time, say, and not only after that (patch 27).
+* What a client has sent is answered before the firewall waits with one of its frames, because
+  the netvm has no room for it at the time, say, and not only after that (patch 27).
 * A client's ARP request does not hold up the firewall. The reply needs one of that client's
   receive requests, and until it was out the firewall took nothing more from the client. One
   that is a unikernel may post such a request only once the firewall has taken what it sends:
   then neither went on, and with the next frame from the netvm for that client nobody else got
-  anything either. Now only the reply waits, one for each client.
+  anything either. The reply waits in the queue of the next entry now, like any other frame.
 * The firewall does not wait for a client to take its frames (patch 29). What a client has
   posted no receive requests for waits in a queue of its own, up to 512 KB of it and 4 MB for
   all clients together; what goes beyond that is dropped, as Linux's netback does it. The
