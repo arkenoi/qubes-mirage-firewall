@@ -80,8 +80,8 @@
   feature-gso-tcpv4 = 1, laid out as Linux's netfront lays them out, when it is asked to
   (connect ~send_gso, write_gso, with --client-gso): from 128 pages of its own, waiting for
   them and for its slots before the first is written (a page there was no memory for is asked
-  for again by the next frame that needs it: patch 23). A frame the netvm answers with an error
-  is lost and counted. A frontend connected so also takes the netvm's answers while a callback
+  for again by the next frame that needs it: patch 23). One the netvm answers with an error is
+  lost and counted. A frontend connected so also takes the netvm's answers while a callback
   of its listen loop waits (what the firewall sends the netvm from there, an ARP reply say, had
   to wait for answers that only the loop would have taken, once its transmit ring was full),
   and disconnecting it releases whoever waits to send, that callback too (patches 19 and 21,
@@ -129,7 +129,8 @@
 * test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and go
   away or are replaced while the firewall waits for them. After that every frame has to pass
   at once, both ways, with nothing sent after it to push it on, and no page may still be
-  shared with a netvm that has left.
+  shared with a netvm that has left. In this test and the ones before and after it, what is on
+  a ring when the firewall sends an event also has to end where a frame does.
 * test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
   receiver.c, transcribed in test/unit/windows_rx.ml), with five settings of its adapter and
   with and without the features its frontend announces. A download from a Linux netvm, in

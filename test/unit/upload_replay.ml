@@ -593,6 +593,7 @@ let core_tor w (c : Wire.case) =
 let bench () =
   let gso = !arg_payload > 1448 in
   let w = make_world ~client_gso:(not !arg_off) () in
+  Xen_os.Eventchn.deliver := World.deliver; (* without the look at the rings, which would be in the figures *)
   let fl = to_server w ~sport:33000 in
   let n = !arg_payload in
   (* the headers in the linear area, the payload in page fragments *)
