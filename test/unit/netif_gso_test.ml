@@ -175,16 +175,17 @@ let reader () =
   let c = client () in
   let good = frame [ (0, 4096); (100, 2000) ] in
   (* [slots] sent, with a good frame after them: taken whole or dropped,
-     with every slot answered as it should be, and the reader in step. *)
+     with every slot answered as it should be, in the order of the slots,
+     and the reader in step. *)
   let expect ?(gso = 1460) ?(csum = Netif.Csum.blank) name slots taken =
     c.got <- [];
     let at = c.prod in
     ignore (send c slots);
     let r = responses c in
-    let ids = List.concat (List.mapi (fun k s -> match s with Request _ -> [ (at + k) land 255 ] | Descriptor _ -> []) slots) in
-    let want = List.sort compare (List.map (fun id -> (id, if taken then okay else error)) ids
-                                  @ List.filter_map (function Descriptor _ -> Some (-1, null) | Request _ -> None) slots) in
-    let answered = List.sort compare r = want in
+    let want = List.mapi (fun k s -> match s with
+        | Request _ -> ((at + k) land 255, if taken then okay else error)
+        | Descriptor _ -> (-1, null)) slots in
+    let answered = r = want in
     let got = c.got = (if taken then [ (content slots, csum, gso) ] else []) in
     c.got <- [];
     ignore (send c good);
@@ -252,8 +253,7 @@ let reader () =
   St.fail_gref := -1;
   let r = responses c in
   check (Printf.sprintf "a piece whose copy fails: %s" (show r))
-    (List.sort compare r = List.sort compare
-       [ (-1, null); (at land 255, okay); ((at + 2) land 255, okay); ((at + 3) land 255, error); ((at + 4) land 255, okay) ]
+    (r = [ (at land 255, okay); (-1, null); ((at + 2) land 255, okay); ((at + 3) land 255, error); ((at + 4) land 255, okay) ]
      && c.got = []);
   (* the handshake, and then the same frame *)
   let c, key = served ~accept_gso:true () in
@@ -282,7 +282,7 @@ let linux_reads slots =
 
 (* Pushes of a few frames each, most of them near a limit: the same frames
    out of both readers, up to where Linux disables the device, and every
-   slot of every push answered. *)
+   slot of every push answered, each in its place. *)
 let against_linux () =
   let rnd = Random.State.make [| 0x6507 |] in
   let int n = Random.State.int rnd n in
@@ -290,6 +290,9 @@ let against_linux () =
   let c = client () in
   let pushes = 20_000 in
   let wrong = ref 0 and lost = ref 0 and skbs = ref 0 and dropped = ref 0 and fatal = ref 0 and slots_ = ref 0 in
+  (* a slot's id is its place from the start, also where a descriptor is
+     written before any request and then read as one *)
+  for k = 0 to 255 do Cstruct.LE.set_uint16 c.tx (64 + 12 * k + 8) k done;
   for _ = 1 to pushes do
     let one () =
       let n = pick [ 0; 1; 2; 3; 16; 17; 18; 19; 20 ] in
@@ -321,11 +324,13 @@ let against_linux () =
       else build (acc @ f) (left - List.length f) in
     let slots = build [] 256 in
     c.got <- [];
+    let at = c.prod in
     let raw = send c slots in
     let want = linux_reads raw in
     let r = responses c in
     slots_ := !slots_ + List.length slots;
-    if List.length r <> List.length slots || unanswered c <> 0 then incr lost;
+    let in_place k (id, status) = status = null || id = (at + k) land 255 in
+    if List.length r <> List.length slots || unanswered c <> 0 || List.mem false (List.mapi in_place r) then incr lost;
     let rec same want got = match want, got with
       | Fatal :: _, _ -> incr fatal; true (* what follows is not read by Linux *)
       | Dropped :: want, got -> incr dropped; same want got
@@ -335,7 +340,7 @@ let against_linux () =
     if not (same want (List.rev c.got)) then incr wrong
   done;
   check (Printf.sprintf "%d pushes (%d slots) read as xenvif_tx_build_gops reads them: %d frames, %d dropped, %d times past \
-                         where it disables the device; %d pushes read otherwise, %d not answered slot for slot"
+                         where it disables the device; %d pushes read otherwise, %d not answered slot by slot"
            pushes !slots_ !skbs !dropped !fatal !wrong !lost)
     (!wrong = 0 && !lost = 0 && !skbs > 10_000 && !dropped > 1_000 && !fatal > 1_000)
 

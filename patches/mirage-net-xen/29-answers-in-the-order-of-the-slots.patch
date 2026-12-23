@@ -1,0 +1,27 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1583,6 +1583,11 @@
+               None
+             | Ok (packet, ops) ->
+               let ok = ref true in
++              (* PATCH (qubes-mirage-firewall): its slots answered in their
++                 order, the NULLs for the first request's descriptors right
++                 behind its answer: netback writes them so, and a debug build
++                 of the Windows driver stops the guest at any other order *)
++              let extras = ref packet.Assemble.extra_ids in
+               List.iter (fun (frag, _, k) ->
+                   let st = if k < 0 then 0 else Xen_os.Xen.Import.Batch.status Copies.batch k in
+                   if st <> 0 then begin
+@@ -1592,8 +1597,9 @@
+                   end;
+                   (* answered either way, so the peer can reuse the block *)
+                   Unified_RX_Ops.answer tx_ring frag.Assemble.id
+-                    (if st = 0 then TX.Response.OKAY else TX.Response.ERROR)) ops;
+-              Unified_RX_Ops.answer_extras tx_ring packet.Assemble.extra_ids;
++                    (if st = 0 then TX.Response.OKAY else TX.Response.ERROR);
++                  Unified_RX_Ops.answer_extras tx_ring !extras;
++                  extras := []) ops;
+               if not !ok then None
+               else begin
+                 (* bound: a transmit request's 16-bit size, a chunk's packets
