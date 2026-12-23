@@ -27,10 +27,12 @@ type t = {
   tx_ref : (int, int) Hashtbl.t; (* the requests not answered yet: id, grant *)
   mutable tx_id : int;
   mutable descriptors : int; (* extra_info slots not answered yet *)
+  tx_extras : (int, int) Hashtbl.t; (* how many of them follow a request, by its id *)
+  mutable nulls : int; (* answers to them that must come next *)
   mutable got : frame list; (* frames taken, newest first *)
   mutable linux_errors : string list; (* what xen-netfront would have refused *)
   mutable id_mismatches : int; (* responses whose id is not their request's index *)
-  mutable tx_errors : string list; (* transmit responses other than one okay a request and one null a descriptor *)
+  mutable tx_errors : string list; (* transmit responses other than one okay a request and behind it one null a descriptor *)
 }
 
 let ring_page () =
@@ -46,7 +48,7 @@ let create ~dom ~level =
   let rx = Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct rx_page) ~idx_size:RX.total_size ~name:"peer RX") in
   let port = Xen_os.Eventchn.bind_unbound_port () dom_backend in
   { dom; level; tx; rx; tx_gref; rx_gref; port; rx_ref = Array.make 256 None; rx_cons = 0; tx_ref = Hashtbl.create 64;
-    tx_id = 0; descriptors = 0; got = []; linux_errors = []; id_mismatches = 0; tx_errors = [] }
+    tx_id = 0; descriptors = 0; tx_extras = Hashtbl.create 64; nulls = 0; got = []; linux_errors = []; id_mismatches = 0; tx_errors = [] }
 
 (* ---- the receive ring ---- *)
 
@@ -87,13 +89,21 @@ let refill p =
   if n > 0 && Ring.Rpc.Front.push_requests_and_check_notify p.rx then Xen_os.Eventchn.notify () p.port
 
 (* xennet_tx_buf_gc: a null is an extra_info slot's, any other answer a
-   request's by its id. Only okay is right here: the test's frames are. *)
+   request's by its id. Only okay is right here: the test's frames are.
+   The nulls come right behind the answer to the request their slots
+   followed, as netback writes them: xennet_tx_buf_gc does not look, but a
+   debug build of the Windows driver stops the guest at any other order
+   (TransmitterRingPoll in xenvif's transmitter.c). *)
 let answered p slot =
   let bad fmt = Printf.ksprintf (fun m -> p.tx_errors <- m :: p.tx_errors) fmt in
   match Cstruct.LE.get_uint16 slot 0, Cstruct.LE.get_uint16 slot 2 with
-  | _, 1 when p.descriptors > 0 -> p.descriptors <- p.descriptors - 1
-  | _, 1 -> bad "a null for no descriptor"
+  | _, 1 ->
+      if p.descriptors > 0 then p.descriptors <- p.descriptors - 1 else bad "a null for no descriptor";
+      if p.nulls > 0 then p.nulls <- p.nulls - 1 else bad "a null that is not behind its request's answer"
   | id, status -> (
+      if p.nulls > 0 then bad "an answer for id %d where %d nulls should be" id p.nulls;
+      p.nulls <- Option.value ~default:0 (Hashtbl.find_opt p.tx_extras id);
+      Hashtbl.remove p.tx_extras id;
       match Hashtbl.find_opt p.tx_ref id with
       | None -> bad "a response (%d) for id %d, which no request waits for" status id
       | Some g ->
@@ -172,7 +182,12 @@ let take p =
   done;
   p.rx_cons <- p.rx_cons + n;
   (* the transmit responses *)
-  Ring.Rpc.Front.ack_responses p.tx (answered p)
+  Ring.Rpc.Front.ack_responses p.tx (answered p);
+  (* the driver counts them anew at each look at the ring: one push has them all *)
+  if p.nulls > 0 then begin
+    p.tx_errors <- Printf.sprintf "%d nulls missing at the end of a push" p.nulls :: p.tx_errors;
+    p.nulls <- 0
+  end
 
 (* ---- the transmit ring ---- *)
 
@@ -217,13 +232,14 @@ let transmit ?(keep_ids = false) p f =
   set_dom p.dom;
   if Ring.Rpc.Front.get_free_requests p.tx < List.length f.slots then false
   else begin
-    let extra = ref false in
+    let extra = ref false and last = ref 0 in
     List.iter (fun (raw, data) ->
         let slot = Ring.Rpc.Front.slot p.tx (Ring.Rpc.Front.next_req_id p.tx) in
         Cstruct.blit_from_string raw 0 slot 0 12;
         if !extra then begin
           extra := Char.code raw.[1] land 1 <> 0;
-          p.descriptors <- p.descriptors + 1
+          p.descriptors <- p.descriptors + 1;
+          Hashtbl.replace p.tx_extras !last (1 + Option.value ~default:0 (Hashtbl.find_opt p.tx_extras !last))
         end else begin
           extra := u16 raw 6 land extra_info <> 0;
           let page = Io_page.get 1 in
@@ -234,6 +250,7 @@ let transmit ?(keep_ids = false) p f =
           p.tx_id <- (p.tx_id + 1) land 0xffff;
           if Hashtbl.mem p.tx_ref id then failwith "transmit: an id in use";
           Hashtbl.replace p.tx_ref id g;
+          last := id;
           Cstruct.LE.set_uint32 slot 0 (Int32.of_int g);
           Cstruct.LE.set_uint16 slot 8 id
         end) f.slots;
