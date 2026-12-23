@@ -1138,12 +1138,13 @@ let uplink_backend_gone uplink =
                   f "uplink watch: %s; watching on" (Printexc.to_string e));
               Lwt.fail Xs_protocol.Eagain))
 
-(* Waits for a network device whose backend is new, i.e. still in its
-   handshake (Initialising, or InitWait for a Linux backend) and waiting for
-   a frontend: the restarted or new netvm's. Not "a backend path other than
-   the old one": a netvm set to none and back without a restart gives the
-   same path again. A stale device of a netvm that is gone has no backend
-   state left. Its device id is read, not assumed. *)
+(* Waits for a network device whose backend is new and waits for a frontend
+   (InitWait): the restarted or new netvm's. While it is Initialising, as
+   dom0 makes it, the netvm has yet to write what it can do, and the driver
+   would take that for "nothing". Not "a backend path other than the old
+   one": a netvm set to none and back without a restart gives the same path
+   again. A stale device of a netvm that is gone has no backend state left.
+   Its device id is read, not assumed. *)
 let wait_fresh_vif () =
   Xen_os.Xs.make () >>= fun xs ->
   Xen_os.Xs.wait xs (fun h ->
@@ -1158,7 +1159,7 @@ let wait_fresh_vif () =
             Xen_os.Xs.read h (Fmt.str "device/vif/%d/backend" id) >>= fun be ->
             Xen_os.Xs.read h (be ^ "/state") >|= fun st ->
             match Xen_os.Device_state.of_string st with
-            | Xen_os.Device_state.(Initialising | InitWait) -> Some (id, be)
+            | Xen_os.Device_state.InitWait -> Some (id, be)
             | _ -> None)
           (function
             | Xs_protocol.Enoent _ | Xs_protocol.Error _ ->
