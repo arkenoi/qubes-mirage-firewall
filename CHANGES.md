@@ -101,6 +101,10 @@
 * A frame from the netvm for a client that has left is dropped. It went back to the netvm, sent
   from the uplink's listen loop as well: it could stop that loop in the same way, or for up to
   9 s if the netvm was a new one whose address was not known yet.
+* A client's frames are answered before the firewall waits with one of them (patch 27). To answer
+  a client's ARP request it may have to wait for that client's receive requests, and a client
+  that is a unikernel may post them only once it has had room to send, which these answers make:
+  neither went on.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

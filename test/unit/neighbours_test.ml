@@ -148,6 +148,33 @@ let held w =
   goes_on w fl_b;
   "the netvm is replaced while a frame of its waits for a client's receive slots"
 
+(* Client B has no receive request posted, and the firewall's answer to its
+   request for the firewall's address waits for one. What B sent before that
+   is answered all the same: a frontend that waits for room to send posts
+   nothing until then. *)
+let answers w =
+  let fl = to_server w ~sport:37100 and fl_b = to_server w ~sport:37101 ~from:(fun w -> w.b) in
+  let p = w.b.p in
+  let answered () =
+    let ring = Io_page.to_cstruct (Option.get (Xen_os.Xen.granted p.tx_gref)) in
+    Int32.to_int (Cstruct.LE.get_uint32 ring 8) in
+  w.b.reading <- false;
+  for _ = 1 to 4 do ignore (arrive w fl_b 64) done;
+  let arp = arp_request ~mac:w.b.mac ~ip:w.b.ip () in
+  let before = answered () and got = List.length p.got in
+  let frames k = List.init k (fun _ -> one_slot (data fl_b 1448)) in
+  let arp = { d = arp; gso = 0; blank = false; f = lay_out ~flags:0 ~gso_size:0 [ (0, String.length arp) ] arp } in
+  send w w.b (frames 100 @ [ arp ] @ frames 100);
+  let n = answered () - before in
+  if n < 101 || n = 201 then bad "%d of the client's 201 frames are answered while the firewall waits to answer the 101st" n;
+  w.b.reading <- true;
+  turn w;
+  if not (List.exists (fun f -> Wire.be16 (bytes_of f) 12 = 0x0806) (List.filteri (fun i _ -> i < List.length p.got - got) p.got)) then
+    bad "the client gets no ARP reply";
+  goes_on w fl;
+  goes_on w fl_b;
+  "a client's frames are answered while the firewall waits to answer its ARP request"
+
 (* Client B takes nothing any more, and with its receive ring full it shuts
    down while one of the listen loops waits for room there: the uplink's,
    with a frame of the netvm's, or client A's, with one of its. Then B starts
@@ -217,6 +244,7 @@ let waits w =
 let cases =
   let both = [ false; true ] in
   [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("late", late, both);
+    ("answers", answers, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
