@@ -200,12 +200,12 @@ let look_at_events w =
       if !Xen_os.Stats.current = dom_fw then look w;
       deliver q)
 
-(* a neighbour asks for the firewall's address *)
-let arp_request () =
+(* a neighbour, the netvm unless said, asks for the firewall's address *)
+let arp_request ?(mac = mac_nvb) ?(ip = netvm_ip) () =
   let b = Bytes.make 42 '\000' in
-  Bytes.fill b 0 6 '\xff'; Bytes.blit_string (Macaddr.to_octets mac_nvb) 0 b 6 6;
+  Bytes.fill b 0 6 '\xff'; Bytes.blit_string (Macaddr.to_octets mac) 0 b 6 6;
   set16 b 12 0x0806; set16 b 14 1; set16 b 16 0x0800; set16 b 18 0x0604; set16 b 20 1;
-  Bytes.blit_string (Macaddr.to_octets mac_nvb) 0 b 22 6; Bytes.blit_string (Ipaddr.V4.to_octets netvm_ip) 0 b 28 4;
+  Bytes.blit_string (Macaddr.to_octets mac) 0 b 22 6; Bytes.blit_string (Ipaddr.V4.to_octets ip) 0 b 28 4;
   Bytes.blit_string (Ipaddr.V4.to_octets fw_ip) 0 b 38 4;
   Bytes.to_string b
 

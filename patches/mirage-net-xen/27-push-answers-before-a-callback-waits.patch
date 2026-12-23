@@ -1,0 +1,53 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index ce96a39..9f582b2 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1615,16 +1615,23 @@ module Make(C: S.CONFIGURATION) = struct
+       | packets ->
+         let chunk, rest = take Copies.capacity [] packets in
+         let ready = copy_chunk chunk in
+-        Lwt_list.iter_s (fun (data, csum, gso_size) ->
+-            Lwt.catch
+-              (fun () -> Copies.around (callback data ~csum ~gso_size))
+-              (function
+-                | Netback_shutdown as e -> Lwt.fail e
+-                | ex ->
+-                  Log.err (fun f -> f "[Backend-RX] Callback FAILED with exception: %s"
+-                    (Printexc.to_string ex));
+-                  Lwt.return_unit)) ready
+-        >>= fun () -> go rest
++        let p =
++          Lwt_list.iter_s (fun (data, csum, gso_size) ->
++              Lwt.catch
++                (fun () -> Copies.around (callback data ~csum ~gso_size))
++                (function
++                  | Netback_shutdown as e -> Lwt.fail e
++                  | ex ->
++                    Log.err (fun f -> f "[Backend-RX] Callback FAILED with exception: %s"
++                      (Printexc.to_string ex));
++                    Lwt.return_unit)) ready
++        in
++        (* The answers go out at the end of the drain, but before a wait:
++           the callback may wait for what the frontend posts only once it
++           has them, as it waits itself, for room to send. *)
++        if Lwt.is_sleeping p then
++          (try Unified_RX_Ops.notify_if_needed nf with Netback_shutdown -> ());
++        p >>= fun () -> go rest
+     in
+     go packets
+ 
+diff --git a/lib/netif.mli b/lib/netif.mli
+index f50cb9a..9ab2beb 100644
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -88,6 +88,10 @@ module Make (C : S.CONFIGURATION) : sig
+       {!Csum.blank} holds a pseudo-header sum in its TCP or UDP checksum
+       field.
+ 
++      The callback may wait. What the peer sent before that is answered
++      meanwhile, so that a frontend which needs those answers to go on does
++      not wait for the callback while the callback waits for it.
++
+       With [~in_place:true] (default false), a frontend hands a frame that
+       came in one page to the callback in that page, not in a copy: the
+       buffer is the callback's only until its promise resolves, when the
