@@ -106,16 +106,18 @@ let netvm_arrives ~gso ~blank ~dom config (router : Dispatcher.t) =
   nv
 
 (* A client qube starts: dom0's keys and its frontend's, the firewall's own
-   add_client, and its rules *)
-let client_arrives router ~dom ~ip ~mac ~gso rules =
+   add_client, and its rules. It takes GSO frames with [gso], and blank
+   checksums with [blank], as Linux's and Windows' frontends do. *)
+let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false) rules =
   let p = Linux_netfront.create ~dom ~level:256 in
   let own = Printf.sprintf "/local/domain/%d/device/vif/0" dom and back = client_back dom in
   xs_write back [ ("frontend", own); ("frontend-id", string_of_int dom) ];
   xs_write own
-    [ ("backend", back); ("backend-id", string_of_int dom_fw); ("mac", Macaddr.to_string mac); ("request-rx-copy", "1");
-      ("feature-rx-notify", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", if gso then "1" else "0");
-      ("tx-ring-ref", string_of_int p.tx_gref); ("rx-ring-ref", string_of_int p.rx_gref);
-      ("event-channel", string_of_int p.port); ("state", "3") ];
+    ((if blank then [ ("feature-no-csum-offload", "0"); ("feature-ipv6-csum-offload", "1") ] else [])
+     @ [ ("backend", back); ("backend-id", string_of_int dom_fw); ("mac", Macaddr.to_string mac); ("request-rx-copy", "1");
+         ("feature-rx-notify", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", if gso then "1" else "0");
+         ("tx-ring-ref", string_of_int p.tx_gref); ("rx-ring-ref", string_of_int p.rx_gref);
+         ("event-channel", string_of_int p.port); ("state", "3") ]);
   set_dom dom_fw;
   Lwt.async (fun () ->
       Dispatcher.add_client Mtime_clock.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] ~router
@@ -172,7 +174,7 @@ let arp_request () =
   Bytes.blit_string (Ipaddr.V4.to_octets fw_ip) 0 b 38 4;
   Bytes.to_string b
 
-let make_world ~gso ~blank ~b_gso ~client_gso () =
+let make_world ~gso ~blank ~b_gso ?(b_blank = false) ~client_gso () =
   Hashtbl.reset Xen_os.Xs.store;
   let config = { Dao.from_cmdline = true; netvm_ip; our_ip = fw_ip; dns = ip "10.139.1.1"; dns2 = ip "10.139.1.2" } in
   set_dom dom_fw;
@@ -183,7 +185,7 @@ let make_world ~gso ~blank ~b_gso ~client_gso () =
   Lwt.async (fun () -> Dispatcher.uplink_listen Mtime_clock.elapsed_ns (Lwt_mvar.create_empty ()) router);
   let nv = netvm_arrives ~gso ~blank ~dom:dom_nv config router in
   let a = client_arrives router ~dom:dom_a ~ip:a_ip ~mac:mac_a ~gso:true [ "action=drop proto=tcp dstports=25-25"; "action=accept" ] in
-  let b = client_arrives router ~dom:dom_b ~ip:b_ip ~mac:mac_b ~gso:b_gso [ "action=accept" ] in
+  let b = client_arrives router ~dom:dom_b ~ip:b_ip ~mac:mac_b ~gso:b_gso ~blank:b_blank [ "action=accept" ] in
   let w = { config; router; nv; a; b; read = []; answering = true; unanswered = [||] } in
   turn w;
   w

@@ -68,10 +68,10 @@
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test)
+   upload_replay neighbours_test windows_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test world wire linux_netfront linux_netback domains)
+   upload_replay neighbours_test windows_test world wire linux_netfront linux_netback windows_rx domains)
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
@@ -121,4 +121,5 @@
    (run ./upload_replay.exe -noblank data/core-tor-tx.cap)
    (run ./upload_replay.exe -nogso -clnogso data/core-tor-tx.cap)
    (run ./upload_replay.exe -nogso -noblank data/core-tor-tx.cap)
-   (run ./neighbours_test.exe))))
+   (run ./neighbours_test.exe)
+   (run ./windows_test.exe))))

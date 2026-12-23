@@ -103,11 +103,16 @@ let to_netvm ?(kind = Fast) ~nat s =
   else if kind = Fast && whole s && not !arg_nogso then [ (blank d, csum_blank lor data_validated, mss s) ]
   else List.map (ordinary ~blank:true) (cut ~mss:(mss s) d)
 
-(* to client B, which has no NAT entry: always the slow path's *)
+(* NETRXF_data_validated, whose value on the transmit ring is another *)
+let rx_validated = 1
+
+(* to client B, which has no NAT entry: always the slow path's, which says
+   nothing of the checksums it computes, but every frame with a descriptor
+   is flagged data_validated *)
 let to_b s =
   let d = translated ~macs:(mac_b, mac_fcb) ~routed:false s.d in
   if not (aggregated s) then [ (d, 0, 0) ]
-  else if whole s && not !arg_clnogso then [ (d, 0, mss s) ]
+  else if whole s && not !arg_clnogso then [ (d, rx_validated, mss s) ]
   else List.map (fun d -> (d, 0, 0)) (cut ~mss:(mss s) d)
 
 let netvm_got w = let l = List.rev_map (fun (s : Nv.skb) -> (s.data, s.flags, s.gso_size)) w.read in w.read <- []; l
@@ -350,8 +355,8 @@ let narrower w =
 
 (* The netvm of the command line's configuration as a client of the
    firewall's, once there is no uplink: a frame for it goes in one piece as
-   for the uplink, but with its checksum complete, for a client that takes no
-   blank ones. *)
+   for the uplink, but with its checksum complete and flagged so, for a
+   client that takes no blank ones. *)
 let netvm_is_a_client w =
   w.router.uplink_lost <- false;
   w.b <- client_arrives w.router ~dom:dom_b2 ~ip:netvm_ip ~mac:mac_nvb ~gso:true [ "action=accept" ];
@@ -364,7 +369,7 @@ let netvm_is_a_client w =
   send w w.a [ whole; small ];
   let as_sent s = translated ~macs:(mac_nvb, mac_fcb) ~src:fw_ip ~sport:fl.nat s.d in
   let got = b_got w in
-  compare_frames [ (as_sent whole, 0, 1448); (as_sent small, 0, 0) ] got;
+  compare_frames [ (as_sent whole, rx_validated, 1448); (as_sent small, 0, 0) ] got;
   settled w w.a;
   verdict "a netvm that is a client of the firewall's: a frame of %d bytes in one piece, both checksums right" (String.length whole.d)
 

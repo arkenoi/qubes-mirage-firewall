@@ -145,13 +145,31 @@ let answer t l =
   Cstruct.LE.set_uint32 t.ring 8 (Int32.of_int t.answered);
   event t
 
-(* A frame of a page at most to the frontend, into the page it posted next *)
-let send t frame =
-  let slot = Cstruct.sub t.rx (64 + (8 * (t.rx_sent land 255))) 8 in
-  let page = Option.get (Xen_os.Xen.granted (Int32.to_int (Cstruct.LE.get_uint32 slot 4))) in
-  Cstruct.blit_from_string frame 0 (Io_page.to_cstruct page) 0 (String.length frame);
-  (* the id stays: offset, NETRXF_data_validated, status *)
-  Cstruct.LE.set_uint16 slot 2 0; Cstruct.LE.set_uint16 slot 4 1; Cstruct.LE.set_uint16 slot 6 (String.length frame);
-  t.rx_sent <- t.rx_sent + 1;
+(* A frame to the frontend, into the pages it posted next, as xen-netback
+   writes one (xenvif_rx_skb): 4 KB a slot, its checksum's flags on the first
+   (NETRXF_data_validated, or 2 with it for a blank one), and after that slot
+   the GSO descriptor, if the frame has a segment size *)
+let send ?(flags = 1) ?(gso_size = 0) t frame =
+  let n = String.length frame in
+  let next () =
+    let slot = Cstruct.sub t.rx (64 + (8 * (t.rx_sent land 255))) 8 in
+    t.rx_sent <- t.rx_sent + 1;
+    slot in
+  let rec data at =
+    let slot = next () and len = min 4096 (n - at) in
+    let page = Option.get (Xen_os.Xen.granted (Int32.to_int (Cstruct.LE.get_uint32 slot 4))) in
+    Cstruct.blit_from_string frame at (Io_page.to_cstruct page) 0 len;
+    let first = if at > 0 then 0 else flags lor if gso_size > 0 then extra_info else 0 in
+    (* the id stays: offset, flags, status *)
+    Cstruct.LE.set_uint16 slot 2 0;
+    Cstruct.LE.set_uint16 slot 4 (first lor if at + len < n then more_data else 0);
+    Cstruct.LE.set_uint16 slot 6 len;
+    if at = 0 && gso_size > 0 then begin
+      let slot = next () in
+      Cstruct.LE.set_uint16 slot 0 1; Cstruct.LE.set_uint16 slot 2 gso_size;
+      Cstruct.LE.set_uint16 slot 4 1; Cstruct.LE.set_uint16 slot 6 0
+    end;
+    if at + len < n then data (at + len) in
+  data 0;
   Cstruct.LE.set_uint32 t.rx 8 (Int32.of_int t.rx_sent);
   event t

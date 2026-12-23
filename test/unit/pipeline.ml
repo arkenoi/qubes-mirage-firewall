@@ -19,8 +19,9 @@
        ones (not with -clnoblank, -nvnoblank). A frame received flagged
        blank is completed, then must equal the reference model; it must
        be flagged as its sender flagged it, blank only to a peer that
-       takes that; and a wrong checksum must arrive exactly as wrong,
-       the rest equal to the model.
+       takes that (an aggregated one that is not blank: validated); and
+       a wrong checksum must arrive exactly as wrong, the rest equal to
+       the model.
    pipeline.exe [-frames N] [-batch B] [-plen P] [-ackevery K] [-gso]
        [-nvcsum none|validated|blank] [-blank] ...
      prints the firewall's cost per frame. *)
@@ -594,7 +595,8 @@ let () =
               ~dport:(client_port 0) f in
           match Queue.take_opt cl_got with
           | Some (g, c_out) ->
-            if c_out <> want_csum ~takes_blank:cl_takes_blank ~fast:true c then incr flag_bad;
+            (* whatever the netvm said: a frame with a descriptor is flagged *)
+            if c_out <> (if c = c_blank && cl_takes_blank then c_blank else c_valid) then incr flag_bad;
             if not (Cstruct.equal g e) then incr bad
           | _ -> incr bad) sent;
       check (Printf.sprintf "GSO frames for a client with GSO: %d frames carried whole, %d differ, %d wrong flags"
