@@ -428,18 +428,22 @@ let sender () =
   answer nv (List.map (fun id -> (id, okay)) (u16 p.(0) 8 :: u16 p.(1) 8 :: busy));
   (* Frames the netvm refuses, in any of their slots or all of them, are
      lost, as on a wire. *)
-  let warned = ref 0 in
+  let frame = ref 0 and said = ref [] in
   Logs.set_level (Some Logs.Warning);
-  Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> incr warned; over (); msgf (fun ?header:_ ?tags:_ fmt ->
+  Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> said := !frame :: !said; over (); msgf (fun ?header:_ ?tags:_ fmt ->
       Format.ikfprintf (fun _ -> k ()) Format.str_formatter fmt)) };
   for i = 1 to 100 do
+    frame := i;
     ignore (gso nv.up (ip ~salt:i (4200 + 3000 * (i mod 20))));
     let slots = take nv in
     answer nv (answers slots ~stale:i ~status:(fun k ->
         if i mod 3 = 0 then error else if k = Array.length slots - 1 then error else if i mod 3 = 1 then okay else 0xfffe))
   done;
   Logs.set_level None;
-  check (Printf.sprintf "frontend: 100 frames refused, %d messages, nothing raised" !warned) (!warned = 3 && !raised = 0);
+  let said = List.rev !said in
+  check (Printf.sprintf "frontend: 100 frames refused, said of the frames %s, nothing raised"
+           (String.concat ", " (List.map string_of_int said)))
+    (said = [ 1; 10; 100 ] && !raised = 0);
   (* What cannot be sent so. *)
   let refuses f = match f () with exception Invalid_argument _ -> true | _ -> false in
   check "frontend: 65,536 bytes, or a segment size of 0, are a mistake"
@@ -482,6 +486,22 @@ let sender () =
      && ended = 128 + 1 + 256 + 2 && (St.cur ()).St.end_access - before = ended && !raised = 0);
   check "frontend: whoever writes after that is told so too, by an error"
     (told (gso nv.up (ip 3000)) && told (plain nv.up 60) && !raised = 0);
+  (* The listen loop may be waiting for a free grant reference then, to post
+     pages for the netvm to fill: it is not left with those it still gets. *)
+  let late = up () in
+  let gate, free = Lwt.wait () in
+  St.free_gate := gate;
+  let loop = N.listen_csum late (fun _ ~csum:_ ~gso_size:_ -> Lwt.return_unit) in
+  let s = St.cur () in
+  let granted = s.St.grant_access and ended = s.St.end_access in
+  now (N.disconnect late);
+  St.free_gate := Lwt.return_unit;
+  Lwt.wakeup free ();
+  drain ();
+  let granted = s.St.grant_access - granted and ended = s.St.end_access - ended in
+  check (Printf.sprintf "frontend: disconnected while it waited for grants: %d pages shared after that, %d taken back with the rings"
+           granted ended)
+    (granted = 256 && ended = 256 + 2 && Lwt.poll loop = Some (Ok ()) && !raised = 0);
   (* A ring full of ordinary frames: 17 slots have to come free. *)
   let nv = netvm (up ()) in
   let many = List.init 250 (fun _ -> plain nv.up 60) in
@@ -494,6 +514,44 @@ let sender () =
   let more = take nv in
   check "frontend: 250 ordinary frames out, a frame of 17 slots waits for the eleventh answer"
     (List.for_all ok many && out = 250 && still && ok g && linux_reads more = [ Skb (bytes (ip 65521), 1448) ]);
+  (* A frame is on the ring whole or not at all: its writer may be given up
+     while it waits (the client that sent it went away), and what the netvm
+     then finds is the next frame, not a part of that one before it. [out]
+     are the slots it has not answered. *)
+  let given_up ~short_of nv out =
+    let g = gso nv.up (ip 65521) in
+    let waited = Lwt.is_sleeping g in
+    Lwt.cancel g;
+    drain ();
+    let next = plain nv.up 61 in
+    let slots = take nv in
+    answer nv (answers ~stale:0 (Array.append out slots));
+    let after = gso nv.up (ip ~salt:1 65521) in
+    let whole = take nv in
+    check (Printf.sprintf "frontend: a frame given up for want of %s, and an ordinary one: %d slot; then one of %d slots"
+             short_of (Array.length slots) (Array.length whole))
+      (waited && ok next && (match linux_reads slots with [ Skb (d, 0) ] -> String.length d = 61 | _ -> false)
+       && ok after && linux_reads whole = [ Skb (bytes (ip ~salt:1 65521), 1448) ] && !raised = 0) in
+  let nv = netvm (up ()) in
+  for _ = 1 to 250 do ignore (plain nv.up 60) done;
+  let slots = take nv in
+  answer nv (answers ~stale:0 (Array.sub slots 0 10));
+  given_up ~short_of:"one slot of 17" nv (Array.sub slots 10 240);
+  let nv = netvm (up ()) in
+  for _ = 1 to 7 do ignore (gso nv.up (ip 65521)) done;
+  ignore (gso nv.up (ip 40000));
+  given_up ~short_of:"ten pages of 16" nv (take nv);
+  (* The pages of a frame come back one by one, each in an answer of its own:
+     whoever waits for 16 of them has them with the last. *)
+  let nv = netvm (up ()) in
+  for _ = 1 to 8 do ignore (gso nv.up (ip 65521)) done;
+  let slots = take nv in
+  let g = gso nv.up (ip ~salt:2 65521) in
+  let early = ref 0 in
+  List.iter (fun a -> if not (Lwt.is_sleeping g) then incr early; answer nv [ a ])
+    (answers ~stale:0 (Array.sub slots 0 17));
+  check "frontend: a frame's 16 pages back in 17 answers of one slot each, and the frame that waits for them goes out"
+    (!early = 0 && ok g && linux_reads (take nv) = [ Skb (bytes (ip ~salt:2 65521), 1448) ]);
   (* Into the netvm's backend that is another of these (core-net-u's, or a
      firewall's), at every size around a page's end. *)
   let up_ = up () in
@@ -574,13 +632,14 @@ let answered_from_the_callback ~name ~send_gso ~peer_gso ~fill ~writer () =
 let () =
   Logs.set_level None;
   (* A frame dropped for what its slots say: every slot it took is answered,
-     the descriptor's with NULL, as Linux's netback does (xenvif_tx_err). A
-     slot left unanswered is lost to the client for good. *)
+     in their order, the descriptor's with NULL, as Linux's netback does
+     (xenvif_tx_err). A slot left unanswered is lost to the client for
+     good. *)
   let c = client () in
   ignore (send c malformed);
   let r = responses c in
   check (Printf.sprintf "a malformed GSO frame: its four slots answered (%s)" (show r))
-    (List.sort compare r = [ (-1, null); (0, error); (2, error); (3, error) ] && unanswered c = 0);
+    (r = [ (0, error); (-1, null); (2, error); (3, error) ] && unanswered c = 0);
   let sent = ref 0 in
   while !sent < 256 && 256 - unanswered c >= 4 do ignore (send c malformed); incr sent done;
   check (Printf.sprintf "256 malformed GSO frames: %d sent, %d slots never answered" !sent (unanswered c))

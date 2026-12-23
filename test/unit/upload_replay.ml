@@ -305,7 +305,14 @@ let dropped w =
 let expired w =
   let fl = to_server w ~sport:36500 in
   let theirs = List.init 64 (fun k -> to_server w ~sport:(36501 + k) ~from:(fun w -> w.b)) in
+  let said = ref 0 and level = Logs.level () and reporter = Logs.reporter () in
+  Logs.set_level (Some Logs.Warning);
+  Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> incr said; over (); msgf (fun ?header:_ ?tags:_ fmt ->
+      Format.ikfprintf (fun _ -> k ()) Format.str_formatter fmt)) };
   for _ = 1 to 20 do send w w.a (List.init 20 (fun _ -> linux (data ~ttl:0 { fl with off = 0 } 10))) done;
+  Logs.set_reporter reporter;
+  Logs.set_level level;
+  if !said > 0 then bad "%d messages of them in the log" !said;
   if netvm_got w <> [] then bad "sent on";
   settled w w.a;
   send w w.a [ linux (data fl 100) ];
@@ -318,7 +325,48 @@ let expired w =
   let a = List.length w.a.p.got and b = List.length w.b.p.got in
   if (a, b) <> (0, 64) then bad "of 64 frames for client B's connections B gets %d, A %d" b a;
   w.a.p.got <- []; w.b.p.got <- [];
-  verdict "400 frames of a connection with no hop left: dropped, and it and 64 others keep their ports"
+  verdict "400 frames of a connection with no hop left: dropped without a word, and it and 64 others keep their ports"
+
+(* What client A sends with client B's address, on a connection of B's that
+   the NAT table has: nothing of it goes on, aggregated or not. *)
+let in_anothers_name w =
+  let theirs = to_server w ~sport:37500 ~from:(fun w -> w.b) in
+  let spoofed = { theirs with from = { w.a with ip = b_ip } } in
+  send w w.a [ aggregate ~gso:1448 spoofed 20000; linux (data spoofed 100) ];
+  let got = netvm_got w and at_b = b_got w in
+  if got <> [] || at_b <> [] then bad "%d frames sent on" (List.length got + List.length at_b);
+  settled w w.a;
+  through w "another client's connection, after frames in that client's name" theirs [ [ aggregate ~gso:1448 theirs 65160 ] ]
+
+(* A segment size for which these headers leave no room on the link: the slow
+   path cuts smaller segments. *)
+let narrower w =
+  let fl = to_server w ~options:(timestamps ^ sack 2) ~sport:35010 in
+  let l = List.map (fun (df, n) -> aggregate ~gso:1448 ~df fl n) [ (true, 20 * 1448); (false, 10000) ] in
+  through w "segments of 1,448 bytes behind two SACK blocks, and 1,428 fit" fl ~kind:Slow [ l ];
+  let fl = to_server w ~sport:35011 in
+  through w "segments of 1,448 bytes behind IPv4 options, and 1,444 fit" fl ~kind:Slow
+    [ [ aggregate ~gso:1448 ~ip_options:"\001\001\001\000" fl (20 * 1448) ] ]
+
+(* The netvm of the command line's configuration as a client of the
+   firewall's, once there is no uplink: a frame for it goes in one piece as
+   for the uplink, but with its checksum complete, for a client that takes no
+   blank ones. *)
+let netvm_is_a_client w =
+  w.router.uplink_lost <- false;
+  w.b <- client_arrives w.router ~dom:dom_b2 ~ip:netvm_ip ~mac:mac_nvb ~gso:true [ "action=accept" ];
+  let fl = connect w (flow w.a server ~sport:42000 ~dport:443) in
+  (match b_got w with
+   | [ (d, _, _) ] when be32 d 38 = fl.isn -> fl.nat <- be16 d 34
+   | l -> bad "%d frames for the SYN" (List.length l));
+  let whole = aggregate ~gso:1448 fl 65160 in
+  let small = linux (data fl 100) in
+  send w w.a [ whole; small ];
+  let as_sent s = translated ~macs:(mac_nvb, mac_fcb) ~src:fw_ip ~sport:fl.nat s.d in
+  let got = b_got w in
+  compare_frames [ (as_sent whole, 0, 1448); (as_sent small, 0, 0) ] got;
+  settled w w.a;
+  verdict "a netvm that is a client of the firewall's: a frame of %d bytes in one piece, both checksums right" (String.length whole.d)
 
 (* Between clients of the firewall *)
 let client_to_client w =
@@ -629,7 +677,10 @@ let () =
   (* cases that came later: what they draw at random leaves the capture as
      it was *)
   expired w;
+  in_anothers_name w;
+  narrower w;
   netvm_leaves w;
+  netvm_is_a_client w;
   expired (make_world ~client_gso:false ());
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   exit (if !failures = 0 then 0 else 1)
