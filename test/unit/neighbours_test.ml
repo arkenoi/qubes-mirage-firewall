@@ -65,7 +65,7 @@ let nothing_shared () =
 (* another netvm takes the place of this one, whose uplink may be [closed]
    already *)
 let next_netvm ?(dom = dom_nv2) ?(closed = false) w =
-  if not (netvm_leaves w) && w.router.client_gso && not closed then bad "the old uplink did not stop";
+  if not (netvm_leaves w) && not closed then bad "the old uplink did not stop";
   nothing_shared ();
   w.unanswered <- [||]; (* there is nobody to answer them *)
   w.answering <- true;
@@ -92,20 +92,33 @@ let full w =
 (* The netvm answers nothing for a while: client A's frames fill the uplink's
    ring and then its own, and behind them waits what the uplink's listen loop
    has to send on the uplink itself, its answer to the netvm's request for the
-   firewall's address. Then the netvm answers again. Only that loop takes the
-   answers, which its own frame waits for. *)
-let pause w =
+   firewall's address. Then the netvm answers again, all it has read at once or
+   one slot at a time; or it has answered before it asks, with one event for
+   both. Only that loop takes the answers, which its own frame waits for. *)
+let pause how w =
   let fl = to_server w ~sport:36200 and fl_b = to_server w ~sport:36201 ~from:(fun w -> w.b) in
   w.answering <- false;
   let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  if how = `Together then begin
+    Nv.answer w.nv (Nv.answers w.unanswered);
+    w.unanswered <- [||];
+    w.read <- []
+  end;
   Nv.send w.nv (arp_request ());
   turn w;
+  if w.read = [] then bad "nothing goes on until the netvm sends one more event";
+  while how = `Slowly && w.unanswered <> [||] do
+    Nv.answer w.nv [ List.hd (Nv.answers w.unanswered) ];
+    w.unanswered <- Array.sub w.unanswered 1 (Array.length w.unanswered - 1);
+    turn w
+  done;
   w.answering <- true;
   turn w; (* it answers what it has read, *)
   turn w; (* and takes what waited for that *)
   goes_on w fl;
   goes_on w fl_b;
-  Printf.sprintf "the netvm answers again after the uplink's ring was full (%d frames sent), with an ARP reply waiting" n
+  Printf.sprintf "the netvm answers again%s after the uplink's ring was full (%d frames sent), with an ARP reply waiting"
+    (match how with `At_once -> "" | `Slowly -> ", one slot at a time," | `Together -> ", and asks for our address with that,") n
 
 (* Two frames were on their way when client B left, one for the fast path and
    one that it does not take. They do not go back to the netvm, and what comes
@@ -149,6 +162,24 @@ let held w =
   goes_on w fl_b;
   "the netvm is replaced while a frame of its waits for a client's receive slots"
 
+(* Client B takes nothing for a while, and the netvm goes on sending to it: the
+   uplink's listen loop waits with one frame, and the others are to wait behind
+   it. Then client B gets them all, in order. *)
+let order w =
+  let fl = to_server w ~sport:37010 ~from:(fun w -> w.b) in
+  w.b.p.got <- [];
+  w.b.reading <- false;
+  let seqs = List.init 400 (fun k -> 9000 + (1000 * k)) in
+  List.iteri (fun k seq -> Nv.send w.nv (down ~seq fl 1000); if k mod 50 = 49 then turn w) seqs;
+  if w.b.p.got <> [] then bad "client B gets frames while it takes none";
+  w.b.reading <- true;
+  turn w;
+  let got = List.rev_map (fun f -> Wire.be32 (bytes_of f) 38) w.b.p.got in
+  if got <> seqs then
+    bad "client B gets %d of 400 frames, %s" (List.length got) (if List.sort compare got = got then "in order" else "not in order");
+  goes_on w fl;
+  "a client that has taken nothing for a while gets the netvm's frames in order"
+
 (* Client B has no receive request posted, and the firewall's answer to its
    request for the firewall's address waits for one. What B sent before that
    is answered all the same: a frontend that waits for room to send posts
@@ -180,7 +211,7 @@ let answers w =
    for that and does not answer. A frame of client A's waits for it. *)
 let unknown w =
   let fl = to_server w ~sport:37200 and fl_b = to_server w ~sport:37201 ~from:(fun w -> w.b) in
-  if not (netvm_leaves w) && w.router.client_gso then bad "the old uplink did not stop";
+  if not (netvm_leaves w) then bad "the old uplink did not stop";
   w.nv <- netvm_arrives ~gso:true ~blank:true ~dom:dom_nv2 w.config w.router;
   if not (transmit fl.from.p (one_slot (data fl 1448)).f) then bad "client A's ring is full";
   push fl.from.p;
@@ -285,7 +316,8 @@ let waits w =
 (* with --client-gso off, on *)
 let cases =
   let both = [ false; true ] in
-  [ ("held", held, both); ("full", full, both); ("pause", pause, both); ("late", late, both);
+  [ ("held", held, both); ("full", full, both); ("pause", pause `At_once, both);
+    ("slowly", pause `Slowly, both); ("together", pause `Together, both); ("order", order, both); ("late", late, both);
     ("answers", answers, both); ("unknown", unknown, both);
     ("index", breaks `Index, both); ("status", breaks `Status, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]

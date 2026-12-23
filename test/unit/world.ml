@@ -210,7 +210,7 @@ let arp_request ?(mac = mac_nvb) ?(ip = netvm_ip) () =
   Bytes.to_string b
 
 let make_world ~gso ~blank ~b_gso ?(b_blank = false) ~client_gso () =
-  Hashtbl.reset Xen_os.Xs.store;
+  Xen_os.Xs.reset ();
   let config = { Dao.from_cmdline = true; netvm_ip; our_ip = fw_ip; dns = ip "10.139.1.1"; dns2 = ip "10.139.1.2" } in
   set_dom dom_fw;
   let clients = Linux_netfront.now (Client_eth.create config) in
@@ -355,6 +355,6 @@ let to_server ?options ?isn ?id ?(from = fun w -> w.a) w ~sport =
 
 (* a frame of the server's on the connection, as the netvm has it for the
    firewall *)
-let down ?ip_options fl n =
-  tcp_frame ?ip_options ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq:9000 ~ack:(fl.isn + 1) ~flags:0x10
+let down ?ip_options ?(seq = 9000) fl n =
+  tcp_frame ?ip_options ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq ~ack:(fl.isn + 1) ~flags:0x10
     (String.init n stream)
