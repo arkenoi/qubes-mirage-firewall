@@ -81,6 +81,10 @@
   shared-memory-ring/04).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
+* Netback: a client that goes away with its receive ring full now lets go of whoever waits for
+  room in it (patch 22). Nothing woke that writer any more, and a writer is a listen loop:
+  with the uplink's, no frame from the netvm reached any client, with another client's none of
+  that client's got through, until a new vif was given the old one's event channel port.
 * An aggregated (GSO) TCP packet from the netvm for a client that does not take GSO frames is
   cut into segments for it; it was dropped with a warning for each one, and a header-only
   frame went to the client in its place. Other packets too big for don't-fragment are still
@@ -103,9 +107,9 @@
   stops, or goes away and is replaced. With -out it writes a set of the uplink's transmit
   slots for qubes-mirage-net's tests of its netback and of what its NIC sends; with -bench,
   the cost per MB of upload.
-* test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and are
-  replaced while the firewall waits for them. After that every frame has to pass at once, both
-  ways, with nothing sent after it to push it on.
+* test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and go
+  away or are replaced while the firewall waits for them. After that every frame has to pass
+  at once, both ways, with nothing sent after it to push it on.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every

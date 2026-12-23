@@ -13,7 +13,7 @@ open Domains
 module N = Dispatcher.Netif
 module Nv = Linux_netback
 
-let dom_nv = 0 and dom_fw = 1 and dom_a = 2 and dom_b = 3 and dom_nv2 = 4
+let dom_nv = 0 and dom_fw = 1 and dom_a = 2 and dom_b = 3 and dom_nv2 = 4 and dom_b2 = 5
 
 let ip = Ipaddr.V4.of_string_exn
 let mac = Macaddr.of_string_exn
@@ -63,7 +63,7 @@ type world = {
   config : Dao.network_config;
   router : Dispatcher.t;
   a : client;
-  b : client;
+  mutable b : client;
   mutable nv : Nv.t;
   mutable read : Nv.skb list; (* what the netvm got, newest first *)
   mutable answering : bool;
@@ -208,6 +208,17 @@ let netvm_leaves w =
   end;
   r.uplink <- None;
   ok
+
+(* The client qube shuts down: its frontend closes, and then its pages are
+   nobody's any more *)
+let client_leaves w c =
+  c.reading <- false;
+  let own = Printf.sprintf "/local/domain/%d/device/vif/0" c.p.dom in
+  List.iter (fun state -> xs_write own [ ("state", state) ]; turn w) [ "5"; "6" ];
+  set_dom c.p.dom;
+  let ended g = ignore (Xen_os.Xen.Export.try_end_access ~release_ref:true g) in
+  Hashtbl.iter (fun _ g -> ended g) c.p.tx_ref;
+  Array.iter (Option.iter (fun (g, _) -> ended g)) c.p.rx_ref
 
 (* ---- what a client sends ---- *)
 

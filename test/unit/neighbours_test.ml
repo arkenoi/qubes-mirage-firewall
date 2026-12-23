@@ -92,8 +92,32 @@ let held w =
   goes_on w fl_b;
   verdict "the netvm is replaced while a frame of its waits for a client's receive slots"
 
+(* Client B takes nothing any more, and with its receive ring full it shuts
+   down while one of the listen loops waits for room there: the uplink's,
+   with a frame of the netvm's, or client A's, with one of its. Then B starts
+   again. *)
+let gone who w =
+  let fl = to_server w ~sport:38000 and fl_b = to_server w ~sport:38001 ~from:(fun w -> w.b) in
+  let to_b = flow w.a b_ip ~sport:7000 ~dport:80 in
+  w.b.reading <- false;
+  for _ = 1 to 3 do
+    match who with
+    | `Netvm -> ignore (arrive w fl_b 100)
+    | `Client -> send w w.a (List.init 100 (fun _ -> one_slot (data to_b 100)))
+  done;
+  client_leaves w w.b;
+  goes_on w fl;
+  w.b <- client_arrives w.router ~dom:dom_b2 ~ip:b_ip ~mac:mac_b ~gso:true [ "action=accept" ];
+  turn w;
+  goes_on w (to_server w ~sport:38002 ~from:(fun w -> w.b));
+  verdict "a client shuts down while a frame of %s waits for its receive slots, and starts again"
+    (match who with `Netvm -> "the netvm's" | `Client -> "another client's")
+
 (* with --client-gso off, on *)
-let cases = [ ("held", held, [ false; true ]); ("full", full, [ true ]) ]
+let cases =
+  let both = [ false; true ] in
+  [ ("held", held, both); ("full", full, [ true ]);
+    ("gone", gone `Netvm, both); ("gone-client", gone `Client, both) ]
 
 (* what the firewall logs of its writes to a neighbour that is gone is not
    shown *)

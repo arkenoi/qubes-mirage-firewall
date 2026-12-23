@@ -1,0 +1,97 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+index 7320db9..430609a 100644
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -86,6 +86,8 @@ type transport = {
+   (* Set once the rings have been unmapped. The backend rings are the peer's
+      pages and touching them after that is a use after free. *)
+   mutable closed: bool;
++  (* PATCH (qubes-mirage-firewall): resolved when it is (see close). *)
++  gone: unit Lwt.t * unit Lwt.u;
+   ending : ending;
+ 
+   (* The two halves of feature-gso-tcpv4, which the protocol keeps separate.
+@@ -129,6 +131,17 @@ let may_aggregate t =
+ 
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
++(* PATCH (qubes-mirage-firewall): and wake the writer that waits for the
++   peer's receive requests (backend_get_n_grefs), if there is one. Nothing
++   else would: no event comes on the port any more. It may be another device's
++   listen loop, which would read nothing until the port's number was given to
++   somebody else. *)
++let close t =
++  if not t.closed then begin
++    t.closed <- true;
++    Lwt.wakeup_later (snd t.gone) ()
++  end
++
+ (* PATCH (qubes-mirage-firewall): what a sender says about a frame's TCP or
+    UDP checksum, spelt the same for both rings (bits 0 and 1 of the ring
+    flags swap meaning between them). See netif.mli. *)
+@@ -465,7 +478,13 @@ let backend_get_n_grefs t rx_ring rx_grants n =
+       );
+       if Lwt_dllist.length rx_grants <> n'
+       then loop after
+-      else Xen_os.Activations.after t.evtchn after >>= loop
++      else begin
++        (* Until the next event, or until the device is closed. bound: one
++           writer, which holds tx_mutex; pick takes both waits back. *)
++        let next = ref after in
++        Lwt.pick [ fst t.gone; (Xen_os.Activations.after t.evtchn after >|= fun event -> next := event) ]
++        >>= fun () -> loop !next
++      end
+     end
+   in
+   loop Xen_os.Activations.program_start
+@@ -1027,6 +1046,7 @@ module Make(C: S.CONFIGURATION) = struct
+       rx_id = 0;
+       free_pages = Io_page.to_pages (Io_page.get 256);
+       evtchn; stats = Mirage_net.Stats.create (); closed = false;
++      gone = Lwt.wait (); (* bound: one a device *)
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+@@ -1063,6 +1083,7 @@ module Make(C: S.CONFIGURATION) = struct
+       rx_id = 0;
+       free_pages = [];
+       evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
++      gone = Lwt.wait (); (* bound: one a device *)
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
+@@ -1211,7 +1232,7 @@ module Make(C: S.CONFIGURATION) = struct
+     } in
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+-    Cleanup.push cleanup (fun () -> transport.closed <- true; Lwt.return_unit);
++    Cleanup.push cleanup (fun () -> close transport; Lwt.return_unit);
+     tear_down_when_broken transport switch;
+     (* Guarded: an escape here reaches async_exception_hook and exits the unikernel.
+        Turn the switch off anyway, or the rings stay mapped and on_closed never
+@@ -1361,7 +1382,7 @@ module Make(C: S.CONFIGURATION) = struct
+     if not nf.t.closed then begin
+       Log.err (fun f -> f "[%s] the peer broke the ring protocol (%s); closing the device"
+                   (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") msg);
+-      nf.t.closed <- true;
++      close nf.t;
+       nf.t.on_broken ()
+     end
+ 
+@@ -1762,7 +1783,7 @@ module Make(C: S.CONFIGURATION) = struct
+            waits for one, or for room, is told so (a client's listen loop
+            waits in write_gso), and every page is released, each once the
+            backend has let go of it (end_access). *)
+-        nf.t.closed <- true;
++        close nf.t;
+         Option.iter (fun gso -> Shared_page_pool.shutdown gso.gso_pool) tx_gso;
+         Lwt_ring.Front.shutdown client
+       end;
+@@ -1770,6 +1791,6 @@ module Make(C: S.CONFIGURATION) = struct
+       Lwt.return_unit
+     | Back _ ->
+       (* The switch created by [make_backend] performs the teardown. *)
+-      nf.t.closed <- true;
++      close nf.t;
+       Lwt.return_unit
+ end

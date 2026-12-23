@@ -102,7 +102,7 @@
     Copies.enter ();
     Fun.protect ~finally:Copies.leave f
 
-  let test_close nf = nf.t.closed <- true
+  let test_close nf = close nf.t
 
   (* A frontend's receive pages, free or posted: what it has not lost. *)
   let test_rx_pages nf =
