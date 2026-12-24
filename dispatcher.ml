@@ -381,7 +381,7 @@ let forward_ipv4 ?(target = target_ip) ~gso_size t packet =
 
 (* NAT *)
 
-let translate t packet = My_nat.translate t.nat packet
+let translate t ~from packet = My_nat.translate t.nat ~from packet
 
 (* Add a NAT rule for the endpoints in this frame, via a random port on the firewall. *)
 let add_nat_and_forward_ipv4 ~gso_size t packet =
@@ -486,7 +486,8 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
         match Memory_pressure.check_packet () with
         | `Memory_critical -> Some Lwt.return_unit
         | `Ok -> (
-            match My_nat.lookup_tcp t.nat (c.src, c.dst, (c.src_port, c.dst_port)) with
+            let from = if Option.is_none from_client then My_nat.Uplink else Client in
+            match My_nat.lookup_tcp t.nat ~from (c.src, c.dst, (c.src_port, c.dst_port)) with
             | None -> None
             | Some (src, dst, (src_port, dst_port)) -> (
                 let target =
@@ -525,7 +526,7 @@ let ipv4_from_netvm ~gso_size t packet =
                     Nat_packet.pp packet);
               Lwt.return_unit
           | (`External _ | `NetVM) as src -> (
-              match translate t packet with
+              match translate t ~from:Uplink packet with
               | Ok frame -> forward_ipv4 ~target:target_client ~gso_size t frame
               | Error `TTL_exceeded -> Lwt.return_unit
               | Error `Untranslated -> (
@@ -534,12 +535,48 @@ let ipv4_from_netvm ~gso_size t packet =
                   | Some packet -> apply_rules ~gso_size t Rules.from_netvm ~dst packet)))
       )
 
+let icmp_error_drops = limited ()
+
+(* A client's ICMP error is translated by the packet it quotes, and passes
+   without the rules being asked, as an answer does. The client writes that
+   packet itself, so it is believed only about one that was sent to the
+   client, and only to whom sent it: any other could name a connection of
+   another client's. The error leaves with our address, like all that is
+   translated. [None]: the packet is none, or one for another client, about
+   whose packets the NAT table knows nothing; or the netvm's, connected to us
+   as a client is. *)
+let icmp_error_from_client ~gso_size t packet =
+  match packet with
+  | `IPv4 (ip, `ICMP (icmp, quoted))
+    when Nat_packet.icmp_type icmp = `Error
+         && Ipaddr.V4.compare ip.Ipv4_packet.src t.config.netvm_ip <> 0 -> (
+      let was_sent_to_it =
+        match Ipv4_packet.Unmarshal.header_of_cstruct quoted with
+        | Ok (q, _) -> Ipaddr.V4.compare q.dst ip.src = 0 && Ipaddr.V4.compare q.src ip.dst = 0
+        | Error _ -> false
+      in
+      match if was_sent_to_it then translate t ~from:Client packet else Error `Untranslated with
+      | Ok (`IPv4 (ip, transport)) ->
+          Some (forward_ipv4 ~gso_size t (`IPv4 ({ ip with src = t.config.our_ip }, transport)))
+      | Error _ when was_sent_to_it && Option.is_some (target_client t ip.dst) -> None
+      | Error _ ->
+          limited_log icmp_error_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+              Log.warn (fun f ->
+                  f "dropped an ICMP error from %a, not about a connection of its own \
+                     (%d more since the last such message)"
+                    Ipaddr.V4.pp ip.src suppressed));
+          Some Lwt.return_unit)
+  | _ -> None
+
 let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
   match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
+      match icmp_error_from_client ~gso_size t packet with
+      | Some sent -> sent
+      | None ->
       (* Check for existing NAT entry for this packet *)
-      match translate t packet with
+      match translate t ~from:Client packet with
       | Ok frame ->
           forward_ipv4 ~gso_size t frame (* Some existing connection or redirect *)
       | Error `TTL_exceeded -> Lwt.return_unit

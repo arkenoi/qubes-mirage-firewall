@@ -15,7 +15,10 @@ module S = Set.Make (struct
   let compare (a : int) (b : int) = compare a b
 end)
 
-type t = { table : Nat.t; mutable udp_dns : S.t; last_resort_port : int }
+type side = Nat.side = Client | Uplink
+
+(* [table]: as the clients' packets see it, [uplink]: as the uplink's do *)
+type t = { table : Nat.t; uplink : Nat.t; mutable udp_dns : S.t; last_resort_port : int }
 
 let pick_port () = 1024 + Random.int (0xffff - 1024)
 
@@ -24,7 +27,7 @@ let create ~max_entries =
   let udp_size = max_entries - tcp_size in
   let table = Nat.empty ~tcp_size ~udp_size ~icmp_size:100 in
   let last_resort_port = pick_port () in
-  { table; udp_dns = S.empty; last_resort_port }
+  { table; uplink = Nat.of_side Uplink table; udp_dns = S.empty; last_resort_port }
 
 let pick_free_port t proto =
   let rec go retries =
@@ -58,8 +61,10 @@ let free_udp_port t ~src ~dst ~dst_port =
 
 let dns_port t port = S.mem port t.udp_dns || port = t.last_resort_port
 
-let translate t packet =
-  match Nat.translate t.table packet with
+let of_side t = function Client -> t.table | Uplink -> t.uplink
+
+let translate t ~from packet =
+  match Nat.translate (of_side t from) packet with
   | Error ((`Untranslated | `TTL_exceeded) as e) ->
       Log.debug (fun f ->
           f "Failed to NAT %a: %a" Nat_packet.pp packet Mirage_nat.pp_error e);
@@ -84,7 +89,7 @@ let add_new_flow t ~xl_host action packet =
       Log.debug (fun f -> f "Updated NAT table: %a" Nat.pp_summary t.table);
       Result.map_error
         (fun _ -> "No NAT entry, even after adding one!")
-        (translate t packet)
+        (translate t ~from:Client packet)
 
 (* [Nat.add] is only for a flow the table does not know. One it knows
    already has its port; [Nat.add] would draw others for it, refuse each
@@ -96,5 +101,5 @@ let add_nat_rule_and_translate t ~xl_host action packet =
   | Error `TTL_exceeded -> Error "TTL exceeded"
   | Error `Untranslated -> add_new_flow t ~xl_host action packet
 
-let lookup_tcp t ch = Nat.lookup_tcp t.table ch
+let lookup_tcp t ~from ch = Nat.lookup_tcp (of_side t from) ch
 let sizes t = Nat.sizes t.table

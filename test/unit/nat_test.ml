@@ -120,6 +120,9 @@ let () =
                ~dport:th.Tcp.Tcp_packet.src_port
            | _ -> packet ~proto ~src:c ~dst:s ~sport:sp ~dport:dp)
         | _ -> packet ~proto ~src:c ~dst:s ~sport ~dport in
+      let t =
+        let (`IPv4 (h, _)) = p in
+        T.of_side (if Array.mem h.Ipv4_packet.src clients then Client else Uplink) t in
       let a = R.translate r p and b = T.translate t p in
       if not (same_result a b) then incr disagree;
       if Result.is_ok a then incr translated
@@ -196,7 +199,7 @@ let () =
   let ports = Array.init 500 add in
   let again = List.init 500 (fun _ -> add 0) in
   let answered k =
-    match My_nat.translate nat (packet ~proto:`Tcp ~src:servers.(0) ~dst:fw ~sport:443 ~dport:ports.(k)) with
+    match My_nat.translate nat ~from:Uplink (packet ~proto:`Tcp ~src:servers.(0) ~dst:fw ~sport:443 ~dport:ports.(k)) with
     | Ok (`IPv4 (ip, `TCP (h, _))) ->
       Ipaddr.V4.compare ip.Ipv4_packet.dst (client k) = 0 && h.Tcp.Tcp_packet.dst_port = 10000 + k
     | _ -> false in

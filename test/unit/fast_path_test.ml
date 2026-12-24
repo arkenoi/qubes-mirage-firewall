@@ -129,11 +129,14 @@ let () =
                            window = 1; options = []; sequence = Tcp.Sequence.of_int32 0l;
                            ack_number = Tcp.Sequence.of_int32 0l; src_port = 40000; dst_port = 443 }, Cstruct.empty)) in
   (match Nat_table.add table syn fw (fun () -> Some 51234) `NAT with Ok () -> () | Error _ -> failwith "add");
+  (* the table for the packets of the side that [p] is from *)
+  let uplink = Nat_table.(of_side Uplink table) in
+  let table_for p = if Cstruct.BE.get_uint32 p 12 = Ipaddr.V4.to_int32 client then table else uplink in
   let compare_one ?(csum = c_none) ?(blank_ok = false) p =
     let slow =
       match Nat_packet.of_ipv4_packet (Fragments.Cache.empty 1000) ~now:0L p with
       | _, Ok (Some packet) -> (
-          match Nat_table.translate table packet with
+          match Nat_table.translate (table_for p) packet with
           | Ok packet' ->
             let len = Nat_packet.length packet' in
             let out = Cstruct.create len in
@@ -146,7 +149,7 @@ let () =
       match Fast_path.candidate p with
       | None -> None
       | Some c -> (
-          match Nat_table.lookup_tcp table (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
+          match Nat_table.lookup_tcp (table_for p) (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
           | None -> None
           | Some (src, dst, (src_port, dst_port)) ->
             let q = copy p in
@@ -294,7 +297,7 @@ let () =
        makes that 0 *)
     let q = copy p in
     let c = match Fast_path.candidate q with
-      | Some c -> (match Nat_table.lookup_tcp table (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
+      | Some c -> (match Nat_table.lookup_tcp (table_for q) (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
           | Some (src, dst, (src_port, dst_port)) ->
             ignore (Fast_path.rewrite q ~len:c.len ~src ~dst ~src_port ~dst_port ~csum:c_none ~blank_ok:false);
             Cstruct.BE.get_uint16 (segment q) 16
@@ -316,7 +319,7 @@ let () =
         if residual p <> 0xffff then incr zero_bad;
         let q = copy p in
         (match Fast_path.candidate q with
-         | Some c -> (match Nat_table.lookup_tcp table (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
+         | Some c -> (match Nat_table.lookup_tcp (table_for q) (c.Fast_path.src, c.dst, (c.src_port, c.dst_port)) with
              | Some (src, dst, (src_port, dst_port)) ->
                ignore (Fast_path.rewrite q ~len:c.len ~src ~dst ~src_port ~dst_port ~csum:c_none ~blank_ok:false);
                if residual (Cstruct.sub q 0 c.len) <> 0xffff then incr zero_bad

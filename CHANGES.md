@@ -30,6 +30,14 @@
   port, drawn until it was one in use for the same server, the answers to which then went to
   the client that had sent the frame. A client could take other clients' connections over in
   this way. An entry is now added only for a flow that has none.
+* NAT: a client's ICMP error (unreachable, fragmentation needed, time exceeded and the like)
+  is translated only if the packet it quotes was sent to that client, and by whom the error
+  goes to. It was translated by whatever connection the quoted packet named, without the rules
+  being asked: a client could send another one, or the Internet, data on the other's
+  connections, with rules that allow it nothing. The error leaves with the firewall's address
+  (it left with the client's own). A client's packets match only its own connections, and the
+  uplink's only answers to them; a client whose address is that of another client's server is
+  not taken for it any more.
 * Forward an established TCP flow's segments without parsing them into packet records and
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
   CWR/ECE and the urgent pointer still cleared); anything
