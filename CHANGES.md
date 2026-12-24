@@ -333,12 +333,11 @@
   accept was dropped. All of them are read now, in their order. A key that is no rule, a rule for
   an IPv6 address and `specialtarget=dns` with `proto=icmp` block all traffic of the qube, as in
   Qubes' own firewall.
-- Merged download frames reach a client in segments no larger than the
-  sender's (536 bytes for smaller ones), whether the client takes aggregated
-  frames or not. Several segments in a frame that the client's link carries,
-  frames for a client without aggregated frames, and those of the slow path
-  used to come in segments as large as the link: those may not fit a link
-  behind a client that forwards, such as a VPN qube.
+* Merged download frames reach a client in segments no larger than the sender's (536 bytes for
+  smaller ones), whether the client takes aggregated frames or not. Several segments in a frame that
+  the client's link carries, frames for a client without aggregated frames, and those of the slow
+  path used to come in segments as large as the link: those may not fit a link behind a client that
+  forwards, such as a VPN qube.
 
 ### 0.9.5 (2025-10-29)
 
