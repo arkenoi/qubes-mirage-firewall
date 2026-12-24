@@ -185,7 +185,7 @@ type uplink = {
   ip : I.t;
   udp : U.t;
   vif : string; (* our network device in xenstore, e.g. device/vif/0 *)
-  backend : string; (* its backend's xenstore path, in the netvm; "" unknown *)
+  backend : string; (* its backend's xenstore path, in the netvm *)
   since : int64; (* Mirage_mtime.elapsed_ns when it was connected *)
   let_go : unit -> unit; (* of who waits for the netvm's address to send to it *)
 }
@@ -1139,16 +1139,11 @@ let rec uplink_listen get_ts dns_responses router =
       Lwt.pick [ listen; reconnect_uplink ] >>= fun () ->
       uplink_listen get_ts dns_responses router
 
-let read_vif_backend vif =
-  Xen_os.Xs.make () >>= fun xs ->
-  Lwt.catch
-    (fun () ->
-      Xen_os.Xs.immediate xs (fun h -> Xen_os.Xs.read h (vif ^ "/backend")))
-    (fun _ -> Lwt.return "")
-
-(** Connect to our uplink backend (we must have an uplink here...). With
-    [client_gso], clients' aggregated frames go to it whole if it takes them. *)
-let connect ~client_gso ?(devid = 0) config =
+(** Connect to our uplink backend (we must have an uplink here...): the device
+    [devid], whose backend was [backend] when it was found. If it has another by
+    now, uplink_watch_backend sees that. With [client_gso], clients' aggregated
+    frames go to it whole if it takes them. *)
+let connect ~client_gso ~devid ~backend config =
   let my_ip = config.Dao.our_ip in
   let gateway = config.Dao.netvm_ip in
   let vif = Fmt.str "device/vif/%d" devid in
@@ -1181,7 +1176,6 @@ let connect ~client_gso ?(devid = 0) config =
     new netvm_iface eth net netvm_mac ~my_ip ~other_ip:config.Dao.netvm_ip
   in
   let fragments = Fragments.Cache.empty (256 * 1024) in
-  read_vif_backend vif >>= fun backend ->
   Log.info (fun f -> f "uplink connected on %s (backend %s)" vif backend);
   let since = Mirage_mtime.elapsed_ns () in
   Lwt.return
@@ -1287,7 +1281,7 @@ let connect_uplink ?(first = false) qubesDB router =
         Log.info (fun f ->
             f "new network device %d (backend %s)" devid backend);
         Dao.read_network_config qubesDB >>= fun config ->
-        connect ~client_gso:router.client_gso ~devid config >|= fun uplink ->
+        connect ~client_gso:router.client_gso ~devid ~backend config >|= fun uplink ->
         (config, uplink))
       (fun e ->
         Log.warn (fun f -> f "uplink: %s; trying again" (Printexc.to_string e));
@@ -1348,10 +1342,10 @@ let rec uplink_watch_backend qubesDB router =
   Lwt.catch
     (fun () ->
       match router.uplink with
-      | Some uplink when uplink.backend <> "" ->
+      | Some uplink ->
           uplink_backend_gone uplink >>= fun why ->
           replace_uplink ~why qubesDB router uplink
-      | Some _ | None -> Lwt_condition.wait router.uplink_connected)
+      | None -> Lwt_condition.wait router.uplink_connected)
     (fun e ->
       (* never into the main loop: an exception there ends the firewall *)
       Log.err (fun f -> f "uplink watch failed: %s" (Printexc.to_string e));

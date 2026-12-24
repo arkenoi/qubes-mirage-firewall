@@ -174,7 +174,8 @@
   id. The firewall ended when the netvm's domain died in those moments and had to be started by
   hand, and when only the device was taken away it waited for ever for one that was gone (patch
   33). It says "still no uplink" after 10 s and then once an hour. A try that fails gives back
-  its rings and its event channel.
+  its rings and its event channel. A device taken away in the last moment of connecting is
+  noticed too: the uplink was then not watched any more, and stayed dead.
 * qrexec: commands are taken only from dom0 (patches/mirage-qubes/02). For a call that dom0 let
   another qube make, the firewall mapped the pages that qube shared and read its messages before
   it looked at the command, which it does not know anyway. A ring order above 20 in a vchan's
