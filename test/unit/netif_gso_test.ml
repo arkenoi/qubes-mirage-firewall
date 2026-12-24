@@ -854,8 +854,29 @@ let no_buffer () =
   ignore (responses c);
   check "backend: with memory again it is handed up" (c.got = [ (content most, Netif.Csum.blank, 1460) ])
 
+(* The same with no page to copy a frame into. The pages are kept once they are
+   made, so that this comes before any other frame. *)
+let no_page () =
+  let c = client () in
+  let one = frame ~first:1514 ~extra:[] [] in
+  let wrong = ref 0 in
+  Xen_os.Memory.refuse_page := (fun () -> true);
+  let said = logged (fun () ->
+      for _ = 1 to 100 do
+        (match ignore (send c one); ignore (responses c) with
+         | () -> if c.got <> [] || unanswered c > 0 then incr wrong
+         | exception _ -> incr wrong)
+      done) in
+  Xen_os.Memory.refuse_page := (fun () -> false);
+  check (Printf.sprintf "backend: 100 frames without a page to copy into: %d not answered or handed up, %d log lines"
+           !wrong (List.length said)) (!wrong = 0 && List.length said = 3);
+  c.got <- [];
+  (try ignore (send c one); ignore (responses c) with _ -> ());
+  check "backend: with memory again the next is handed up" (c.got = [ (content one, Netif.Csum.blank, 0) ])
+
 let () =
   Logs.set_level None;
+  no_page ();
   (* A frame dropped for what its slots say: every slot it took is answered,
      in their order, the descriptor's with NULL, as Linux's netback does
      (xenvif_tx_err). A slot left unanswered is lost to the client for

@@ -1,0 +1,59 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -488,12 +488,18 @@
+   (* Where a backend's listen loop copies the fragments it reads, the k-th
+      of a chunk to the k-th page, at the offset it has in the peer's page.
+      Only used between a run and the next yield. bound: capacity pages,
+-     made as needed. *)
++     made as needed and kept. *)
+   let rx_pages : Io_page.t option array = Array.make capacity None (* bound: capacity *)
+-  let rx_page k =
+-    match rx_pages.(k) with
+-    | Some p -> p
+-    | None -> let p = Io_page.get 1 in rx_pages.(k) <- Some p; p
++  let rx_made = ref 0
++  (* Whether the first [n] of them are there, [n] <= capacity. A heap full of
++     holes may have no room for one more: the frame that needs it is dropped
++     then, the listener goes on. *)
++  let rec has_rx_pages n =
++    n <= !rx_made
++    || match Io_page.get 1 with
++       | page -> rx_pages.(!rx_made) <- Some page; incr rx_made; has_rx_pages n
++       | exception Out_of_memory -> false
++  let rx_page k = match rx_pages.(k) with Some p -> p | None -> assert false
+ 
+   (* A copy slot, and with it a source page, for a frame about to be
+      deferred. *)
+@@ -1849,7 +1855,11 @@
+       let planned =
+         List.map (function
+             | Ok packet when not (accept ()) -> Error (`Not_accepted packet)
+-            | Ok packet when List.length packet.Assemble.fragments <= Copies.capacity ->
++            | Ok packet when List.length packet.Assemble.fragments > Copies.capacity ->
++              Error (`Too_many packet)
++            | Ok packet when not (Copies.has_rx_pages (max 1 (!next + List.length packet.Assemble.fragments))) ->
++              Error (`No_page packet)
++            | Ok packet ->
+               let ops = List.map (fun frag ->
+                   (* a piece of no bytes costs its slot, no copy *)
+                   if frag.Assemble.size = 0 && nf.t.accepts_gso_v4 then (frag, Copies.rx_page 0, -1) else
+@@ -1865,7 +1875,6 @@
+                   (frag, page, k)) packet.Assemble.fragments
+               in
+               Ok (packet, ops)
+-            | Ok packet -> Error (`Too_many packet)
+             | Error dropped -> Error (`Unassembled dropped)) chunk
+       in
+       Copies.run ();
+@@ -1879,6 +1888,10 @@
+               count_refused nf.t "more pieces than a batch copies";
+               Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
+               None
++            | Error (`No_page packet) ->
++              count_refused nf.t no_buffer;
++              Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
++              None
+             | Error (`Not_accepted packet) -> (* the caller's to count *)
+               Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
+               None

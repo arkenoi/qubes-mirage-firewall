@@ -246,6 +246,8 @@
   the driver. And when dom0 takes a vif away and xenstored refuses one of the last steps, the
   firewall tries again, up to five times, a second apart; the vif's directory stayed, and the
   toolstack's removal failed.
+* A client's frame for which there is no page to copy it into is lost alone. It ended the
+  client's listener.
 * A client that stays connected when the firewall's end closes, as Windows' driver does, goes on
   with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
   netback does. It began at 0, took answered requests for new ones or the ring for a broken one,
