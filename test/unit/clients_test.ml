@@ -43,9 +43,9 @@ let runs main = match Lwt.state main with
 let logged = ref []
 
 (* [happens] once, when the firewall is about to look at [path] *)
-let when_at path happens =
+let when_at ?(looks = Xs.on_directory) path happens =
   let armed = ref true in
-  Xs.on_directory := (fun p -> if !armed && p = path then begin armed := false; happens () end);
+  looks := (fun p -> if !armed && p = path then begin armed := false; happens () end);
   armed
 
 let () =
@@ -76,9 +76,9 @@ let () =
   if not (served w 8) then bad "the next one is not served";
   verdict "a client's directory is removed after it was listed and before it is looked at: that client goes, the others stay";
 
-  let refuse path =
+  let refuse ?looks path =
     logged := [];
-    let armed = when_at path (fun () -> raise (Xs_protocol.Error "EIO")) in
+    let armed = when_at ?looks path (fun () -> raise (Xs_protocol.Error "EIO")) in
     remove 8;
     change ();
     if !armed then bad "nobody looked at %s" path;
@@ -91,6 +91,7 @@ let () =
     if not (served w 8) then bad "a client that comes after that is not served" in
   refuse "backend/vif/5";
   refuse "backend/vif";
+  refuse ~looks:Xs.on_read "backend/vif/5/0/ip";
   verdict "an error of xenstore is logged and changes nothing; at the next change the firewall looks again";
   (* xenstore refuses the watch itself: every wait there is ends with that *)
   Lwt_condition.broadcast_exn !Xs.changed (Xs_protocol.Error "E2BIG");

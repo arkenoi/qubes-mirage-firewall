@@ -127,11 +127,9 @@ let vifs client domid =
                       f "Error parsing IP address of %a from %s: %s"
                         ClientVif.pp vif client_ip msg);
                   Lwt.return_none
-              | exn ->
-                  Log.err (fun f ->
-                      f "Error getting IP address of %a: %s" ClientVif.pp vif
-                        (Printexc.to_string exn));
-                  Lwt.return_none)
+              | ex ->
+                  (* not known to be gone: watch_clients changes nothing *)
+                  Lwt.fail ex)
         in
         Lwt_list.filter_map_p ip_of_vif devices
       in

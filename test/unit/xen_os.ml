@@ -327,8 +327,13 @@ module Xs = struct
     match !answer () with
     | p when Lwt.state p = Lwt.Return () -> f ()
     | p -> Lwt.bind (Lwt.no_cancel p) f
+  (* a test can have something happen just before a node is read, or the names
+     under one are *)
+  let on_read = ref (fun (_ : string) -> ())
+  let on_directory = ref (fun (_ : string) -> ())
   let read () path =
     answered @@ fun () ->
+    !on_read path;
     if !denied path then Lwt.fail (Xs_protocol.Error "EACCES") else
     match Hashtbl.find_opt store path with
     | Some v -> Lwt.return v
@@ -367,9 +372,7 @@ module Xs = struct
           (fun x -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup wakener x; Lwt.return_unit)
           (fun ex -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup_exn wakener ex; Lwt.return_unit));
     result
-  (* the names of the nodes under [path]; a test can have something happen
-     just before one is looked at *)
-  let on_directory = ref (fun (_ : string) -> ())
+  (* the names of the nodes under [path] *)
   let directory () path =
     !on_directory path;
     let under = path ^ "/" in
