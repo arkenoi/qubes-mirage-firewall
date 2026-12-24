@@ -1,0 +1,195 @@
+diff -ruN a/lib/dune b/lib/dune
+--- a/lib/dune
++++ b/lib/dune
+@@ -4,4 +4,5 @@
+  (modules Xenstore S Stats Flags RX TX Features Extra
+    Shared_page_pool Assemble Netif)
+  (wrapped false)
+- (libraries cstruct macaddr mirage-xen lwt-dllist logs mirage-net io-page))
++ (libraries cstruct macaddr mirage-xen lwt-dllist logs mirage-net io-page
++   mirage-mtime mirage-sleep))
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1266,8 +1266,50 @@
+      Connected with the same rings and indices: wait_frontend_ready would let
+      the next connection straight through, onto the broken ring again, and
+      the vif would be torn down and served again ten times a second. Such a
+-     vif is served again only once its frontend has left Connected. *)
+-  let broken_vifs : (int * int, unit) Hashtbl.t = Hashtbl.create 1
++     vif is served again only once its frontend has left Connected.
++
++     A frontend that says Initialised all along has done that already, and
++     one that means harm needs no more: each round is a dozen requests to
++     xenstore and the mapping of its rings. So the vif waits as well, for a
++     second, then for two, and so on up to a minute; from the beginning again
++     once it could be served for a minute without breaking its ring. One that
++     closes properly is not held up. What has expired is forgotten when the
++     next vif breaks its ring. *)
++  type broken = {
++    pause : int64; (* ns *)
++    until : int64; (* served again then, at the earliest *)
++    mutable held : bool; (* not served since *)
++  }
++
++  let broken_vifs : (int * int, broken) Hashtbl.t = Hashtbl.create 1
++  let second = 1_000_000_000L
++  let minute = Int64.mul 60L second
++
++  let broke_its_ring vif =
++    let now = Mirage_mtime.elapsed_ns () in
++    Hashtbl.filter_map_inplace (fun _ b ->
++      if Int64.sub now b.until < minute then Some b else None) broken_vifs;
++    let pause = match Hashtbl.find_opt broken_vifs vif with
++      | Some b -> min minute (Int64.mul 2L b.pause)
++      | None -> second in
++    Hashtbl.replace broken_vifs vif { pause; until = Int64.add now pause; held = true }
++
++  (* Passes at once for a vif that has not broken its ring. Fails when the
++     vif goes away. *)
++  let hold_if_broken id ((domid, device_id) as vif) =
++    match Hashtbl.find_opt broken_vifs vif with
++    | None | Some { held = false; _ } -> Lwt.return_unit
++    | Some b ->
++      Log.info (fun f -> f "[Backend] dom:%d/vif:%d broke its ring; waiting %Ld s and for its frontend to reset"
++        domid device_id (Int64.div b.pause second));
++      let left = Int64.sub b.until (Mirage_mtime.elapsed_ns ()) in
++      Lwt.catch
++        (fun () ->
++          (if left > 0L then Lwt.pick [ Mirage_sleep.ns left; C.wait_frontend_vanished id ]
++           else Lwt.return_unit) >>= fun () ->
++          C.wait_frontend_not_connected id)
++        (fun ex -> Hashtbl.remove broken_vifs vif; Lwt.fail ex) >|= fun () ->
++      b.held <- false
+ 
+   (* A peer that broke the ring protocol gets the teardown a close would
+      have given it: the rings unmapped, the backend Closed in xenstore, and
+@@ -1278,7 +1320,7 @@
+      since an escape from Lwt.async ends the unikernel. *)
+   let tear_down_when_broken transport switch =
+     transport.on_broken <- (fun () ->
+-      Hashtbl.replace broken_vifs (transport.peer_domid, transport.vif_id) ();
++      broke_its_ring (transport.peer_domid, transport.vif_id);
+       Lwt.async (fun () ->
+         Lwt.catch
+           (fun () -> Lwt_switch.turn_off switch)
+@@ -1305,12 +1347,7 @@
+        and then passes such frames on whole or cuts them into segments. *)
+     let backend_features = { Features.supported with gso_tcpv4 = accept_gso } in
+     (* Gate before announcing InitWait; a first connection passes straight through. *)
+-    (if Hashtbl.mem broken_vifs (domid, device_id) then begin
+-       Log.info (fun f -> f "[Backend] dom:%d/vif:%d broke its ring; waiting for its frontend to reset"
+-         domid device_id);
+-       C.wait_frontend_not_connected id >|= fun () ->
+-       Hashtbl.remove broken_vifs (domid, device_id)
+-     end else Lwt.return_unit) >>= fun () ->
++    hold_if_broken id (domid, device_id) >>= fun () ->
+     C.wait_frontend_ready id >>= fun () ->
+     C.init_backend id backend_features >>= fun _backend_configuration ->
+     C.read_frontend_configuration id >>= fun f ->
+@@ -1337,17 +1374,23 @@
+        are unmapped. *)
+     Cleanup.push cleanup (fun () -> close transport; Lwt.return_unit);
+     tear_down_when_broken transport switch;
++    let closing = C.wait_for_frontend_closing id in
++    (* Cancelled however the connection ends, or the watch stays with a frontend that
++       does not close, one more each time the vif is served again. *)
++    Cleanup.push cleanup (fun () -> Lwt.cancel closing; Lwt.return_unit);
+     (* Guarded: an escape here reaches async_exception_hook and exits the unikernel.
+        Turn the switch off anyway, or the rings stay mapped and on_closed never
+        fires. *)
+     Lwt.async (fun () ->
+       Lwt.catch
+         (fun () ->
+-          C.wait_for_frontend_closing id >>= fun () ->
++          closing >>= fun () ->
+           Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
+             domid device_id);
+           Lwt_switch.turn_off switch)
+-        (fun ex ->
++        (function
++        | Lwt.Canceled -> Lwt.return_unit
++        | ex ->
+           Log.warn (fun f ->
+             f "[Backend] close-watch for dom:%d/vif:%d failed (%s); tearing down"
+               domid device_id (Printexc.to_string ex));
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -74,6 +74,11 @@
+      protocol, which a frontend still Connected has not yet reset. *)
+   val wait_frontend_not_connected: id -> unit Lwt.t
+ 
++  (* PATCH (qubes-mirage-firewall): only ever fails, with Xs_protocol.Error
++     when the frontend's directory is gone; for a wait that ends then. Can be
++     cancelled, as wait_for_frontend_closing. *)
++  val wait_frontend_vanished: id -> unit Lwt.t
++
+   val init_backend: id -> Features.t -> backend_configuration Lwt.t
+   (** Initialise the configuration for a new backend. *)
+ 
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -386,10 +386,16 @@
+ 
+   let description = "Configuration information will be shared via Xenstore keys"
+ 
++  (* What is waited for under [path] can be cancelled, and nothing is left of
++     it then. A cancel does not stop a request that is on its way; without
++     [protected] it would be lost there, and the wait would follow. *)
++  let wait_under path f =
++    Lwt.protected (path >>= fun path -> Xs.make () >|= fun xsc -> (path, xsc))
++    >>= fun (path, xsc) ->
++    Xs.wait xsc (fun h -> f h path)
++
+   let closing path =
+-    Xs.make ()
+-    >>= fun xsc ->
+-    Xs.wait xsc (fun h ->
++    wait_under path (fun h path ->
+         Lwt.try_bind
+           (fun () ->
+              Xs.read h (path / "state")
+@@ -429,7 +435,17 @@
+                       (Printf.sprintf "frontend %s has vanished" frontend))
+             | e -> fail e))
+ 
+-  (* PATCH (qubes-mirage-firewall): see s.ml. *)
++  (* PATCH (qubes-mirage-firewall): see s.ml, this and the next. *)
++  let wait_frontend_vanished id =
++    wait_under (frontend id) (fun h path ->
++        Lwt.catch
++          (fun () -> Xs.read h (path / "state") >>= fun _ -> fail Xs_protocol.Eagain)
++          (function
++            | Xs_protocol.Enoent _ ->
++              fail (Xs_protocol.Error
++                      (Printf.sprintf "frontend %s has vanished" path))
++            | e -> fail e))
++
+   let wait_frontend_not_connected id =
+     frontend id
+     >>= fun frontend ->
+@@ -449,8 +465,8 @@
+                       (Printf.sprintf "frontend %s has vanished" frontend))
+             | e -> fail e))
+ 
+-  let wait_for_frontend_closing id = frontend id >>= closing
+-  let wait_for_backend_closing id = backend id >>= closing
++  let wait_for_frontend_closing id = closing (frontend id)
++  let wait_for_backend_closing id = closing (backend id)
+ 
+   let disconnect_frontend id =
+     Xs.make ()
+diff -ruN a/mirage-net-xen.opam b/mirage-net-xen.opam
+--- a/mirage-net-xen.opam
++++ b/mirage-net-xen.opam
+@@ -19,6 +19,8 @@
+   "mirage-net" {>= "3.0.0"}
+   "io-page" {>= "1.5.0"}
+   "mirage-xen" {>= "9.0.1"}
++  "mirage-mtime"
++  "mirage-sleep"
+   "ipaddr" {>= "3.0.0"}
+   "shared-memory-ring" {>="3.0.0"}
+   "macaddr" {>= "5.2.0"}
