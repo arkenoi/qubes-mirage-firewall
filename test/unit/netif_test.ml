@@ -60,9 +60,9 @@ let client () =
                   ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:false ()) in
   cl, fc
 
-let write fc =
+let write ?(fill = fun b -> Cstruct.memset b 0x55; 60) fc =
   St.current := dom_fw;
-  match Lwt.state (N.write fc ~size:60 (fun b -> Cstruct.memset b 0x55; 60)) with
+  match Lwt.state (N.write fc ~size:60 fill) with
   | Lwt.Return (Ok ()) -> `Ok
   | Lwt.Return (Error `Disconnected) -> `Disconnected
   | Lwt.Return (Error _) -> `Error
@@ -91,9 +91,8 @@ let () =
   check "refill: req_event beyond that, none" (refill_notifies 258 = 0);
   (* A client backend's write without Lwt takes the receive requests the
      client posted, and must not re-arm req_event while doing so: nobody
-     waits for them (a writer that does holds tx_mutex, and syncwrite is
-     not tried then), and arming makes the client notify us of every
-     refill. *)
+     waits for them (only frames in the client's queue do, and then their
+     task arms it), and arming makes the client notify us of every refill. *)
   let cl = front ~dom:dom_cl ~backend:dom_fw in
   St.current := dom_fw;
   let fc = now (N.test_back ~domid:dom_cl ~device_id:0 ~frontend_mac:(mac "00:16:3e:5e:6c:14")
@@ -270,6 +269,50 @@ let () =
   write_s fc (frame 60 'f');
   check "batch: a frame outside a drain is copied and pushed at once"
     (calls () - c0 = 1 && get (N.test_rx_sring cl) 8 = rsp_prod0 + 6);
+  (* a client that has posted no receive request yet: a frame waits for it,
+     as long as its writer made it and not as long as it announced; one that
+     its writer could not make does not. Once the device is closed, nothing
+     is held for it, and nothing more is taken. *)
+  let held () = !Netif.Totals.waiting in
+  let cl, fc = client () in
+  let write_n c ~size len =
+    St.current := dom_fw;
+    match Lwt.state (N.write fc ~size (fun b -> Cstruct.memset b (Char.code c); len)) with
+    | Lwt.Return (Ok ()) -> true
+    | Lwt.Return (Error _) | Lwt.Fail _ | Lwt.Sleep -> false in
+  let before = held () in
+  let ok = List.map (fun (c, size, len, ok) -> write_n c ~size len = ok)
+      [ ('a', 1514, 60, true); ('b', 9000, 5000, true); ('c', 60, 0, true); ('d', 60, 61, false); ('e', 8192, 8192, true); ('f', 60, 60, true) ] in
+  check "waiting: nobody waits to write for a client that has posted nothing" (List.for_all Fun.id ok && held () > before);
+  drain ();
+  got := [];
+  St.current := dom_cl;
+  ignore (N.listen cl ~header_size:14 (fun f -> got := Cstruct.to_string f :: !got; Lwt.return_unit));
+  drain ();
+  check (Printf.sprintf "waiting: it gets the frames in order, as long as they are (%s)"
+           (String.concat " " (List.rev_map (fun s -> Printf.sprintf "%c:%d" s.[0] (String.length s)) !got)))
+    (List.rev !got = [ frame 60 'a'; frame 5000 'b'; frame 8192 'e'; frame 60 'f' ] && held () = before);
+  (* the client has posted its requests, and the event is still on its way:
+     what waits goes with the next write, whose writer has nothing to send *)
+  let cl, fc = client () in
+  got := [];
+  write_s fc (frame 60 'x');
+  St.current := dom_cl;
+  ignore (N.listen cl ~header_size:14 (fun f -> got := Cstruct.to_string f :: !got; Lwt.return_unit));
+  let still = held () > before in
+  let none = show (write ~fill:(fun _ -> 0) fc) in
+  let gone = held () = before && get (N.test_rx_sring cl) 8 = 2 in
+  write_s fc (frame 60 'y');
+  drain ();
+  check (Printf.sprintf "waiting: a writer with nothing to send comes behind one that waits (%s)" none)
+    (still && none = "Ok" && gone && !got = [ frame 60 'y'; frame 60 'x' ]);
+  let _, fc = client () in
+  write_s fc (frame 60 'x');
+  let waited = held () > before in
+  N.test_close fc;
+  let left = held () in
+  write_s fc (frame 60 'y');
+  check "waiting: nothing is held for a device that is closed" (waited && left = before && held () = before);
   (* a device closed before the batch runs: its ring is left alone *)
   let cl, fc = batch_pair () in
   let rsp_prod0 = get (N.test_rx_sring cl) 8 in
@@ -420,6 +463,34 @@ let () =
                (if in_place then "in place" else "copied"))
         (pushed_while_waiting && get (N.test_rx_sring cl3) 8 = rsp3 + 1))
     [ true; false ];
+  (* A listen loop that is cancelled while its callback waits ends its drain
+     when the callback does, and not before: a drain that nobody ends would
+     hold back every frame written from then on. *)
+  let cl2, fc2 = client () in
+  let cl3, fc3 = client () in
+  St.current := dom_cl;
+  ignore (N.listen cl3 ~header_size:14 (fun _ -> Lwt.return_unit));
+  let waiter, wake = Lwt.wait () in
+  let calls = ref 0 in
+  let listening = N.listen cl2 ~header_size:14 (fun _ -> incr calls; waiter) in
+  drain ();
+  write_s fc2 (frame 60 'x');
+  drain ();
+  let waits = !calls = 1 && Lwt.is_sleeping listening in
+  Lwt.cancel listening;
+  drain ();
+  let cancelled = Lwt.state listening = Lwt.Fail Lwt.Canceled in
+  let at_once () =
+    let rsp = get (N.test_rx_sring cl3) 8 in
+    write_s fc3 (frame 60 'y');
+    let pushed = get (N.test_rx_sring cl3) 8 = rsp + 1 in
+    drain ();
+    pushed in
+  let meanwhile = at_once () in
+  Lwt.wakeup wake ();
+  drain ();
+  check "a listen loop cancelled while its callback waits: a frame to another vif goes at once, then and once the callback ends"
+    (waits && cancelled && meanwhile && at_once ());
   (* the mtu a peer wrote into its frontend directory *)
   let mtu s = Net_xenstore.mtu_of_string s in
   check "mtu: 576, 1500, 9000 and 65535 are taken"

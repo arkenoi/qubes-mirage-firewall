@@ -83,7 +83,7 @@ module Activations = struct
   type event = int
   let program_start = 0
   let counters : (int, int ref) Hashtbl.t = Hashtbl.create 16
-  let waiters : (int, (int * event Lwt.u) list ref) Hashtbl.t = Hashtbl.create 16
+  let waiters : (int, (int * event Lwt.t * event Lwt.u) list ref) Hashtbl.t = Hashtbl.create 16
   let counter p = match Hashtbl.find_opt counters p with
     | Some r -> r | None -> let r = ref 0 in Hashtbl.replace counters p r; r
   let wl p = match Hashtbl.find_opt waiters p with
@@ -100,8 +100,11 @@ module Activations = struct
     if c > ev then Lwt.return c
     else begin
       let t, u = Lwt.task () in (* can be cancelled, as mirage-xen's *)
-      let l = wl p in l := (ev, u) :: !l; t
+      let l = wl p in l := (ev, t, u) :: !l; t
     end
+  (* how many wait for an event on [p]; a wait that was taken back stays in
+     the list until the next one *)
+  let waiting p = List.length (List.filter (fun (_, t, _) -> Lwt.is_sleeping t) !(wl p))
   (* Deliver the pending event on [p]: wake whoever waits on it. Returns the
      owning domain tag. *)
   let deliver_one p =
@@ -110,8 +113,8 @@ module Activations = struct
     let ws = !l in
     l := [];
     let c = !(counter p) in
-    List.iter (fun (ev, u) ->
-        if c > ev then Lwt.wakeup u c else l := (ev, u) :: !l) ws;
+    List.iter (fun (ev, t, u) ->
+        if c > ev then Lwt.wakeup u c else l := (ev, t, u) :: !l) ws;
     ws <> []
   let wait p = Lwt.map (fun _ -> ()) (after p !(counter p))
   let run () = ()

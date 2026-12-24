@@ -9,6 +9,8 @@ type t = {
   notifications : int;
   grant_copies : int;
   copy_hypercalls : int;
+  waiting : int; (* bytes, now *)
+  waiting_dropped : int;
   minor : int;
   major : int;
   memory_drops : int;
