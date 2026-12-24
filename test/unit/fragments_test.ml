@@ -329,9 +329,14 @@ let limits () =
   (* all together: who has the most loses *)
   let l = List.init 9 (fun _ -> make ()) in
   let small = List.hd l in
-  for id = 1 to 10 do ignore (put small ~now:1 ~id ~at:0 1480) done;
-  let had = Fragment_cache.held small in
-  List.iter (fun c -> for id = 1 to 500 do ignore (put c ~now:2 ~id ~at:0 1480) done) (List.tl l);
+  let fill c ~now ids = List.iter (fun id -> ignore (put c ~now ~id ~at:0 5000)) ids in
+  let half = List.init 5 succ in
+  fill small ~now:1 half;
+  let had = 2 * Fragment_cache.held small in
+  List.iter (fun c -> fill c ~now:2 (List.init 500 succ)) (List.tl l);
+  if Fragment_cache.total () < Fragment_cache.max_total * 9 / 10 then bad "only %d bytes in 9 caches" (Fragment_cache.total ());
+  (* full: now the one with little has more to add, and loses nothing for it *)
+  fill small ~now:1 (List.map (( + ) 5) half);
   let sum = List.fold_left (fun n c -> n + Fragment_cache.held c) 0 l in
   if sum <> Fragment_cache.total () then bad "%d bytes in all, not %d" sum (Fragment_cache.total ());
   if sum > Fragment_cache.max_total then bad "%d bytes kept in 9 caches" sum;
