@@ -72,7 +72,9 @@
             else begin
               Cstruct.LE.set_uint16 slot 0 req.RX.Request.id;
               (match Xen_os.Xen.table.(Int32.to_int req.RX.Request.gref) with
-               | Some page -> Cstruct.blit_from_string data 0 (Io_page.to_cstruct page) (u16 raw 2) (String.length data)
+               | Some page ->
+                 if data <> "" then
+                   Cstruct.blit_from_string data 0 (Io_page.to_cstruct page) (u16 raw 2) (String.length data)
                | None -> failwith "test_rx_write_raw: a request with no page granted");
               u16 raw 4 land Flags.to_int Flags.extra_info <> 0
             end) false slots);

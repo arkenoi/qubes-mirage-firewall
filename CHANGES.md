@@ -155,6 +155,10 @@
   shared page is refused (patches/ocaml-vchan/01; one of 40 asked for 2 GB), a message longer
   than its protocol has ends its vchan, and a vchan's end that is closed is not touched any more
   (patches/ocaml-vchan/02).
+* A piece the netvm says begins past its page is an error like any other: the frame is dropped and
+  its pages go back. The piece was skipped, the frame handed up without it, and its page lost to
+  the uplink for good; after 256 of them nothing more was received. A frame longer than 65,549
+  bytes is dropped before a buffer is allocated for it (up to 8 MB).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

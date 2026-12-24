@@ -1,0 +1,95 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1753,6 +1753,10 @@
+ 
+   let peer_takes_csum_blank nf = nf.t.peer_takes_csum_blank
+ 
++  (* An IPv4 total length is sixteen bits, so this is the most a peer could ever
++     be asked to segment, and it is above any MTU that field can describe. *)
++  let max_aggregated_frame = 65535 + Unified_TX_Ops.ethernet_header_size
++
+   let assemble_packet packet with_page_fn =
+     let open Assemble in
+     let data = Cstruct.create packet.total_size in
+@@ -1973,6 +1977,17 @@
+       Lwt.catch assemble (fun ex ->
+           Unified_RX_Ops.release_extra_slots nf ids >>= fun () -> Lwt.fail ex)
+ 
++  (* What a frame that is not handed up took from the receive ring. *)
++  let discard nf frags extra_ids =
++    (* end_access, there and in rx_poll, waits while the backend still has
++       a page mapped: the drain is left for any wait, not only the
++       callback's *)
++    Copies.around (
++      Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
++      (* the page behind each descriptor's slot, as for a packet that
++         is handed up *)
++      Unified_RX_Ops.release_extra_slots nf extra_ids)
++
+   let rx_poll ?(in_place_ok = false) nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+@@ -1994,14 +2009,13 @@
+       | Error { Assemble.dropped_fragments = frags; dropped_extra_ids; why = _ } ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+-        (* end_access, there and below, waits while the backend still has
+-           a page mapped: the drain is left for any wait, not only the
+-           callback's *)
+-        Copies.around (
+-          Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
+-          (* the page behind each descriptor's slot, as for a packet that
+-             is handed up *)
+-          Unified_RX_Ops.release_extra_slots nf dropped_extra_ids)
++        discard nf frags dropped_extra_ids
++      | Ok packet when packet.Assemble.total_size > max_aggregated_frame ->
++        (* PATCH (qubes-mirage-firewall): longer than any frame there is, and
++           the pieces a backend may claim come to 8 MB: dropped before there
++           is a buffer for it. *)
++        Log.warn (fun f -> f "[%s-RX] Dropping a frame of %d bytes" (direction nf) packet.Assemble.total_size);
++        discard nf packet.Assemble.fragments packet.Assemble.extra_ids
+       | Ok packet ->
+         Copies.around @@ Lwt.catch (fun () ->
+           assemble_or_release nf packet >>= fun data ->
+@@ -2069,10 +2083,6 @@
+   let mac nf = nf.t.mac
+   let mtu nf = nf.t.mtu
+ 
+-  (* An IPv4 total length is sixteen bits, so this is the most a peer could ever
+-     be asked to segment, and it is above any MTU that field can describe. *)
+-  let max_aggregated_frame = 65535 + Unified_TX_Ops.ethernet_header_size
+-
+   (* A frame length, header included, which mtu is not. See netif.mli. *)
+   let max_frame_size nf =
+     if may_aggregate nf.t then max_aggregated_frame
+diff -ruN a/lib/rX.ml b/lib/rX.ml
+--- a/lib/rX.ml
++++ b/lib/rX.ml
+@@ -58,21 +58,18 @@
+   let set_resp_status c s = Cstruct.LE.set_uint16 c 6 s
+   let sizeof_resp = 8
+ 
+-  let within_page name x =
+-    if x < 0 || x > 4096
+-    then Error (Printf.sprintf "%s is corrupt: expected 0 <= %s <= 4096 but got %d" name name x)
+-    else Ok x
+-
+   let read slot =
+-    let ( let* ) = Result.bind in
+     let id = get_resp_id slot in
+     let offset = get_resp_offset slot in
+-    let* offset = within_page "RX.Response.offset" offset in
+     let flags = Flags.of_int (get_resp_flags slot) in
+     (* PATCH (qubes-mirage-firewall): status is an int16_t (io/netif.h):
+-       read as unsigned, NETIF_RSP_ERROR (-1) was a 65535-byte fragment. *)
++       read as unsigned, NETIF_RSP_ERROR (-1) was a 65535-byte fragment.
++       A response that says its piece begins past the page is one too: it is
++       still the answer for a page of ours, and one that nobody reads is a
++       page we never have back. *)
+     let size =
+       match get_resp_status slot with
++      | _ when offset > 4096 -> Error (-1)
+       | status when status >= 0x8000 -> Error (status - 0x10000)
+       | status when status > 0 -> Ok status
+       | status -> Error status in
