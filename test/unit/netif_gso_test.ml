@@ -709,20 +709,24 @@ let () =
   let frame last =
     [ (raw 0 0 (1 lor 4 lor 8) 4096, page); (raw 1 1448 1 0, ""); (raw 0 0 4 4096, page); last ] in
   let whole = frame (raw 0 0 0 100, String.make 100 'x') in
-  let try_bad name bad =
+  (* [n] full pages and one of [last] bytes *)
+  let long n last =
+    ((raw 0 0 (1 lor 4 lor 8) 4096, page) :: (raw 1 1448 1 0, "") :: List.init (n - 1) (fun _ -> (raw 0 0 4 4096, page)))
+    @ [ (raw 0 0 0 last, String.make last 'x') ] in
+  let try_bad ?(whole = whole) ?in_place name bad =
     let cl = front ~dom:dom_cl ~backend:dom_fw () in
     St.current := dom_fw;
     let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
                     ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:true ()) in
     let delivered = ref 0 in
     St.current := dom_cl;
-    ignore (N.listen cl ~header_size:14 (fun _ -> incr delivered; Lwt.return_unit));
+    ignore (N.listen_csum ?in_place cl (fun _ ~csum:_ ~gso_size:_ -> incr delivered; Lwt.return_unit));
     drain ();
     let write f = St.current := dom_fw; let ok = N.test_rx_write_raw fc f in drain (); ok in
     let pages0 = N.test_rx_pages cl in
     let taken = ref 0 in
     for _ = 1 to 300 do if write bad then incr taken done;
-    check (Printf.sprintf "frontend: 300 aggregated frames %s: %d taken, %d of %d pages left, %d handed up" name
+    check (Printf.sprintf "frontend: 300 frames %s: %d taken, %d of %d pages left, %d handed up" name
              !taken (N.test_rx_pages cl) pages0 !delivered)
       (!taken = 300 && N.test_rx_pages cl = pages0 && !delivered = 0);
     let ok = write whole in
@@ -730,4 +734,17 @@ let () =
       (ok && !delivered = 1 && N.test_rx_pages cl = pages0) in
   try_bad "with an error in their last page" (frame (raw 0 0 0 error, ""));
   try_bad "whose last piece runs past its page" (frame (raw 0 4000 0 100, String.make 96 'x'));
+  (* A piece said to begin past its page: its slot has a page of ours behind
+     it like any other, and the frame without it is not the one that was
+     sent. *)
+  try_bad "whose last piece begins past its page" (frame (raw 0 4097 0 100, ""));
+  try_bad "whose first piece begins past its page"
+    ((raw 0 4097 (1 lor 4 lor 8) 100, "") :: List.tl (frame (raw 0 0 0 100, String.make 100 'x')));
+  try_bad "of one piece that begins past its page" [ (raw 0 4097 1 100, "") ];
+  try_bad ~in_place:true "of one piece that begins past its page, read in place" [ (raw 0 4097 1 100, "") ];
+  (* The most a frame can be is an IPv4 packet of 65,535 bytes and the
+     Ethernet header; the pieces of a longer one are not put together. *)
+  try_bad ~whole:(long 16 13) "of 65,550 bytes" (long 16 14);
+  try_bad "of 256 pieces of 32,767 bytes each"
+    (List.init 256 (fun i -> (raw 0 0 (if i < 255 then 4 else 0) 32767, "")));
   exit (if !failures = 0 then 0 else 1)
