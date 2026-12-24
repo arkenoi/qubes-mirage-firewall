@@ -84,15 +84,29 @@ let async_src = Logs.Src.create "async" ~doc:"Exceptions of detached threads"
 
 (** What becomes of an exception that ends a detached thread ([Lwt.async]).
     Lwt's own hook prints it and exits, which cuts off every client for what
-    one thread met. This one logs it, at most once a minute, and that thread
-    alone ends: whoever detaches a thread that traffic depends on has to see
-    to its end himself. Out of memory still goes to [previous]. *)
+    one thread met. This one logs it, and that thread alone ends: whoever
+    detaches a thread that traffic depends on has to see to its end himself.
+    The same text is logged at most once a minute, so that what one client
+    causes over and over does not hide the rest; when there are eight texts in a
+    minute, further ones share a line. Out of memory still goes to [previous]. *)
 let async_exception ~previous =
-  let said = limited () in
+  let said = Hashtbl.create 8 and others = limited () in
   function
   | Out_of_memory -> previous Out_of_memory
   | ex ->
-      limited_log said ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+      let now = Mirage_mtime.elapsed_ns () and text = Printexc.to_string ex in
+      if Hashtbl.length said >= 8 then
+        Hashtbl.filter_map_inplace (fun _ t -> if now >= t.next then None else Some t) said;
+      let line =
+        match Hashtbl.find_opt said text with
+        | Some line -> line
+        | None when Hashtbl.length said >= 8 -> others
+        | None ->
+            let line = limited () in
+            Hashtbl.add said text line;
+            line
+      in
+      limited_log line ~now (fun suppressed ->
           Logs.err ~src:async_src (fun f ->
               f "a thread ended with %s (%d more since the last such line)"
-                (Printexc.to_string ex) suppressed))
+                text suppressed))

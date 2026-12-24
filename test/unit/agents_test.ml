@@ -43,8 +43,8 @@ let () =
                 fmt)) }
 
 (* An exception of a detached thread: 1000 of them within one minute are one
-   line, the next minute's first tells of the others, and out of memory still
-   goes to Lwt's own hook. *)
+   line, which hides no other exception's, and out of memory still goes to
+   Lwt's own hook. Texts that are new each time do not fill the log either. *)
 let hook () =
   let ended = ref 0 in
   let saved = !Lwt.async_exception_hook in
@@ -54,11 +54,20 @@ let hook () =
   for _ = 1 to 1000 do detach Not_found done;
   settle ();
   let lines = List.length !errors and ended_then = !ended in
+  detach (Failure "another");
+  settle ();
+  let another = match !errors with s :: _ -> s | [] -> "" in
+  for i = 1 to 1000 do detach (Failure (string_of_int i)) done;
+  settle ();
+  let many = List.length !errors in
   detach Out_of_memory;
   settle ();
   Lwt.async_exception_hook := saved;
   check "a detached thread's exception" (lines = 1 && ended_then = 0 && !ended = 1)
-    "1000 of Not_found: %d lines, the firewall ended %d times; out of memory: %d times" lines ended_then !ended
+    "1000 of Not_found: %d lines, the firewall ended %d times; out of memory: %d times" lines ended_then !ended;
+  check "another exception within that minute" (another = "a thread ended with Failure(\"another\") (0 more since the last such line)")
+    "%S" another;
+  check "1000 different exceptions" (many > 2 && many <= 12) "%d lines in all" many
 
 let port n = match Vchan.Port.of_string n with Ok p -> p | Error (`Msg m) -> failwith m
 let le32 n = let b = Bytes.create 4 in Bytes.set_int32_le b 0 (Int32.of_int n); Bytes.to_string b
