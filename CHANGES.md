@@ -33,6 +33,10 @@
 * NAT: new rules for a client end its connections in both directions; what came from outside
   still reached it, for as long as something came. A client's connections are also removed
   when its last vif has gone; the next client with its address could get their answers.
+* The firewall's own DNS queries (for rules with a dsthost): the port of a query is never one
+  on which the same resolver answers a client, and only what comes from the resolver, from
+  port 53, is taken for the answer. Everything sent to that port was, so a client's UDP
+  connection that had the same port got nothing while the query was out.
 * NAT: a frame with a TTL of 0, of a connection that has its entry, is dropped. It was taken
   for a new connection's first: the rules were asked, and the connection was given another
   port, drawn until it was one in use for the same server, the answers to which then went to

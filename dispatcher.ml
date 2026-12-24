@@ -1055,9 +1055,10 @@ let rec uplink_listen get_ts dns_responses router =
                         Log.debug (fun f ->
                             f "received ipv4 packet from %a on uplink"
                               Ipaddr.V4.pp header.Ipv4_packet.src);
+                        let src = header.Ipv4_packet.src in
                         match packet with
-                        | `UDP (header, packet)
-                          when My_nat.dns_port router.nat header.dst_port ->
+                        | `UDP (({ src_port; dst_port; _ } as header), packet)
+                          when My_nat.dns_answer router.nat ~src ~src_port ~dst_port ->
                             Log.debug (fun f ->
                                 f
                                   "found a DNS packet whose dst_port (%d) was \

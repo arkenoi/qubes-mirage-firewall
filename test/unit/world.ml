@@ -68,6 +68,7 @@ type world = {
   mutable read : Nv.skb list; (* what the netvm got, newest first *)
   mutable answering : bool;
   mutable unanswered : string array; (* slots it has read and not answered *)
+  dns : (Udp_packet.t * string) Lwt_mvar.t; (* the answers to the firewall's own queries *)
 }
 
 let grants () = let s = St.per_dom.(dom_fw) in s.St.grant_access - s.St.end_access
@@ -226,11 +227,12 @@ let make_world ~gso ~blank ~b_gso ?(b_blank = false) ~client_gso () =
   Nat_table.seed_hash 0x2545f491;
   let nat = My_nat.create ~max_entries:5000 in
   let router = Dispatcher.create ~client_gso ~config ~clients ~nat ~uplink:None in
-  Lwt.async (fun () -> Dispatcher.uplink_listen Mtime_clock.elapsed_ns (Lwt_mvar.create_empty ()) router);
+  let dns = Lwt_mvar.create_empty () in
+  Lwt.async (fun () -> Dispatcher.uplink_listen Mtime_clock.elapsed_ns dns router);
   let nv = netvm_arrives ~gso ~blank ~dom:dom_nv config router in
   let a = client_arrives router ~dom:dom_a ~ip:a_ip ~mac:mac_a ~gso:true [ "action=drop proto=tcp dstports=25-25"; "action=accept" ] in
   let b = client_arrives router ~dom:dom_b ~ip:b_ip ~mac:mac_b ~gso:b_gso ~blank:b_blank [ "action=accept" ] in
-  let w = { config; router; nv; a; b; read = []; answering = true; unanswered = [||] } in
+  let w = { config; router; nv; a; b; read = []; answering = true; unanswered = [||]; dns } in
   look_at_events w;
   turn w;
   w
