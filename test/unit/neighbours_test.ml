@@ -713,14 +713,18 @@ let () =
             verdict "%s" what
           end) cases) [ false; true ];
   (* An uplink has a timer, ARP's of 1.5 s, which ends at its next turn once
-     the uplink is taken down. A client that has left has one as well, after
-     which its keys are looked for once more: they are gone by then. *)
+     the uplink is taken down, and goes on for ever otherwise. A client that has
+     left has one as well, after which its keys are looked for once more: they
+     are gone by then. That one can be a pause of 2 s or more, on a slow machine. *)
   Xen_os.Xs.reset ();
-  Unix.sleepf 1.6;
-  set_dom dom_fw;
-  Lwt_engine.iter false;
-  Domains.run_until_idle ();
-  let n = Lwt_engine.timer_count () in
+  let rec go_on turns =
+    Unix.sleepf 0.1;
+    set_dom dom_fw;
+    Lwt_engine.iter false;
+    Domains.run_until_idle ();
+    let n = Lwt_engine.timer_count () in
+    if turns > 1 && n > 0 then go_on (turns - 1) else n in
+  let n = go_on 200 in
   if n > 0 then bad "%d of them go on" n;
   verdict "no uplink that is gone leaves a timer behind";
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
