@@ -39,27 +39,43 @@ let directory ~handle dir =
 
 let db_root client_ip = "/qubes-firewall/" ^ Ipaddr.V4.to_string client_ip
 
+(* dom0 numbers the rules of a qube and leaves out what does not count here: a
+   rule for an IPv6 address, one that has expired. So the numbers have gaps, and
+   all that are there are read, in their order. What cannot be understood ends
+   in deny-all. The same as Qubes' own agent does (qubesagent/firewall.py). *)
 let read_rules rules client_ip =
-  let root = db_root client_ip in
-  let rec get_rule n l : (Pf_qubes.Parse_qubes.rule list, string) result =
-    let pattern = root ^ "/" ^ Printf.sprintf "%04d" n in
-    Log.debug (fun f -> f "reading %s" pattern);
-    match Qubes.DB.KeyMap.find_opt pattern rules with
-    | None ->
-        Log.debug (fun f -> f "rule %d does not exist; won't look for more" n);
-        Ok (List.rev l)
-    | Some rule -> (
-        Log.debug (fun f -> f "rule %d: %s" n rule);
-        match Pf_qubes.Parse_qubes.parse_qubes ~number:n rule with
-        | Error e ->
-            Log.warn (fun f -> f "Error parsing rule %d: %s" n e);
-            Error e
-        | Ok rule ->
-            Log.debug (fun f ->
-                f "parsed rule: %a" Pf_qubes.Parse_qubes.pp_rule rule);
-            get_rule (n + 1) (rule :: l))
+  let root = db_root client_ip ^ "/" in
+  let is_digit c = c >= '0' && c <= '9' in
+  let parse number rule =
+    let n = int_of_string number in
+    Log.debug (fun f -> f "rule %d: %s" n rule);
+    match Pf_qubes.Parse_qubes.parse_qubes ~number:n rule with
+    | Error e ->
+        Log.warn (fun f -> f "Error parsing rule %d: %s" n e);
+        Error e
+    | Ok { proto = Some `icmp; specialtarget = Some `dns; _ } ->
+        (* dom0 lets it be written, nftables would refuse it *)
+        Error (Fmt.str "rule %d: no DNS server is asked by ICMP" n)
+    | Ok { dst = `hosts (Ipaddr.V6 _); _ } ->
+        Error (Fmt.str "rule %d: an IPv6 address for a qube's IPv4 packets" n)
+    | Ok rule ->
+        Log.debug (fun f ->
+            f "parsed rule: %a" Pf_qubes.Parse_qubes.pp_rule rule);
+        Ok rule
   in
-  match get_rule 0 [] with
+  let read key rule l =
+    match l with
+    | Error _ -> l
+    | Ok _ when not (String.starts_with ~prefix:root key) -> l
+    | Ok parsed -> (
+        let n = String.length root in
+        match String.sub key n (String.length key - n) with
+        | "policy" -> l (* what no rule matches: dom0 knows no other than drop *)
+        | number when String.length number = 4 && String.for_all is_digit number ->
+            Result.map (fun rule -> rule :: parsed) (parse number rule)
+        | other -> Error (Fmt.str "%S is not the number of a rule" other))
+  in
+  match Result.map List.rev (Qubes.DB.KeyMap.fold read rules (Ok [])) with
   | Ok l -> l
   | Error e ->
       Log.warn (fun f ->

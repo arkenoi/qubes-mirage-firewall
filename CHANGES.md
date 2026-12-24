@@ -258,6 +258,11 @@
 * Rules: a `drop` rule with a `dsthost=` whose name cannot be resolved was skipped, so what it was
   to stop could pass by a later rule. It drops what reaches it now, as long as the name does not
   resolve. An `accept` rule with such a name is skipped, as before.
+* Rules: they were read up to the first number that is missing. dom0 leaves out the numbers of
+  rules for IPv6 addresses and of those that have expired, and what the rules after such a gap
+  accept was dropped. All of them are read now, in their order. A key that is no rule, a rule for
+  an IPv6 address and `specialtarget=dns` with `proto=icmp` block all traffic of the qube, as in
+  Qubes' own firewall.
 
 ### 0.9.5 (2025-10-29)
 

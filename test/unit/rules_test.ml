@@ -133,6 +133,8 @@ let () =
       "TCP to a server", tcp first 53, accept;
       "UDP to another server", udp other 53, accept;
       "UDP to anywhere", udp other 4500, accept ];
+  table "specialtarget=dns, ICMP: the rules are refused"
+    (numbered [ "action=accept"; "action=accept proto=icmp specialtarget=dns" ]) none;
 
   (* addresses *)
   table "dst4" (numbered [ "action=accept dst4=198.51.100.0/25" ])
@@ -145,6 +147,10 @@ let () =
       "UDP to it", udp "198.51.100.9" 80, drop;
       "its neighbour", tcp "198.51.100.8" 80, drop ];
   table "dst4, everything" (numbered [ "action=accept dst4=0.0.0.0/0" ]) any;
+  (* dom0 leaves these out of the rules for an IPv4 address *)
+  table "dst6: the rules are refused"
+    (numbered [ "action=accept"; "action=accept dst6=2001:db8::/32" ]) none;
+  table "dst6, all of them" (numbered [ "action=accept dst6=::/0" ]) none;
 
   (* ports *)
   table "dstports" (numbered [ "action=accept proto=tcp dstports=1000-2000" ])
@@ -202,12 +208,33 @@ let () =
   table "dsthost, an address: the rules are refused"
     (numbered [ "action=accept"; "action=drop dsthost=203.0.113.7" ]) none;
 
+  (* which keys are read *)
+  table "a gap in the numbers"
+    [ policy; "/0000", "action=accept proto=icmp"; "/0002", "action=drop proto=tcp dstports=25-25";
+      "/0010", "action=accept proto=tcp" ]
+    [ "what the rule before it accepts", ping, accept;
+      "what the last rule accepts", web, accept;
+      "what the rule between drops", tcp "203.0.113.7" 25, drop;
+      "what none accepts", udp "203.0.113.7" 25, drop ];
+  table "the first number is missing"
+    [ policy; "/0001", "action=drop proto=icmp"; "/0002", "action=accept" ]
+    [ "TCP", web, accept; "a ping", ping, drop ];
+  table "a rule nobody understands: the rules are refused"
+    (numbered [ "action=accept"; "action=accept colour=blue" ]) none;
+  table "one after a gap"
+    [ "/0000", "action=accept"; "/0005", "action=reject" ] none;
+  table "an unknown key: the rules are refused"
+    [ policy; "/0000", "action=accept"; "/00001", "action=accept" ] none;
+  table "the rules of another qube"
+    [ policy; "0/0000", "action=accept"; "/0001", "action=accept proto=icmp"; "", "" ]
+    [ "TCP", web, drop; "a ping", ping, accept ];
+
   (* a packet a rule drops: the reason is not formatted unless it is logged *)
-  (match decide (rules_of [ "/0000", "action=drop proto=tcp dstports=25-25" ])
+  (match decide (rules_of [ "/0003", "action=drop proto=tcp dstports=25-25" ])
            (tcp "185.220.101.1" 25) with
    | `Drop reason ->
      check "rules: the drop reason is not formatted when nothing logs it" (not (Lazy.is_val reason));
      check "rules: it says which rule"
-       (String.starts_with ~prefix:"rule number 0 " (Lazy.force reason))
+       (String.starts_with ~prefix:"rule number 3 " (Lazy.force reason))
    | _ -> check "rules: the rule drops the packet" false);
   exit (if !failures = 0 then 0 else 1)
