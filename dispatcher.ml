@@ -579,6 +579,26 @@ let icmp_error_from_client ~gso_size t packet =
           Some Lwt.return_unit)
   | _ -> None
 
+(* What the client's rules say about its packet. A rule with a dsthost waits
+   for our resolver, which can take seconds, and the packet is dropped if things
+   have changed by then. If the client has got other rules or has left, its
+   connections have been removed, and one opened now would go on without the
+   new rules being asked. If a client with the address it sends to has come or
+   gone, it needs an entry in the NAT table where it needed none, or the other
+   way round. The sender's next packet is judged afresh. *)
+let rules_of_client resolver dns_servers t packet =
+  let (`Client (client : client_link)) = packet.Packet.src in
+  let { Ipv4_packet.src; dst; _ } = packet.ipv4_header in
+  let lookup = Client_eth.lookup t.clients in
+  let rules = client#get_rules and sender = lookup src and receiver = lookup dst in
+  Rules.from_client resolver dns_servers packet >|= fun action ->
+  if
+    client#get_rules == rules
+    && Option.equal ( == ) (lookup src) sender
+    && Option.equal ( == ) (lookup dst) receiver
+  then action
+  else `Drop (lazy "the rules or the clients changed while it waited for DNS")
+
 let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
   match Memory_pressure.check_packet () with
   | `Memory_critical -> Lwt.return_unit
@@ -603,7 +623,7 @@ let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
               | None -> Lwt.return_unit
               | Some firewall_packet ->
                   apply_rules ~gso_size t
-                    (Rules.from_client resolver dns_servers)
+                    (rules_of_client resolver dns_servers t)
                     ~dst firewall_packet)
           | `NetVM -> ipv4_from_netvm ~gso_size t packet
           | `External _ ->
