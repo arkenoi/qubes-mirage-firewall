@@ -287,6 +287,32 @@ let chaos seeds =
            (match List.rev !bad with [] -> "" | (seed, how) :: _ -> Printf.sprintf " (first not with seed %d%s)" seed how))
     (!bad = [])
 
+(* The netvm goes away once, after each number of the firewall's requests to
+   xenstore from its start until it has been connected for a while. *)
+let after_each_request () =
+  Xs.answer := Lwt.pause;
+  List.iter (fun (how, gone, id) ->
+      let was = ref [] and bad = ref [] in
+      for k = 0 to 60 do
+        let step () = St.current := dom_fw; Lwt.wakeup_paused () in
+        fresh_xen ();
+        let n = arrives ~id:0 () in
+        let router = firewall_starts () in
+        for _ = 1 to k do step (); netback n done;
+        if connected router then was := k :: !was;
+        gone n;
+        for _ = 1 to 200 do step () done;
+        pass 30.;
+        ignore (arrives ~id ());
+        if not (connects_within 200. router) then bad := k :: !bad;
+        over router
+      done;
+      let numbers l = String.concat " " (List.rev_map string_of_int l) in
+      check (Printf.sprintf "the netvm %s after 0 to 60 requests, connected by then in %d cases, and is back with the device %d: connected each time%s"
+               how (List.length !was) id (if !bad = [] then "" else ", but not after " ^ numbers !bad))
+        (!bad = [] && !was <> [] && List.length !was < 61))
+    [ ("dies", dies, 0); ("dies", dies, 1); ("loses our device", detached, 0); ("loses our device", detached, 1) ]
+
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception in a thread of its own: " ^ Printexc.to_string ex) false);
   Nat_table.seed_hash 0x2545f491;
@@ -295,5 +321,6 @@ let () =
   scenarios "xenstored answers at once";
   Xs.answer := Lwt.pause;
   scenarios "xenstored takes its time";
+  after_each_request ();
   chaos (match Sys.argv with [| _; n |] -> int_of_string n | _ -> 200);
   exit (if !failures = 0 then 0 else 1)

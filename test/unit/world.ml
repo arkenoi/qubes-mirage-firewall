@@ -93,8 +93,8 @@ let netvm_arrives ~gso ~blank ~dom config (router : Dispatcher.t) =
   xs_write_key "domid" (string_of_int dom_fw);
   set_dom dom_fw;
   let connecting =
-    Lwt.bind (Dispatcher.wait_fresh_vif ()) (fun (devid, _) ->
-        Dispatcher.connect ~client_gso:router.client_gso ~devid config) in
+    Lwt.bind (Dispatcher.wait_fresh_vif ()) (fun (devid, backend) ->
+        Dispatcher.connect ~client_gso:router.client_gso ~devid ~backend config) in
   writes back [ ("state", "1") ];
   writes "device/vif/0" [ ("backend-id", string_of_int dom); ("mac", Macaddr.to_string mac_fu); ("backend", back) ];
   writes back
