@@ -101,13 +101,21 @@
 * A frame from the netvm for a client that has left is dropped. It went back to the netvm, sent
   from the uplink's listen loop as well: it could stop that loop in the same way, or for up to
   9 s if the netvm was a new one whose address was not known yet.
-* What a client has sent is answered before the firewall waits with one of its frames, one for
-  another client that takes nothing at the time, say, and not only after that (patch 27).
+* What a client has sent is answered before the firewall waits with one of its frames, because
+  the netvm has no room for it at the time, say, and not only after that (patch 27).
 * A client's ARP request does not hold up the firewall. The reply needs one of that client's
   receive requests, and until it was out the firewall took nothing more from the client. One
   that is a unikernel may post such a request only once the firewall has taken what it sends:
   then neither went on, and with the next frame from the netvm for that client nobody else got
   anything either. Now only the reply waits, one for each client.
+* The firewall does not wait for a client to take its frames (patch 30). What a client has
+  posted no receive requests for waits in a queue of its own, up to 1 MB of it and 4 MB for
+  all clients together; what goes beyond that is dropped. Linux's netback has such a queue
+  too, of 512 KB. The uplink's listen loop had waited instead: a client that took nothing, a
+  paused qube say, stopped everybody's downloads as soon as the netvm had some 250 frames for
+  it, or 16 of 64 KB, and a slow one held them all to its own pace. Two clients on MirageOS'
+  own stack with TCP both ways between them stopped each other for good, and then everybody
+  else.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed, as before, but a client whose
@@ -126,7 +134,7 @@
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
-  room in it (patch 22). Nothing woke that writer any more, and a writer is a listen loop:
+  room in it (patch 22). Nothing woke that writer any more, and a writer was a listen loop:
   with the uplink's, no frame from the netvm reached any client, with another client's none of
   that client's got through, until a new vif was given the old one's event channel port.
 * An aggregated (GSO) frame goes to a client flagged data_validated, whatever its sender said
@@ -167,8 +175,9 @@
 * test/unit/neighbours_test.ml: the same neighbours stop answering or taking frames, and go
   away or are replaced while the firewall waits for them. After that every frame has to pass
   at once, both ways, with nothing sent after it to push it on, and no page may still be
-  shared with a netvm that has left, nor may a timer of its uplink go on. In this test and the
-  ones before and after it, what is on a ring when the firewall sends an event also has to end
+  shared with a netvm that has left, nor may a timer of its uplink go on. And one client that
+  takes nothing, or takes its frames late, may not hold up another. In this test and the ones
+  before and after it, what is on a ring when the firewall sends an event also has to end
   where a frame does, and the netvm sends one only where the ring asks for it, as Linux's
   netback does.
 * test/unit/windows_test.ml: a client that receives as Windows' network driver does (xenvif's
@@ -180,6 +189,10 @@
   copy of a page; with --client-gso another client's aggregated frames; and UDP datagrams and
   pings of up to 20,000 bytes, both ways: every byte has to come through the driver. Once its
   neighbours have left, the firewall may have nothing granted to them any more.
+* test/unit/waiting_test.ml: the frames that wait for one client: how much is kept, to the
+  byte, how many requests a frame takes, the order, the flags and the segment size of a frame
+  that waited, what is counted and logged, and what is left after the client broke its ring,
+  a frame could not be sent or the device was closed.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
@@ -194,8 +207,8 @@
   firewall had allocated several times the size of its heap.
 * Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
   and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
-  sent, grant copies, minor and major collections, NAT entries and packets dropped for want of
-  memory.
+  sent, grant copies, minor and major collections, NAT entries, what waits for slow clients and
+  the frames dropped for them, and packets dropped for want of memory.
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.

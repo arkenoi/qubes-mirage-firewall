@@ -153,6 +153,9 @@ let answer t l =
       t.answered <- t.answered + 1) l;
   push_responses t t.ring t.answered
 
+(* how many receive requests the frontend has posted that no frame has used *)
+let posted t = Int32.to_int (Cstruct.LE.get_uint32 t.rx 0) - t.rx_sent
+
 (* A frame to the frontend, into the pages it posted next, as xen-netback
    writes one (xenvif_rx_skb): 4 KB a slot, its checksum's flags on the first
    (NETRXF_data_validated, or 2 with it for a blank one), and after that slot

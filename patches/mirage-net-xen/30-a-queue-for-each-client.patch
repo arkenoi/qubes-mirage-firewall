@@ -1,0 +1,451 @@
+diff --git a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -42,6 +42,69 @@
+   mutable gso_refused: int ; (* frames the backend answered with an error *)
+ }
+ 
++(* PATCH (qubes-mirage-firewall): the frames for a client (a backend's peer)
++   that has not posted the receive requests for them yet, oldest first. Were
++   they to wait in the listen loop that brought them, everything else that
++   loop serves would wait too: the uplink's brings the frames for all
++   clients, and one that stands still would stop the others. So they wait
++   here, in memory of their own, until the client posts requests again
++   (Make.send_waiting). What finds no room is dropped. *)
++module Waiting = struct
++  type frame = {
++    data : Cstruct.t;
++    pages : Io_page.t option; (* what [data] is the beginning of, if room for more than a page was asked for *)
++    csum : int;
++    gso_size : int;
++    cost : int;
++  }
++
++  type t = {
++    frames : frame Queue.t; (* bound: most *)
++    mutable held : int; (* the memory of [frames], by [cost] *)
++    mutable sending : bool; (* whether a task sends them *)
++    mutable dropped : int;
++  }
++
++  (* For one client: what one drain of the uplink's receive ring can bring it.
++     The ring holds 15 aggregated frames of 64 KB: 964 KB by [cost]. Cut up
++     for a client that takes none, they are 675 segments, of which 419 wait if
++     it has posted requests for 256: 724 KB. Linux's netback keeps 512 KB
++     (XENVIF_RX_QUEUE_BYTES) and stops the queue that feeds it. *)
++  let most = 1024 * 1024
++
++  (* For all clients together. A client may hold no more than it leaves for
++     the others: when three stand still, the next one can have 512 KB, and
++     each further one half as much as the one before. *)
++  let most_in_all = 4 * 1024 * 1024
++  let in_all = ref 0 (* bound: most_in_all *)
++  let dropped_in_all = ref 0
++
++  let create () = { frames = Queue.create (); held = 0; sending = false; dropped = 0 }
++
++  (* The memory of a frame of [size] bytes: its buffer, whole pages if it
++     is longer than one, and what describes it, about 30 words. *)
++  let cost size =
++    (if size > Io_page.page_size then Io_page.round_to_page_size size else size) + 256
++
++  let room w size = w.held + cost size <= min most (most_in_all - !in_all)
++
++  let add w f =
++    Queue.add f w.frames;
++    w.held <- w.held + f.cost;
++    in_all := !in_all + f.cost
++
++  let take w =
++    let f = Queue.take w.frames in
++    w.held <- w.held - f.cost;
++    in_all := !in_all - f.cost;
++    f
++
++  let clear w =
++    Queue.clear w.frames;
++    in_all := !in_all - w.held;
++    w.held <- 0
++end
++
+ type ending =
+   | Front of {
+       tx_pool: Shared_page_pool.t ;
+@@ -65,6 +128,8 @@
+          cleared: the marshallers expect zeroed memory. Only touched under
+          tx_mutex. *)
+       tx_scratch: Io_page.t ;
++      (* PATCH (qubes-mirage-firewall) *)
++      waiting: Waiting.t ;
+       (* PATCH (qubes-mirage-firewall): the frames dropped for what their
+          slots said, when the client may send GSO frames. *)
+       mutable refused: int ;
+@@ -133,14 +198,14 @@
+ 
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
+-(* PATCH (qubes-mirage-firewall): and wake the writer that waits for the
+-   peer's receive requests (backend_get_n_grefs), if there is one. Nothing
+-   else would: no event comes on the port any more. It may be another device's
+-   listen loop, which would read nothing until the port's number was given to
+-   somebody else. *)
++(* PATCH (qubes-mirage-firewall): and give up what waits for the peer's
++   receive requests, and wake the task that waits for them
++   (backend_wait_requests). Nothing else would: no event comes on the port any
++   more, until its number is given to somebody else. *)
+ let close t =
+   if not t.closed then begin
+     t.closed <- true;
++    (match t.ending with Back { waiting ; _ } -> Waiting.clear waiting | Front _ -> ());
+     Lwt.wakeup_later (snd t.gone) ()
+   end
+ 
+@@ -237,6 +302,8 @@
+   let notifications = ref 0
+   let grant_copies = ref 0
+   let copy_hypercalls = ref 0
++  let waiting = Waiting.in_all
++  let waiting_dropped = Waiting.dropped_in_all
+ end
+ 
+ (* PATCH (qubes-mirage-firewall): what a peer can make happen any number of
+@@ -269,9 +336,10 @@
+      whatever was waiting in the batch (flushed before write_locked
+      returns, since its source page is reused for the next frame);
+    - the frames written without Lwt (backend_write_now) while a listen
+-     loop drains its ring (a frame from the uplink for a client is one),
+-     until the drain ends or is about to wait: each holds a source page of
+-     its own until then;
++     loop drains its ring (a frame from the uplink for a client is one) or
++     while what waited for a client goes out (Make.send_what_goes), until
++     that drain ends or is about to wait: each holds a source page of its
++     own until then;
+    - the fragments a backend's listen loop reads from its transmit ring,
+      a chunk at a time, before any of them is handed up.
+ 
+@@ -325,7 +393,8 @@
+   let used = ref 0
+ 
+   (* How many listen loops are draining their rings right now, on this
+-     stack; deferring is only done above 0. *)
++     stack, or sending what waited for a client (send_what_goes); deferring
++     is only done above 0. *)
+   let depth = ref 0
+ 
+   let room () = capacity - Xen_os.Xen.Import.Batch.length batch
+@@ -455,24 +524,14 @@
+   let bring = Ring.Rpc.Back.init ~sring in
+   Lwt.return (bring, mapping)
+ 
+-(* Collect [n] receive requests the peer has posted, waiting on the event
+-   channel for more if it has not posted enough yet. *)
+-let backend_get_n_grefs t rx_ring rx_grants n =
+-  (* Bind the head before recursing. OCaml evaluates the arguments of a
+-     constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
+-     queue from the far end first and hands the requests back reversed. The peer
+-     pairs a response with a request by ring position alone. *)
+-  let rec take seq = function
+-    | 0 -> []
+-    | n ->
+-        let head = Lwt_dllist.take_l seq in
+-        head :: take seq (n - 1)
+-  in
+-
++(* Until the peer has posted [needed ()] receive requests that nothing has
++   used; they are in [rx_grants] then. The number is asked for at each look:
++   a writer may have sent the frame that needed them meanwhile. *)
++let backend_wait_requests t rx_ring rx_grants needed =
+   let rec loop after =
+     check_open t;
+     let n' = Lwt_dllist.length rx_grants in
+-    if n' >= n then Lwt.return (take rx_grants n)
++    if n' >= needed () then Lwt.return_unit
+     else begin
+       Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
+         let req = RX.Request.read slot in
+@@ -482,7 +541,7 @@
+       then loop after
+       else begin
+         (* Until the next event, or until the device is closed. bound: one
+-           writer, which holds tx_mutex; pick takes both waits back. *)
++           waiter, the client's send_waiting; pick takes both waits back. *)
+         let next = ref after in
+         Lwt.pick [ fst t.gone; (Xen_os.Activations.after t.evtchn after >|= fun event -> next := event) ]
+         >>= fun () -> loop !next
+@@ -491,6 +550,23 @@
+   in
+   loop Xen_os.Activations.program_start
+ 
++(* Collect [n] receive requests the peer has posted. Whoever writes a frame
++   has made sure that they are there (Make.has_requests); if they were not,
++   this would wait for them on the event channel. *)
++let backend_get_n_grefs t rx_ring rx_grants n =
++  (* Bind the head before recursing. OCaml evaluates the arguments of a
++     constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
++     queue from the far end first and hands the requests back reversed. The peer
++     pairs a response with a request by ring position alone. *)
++  let rec take seq = function
++    | 0 -> []
++    | n ->
++        let head = Lwt_dllist.take_l seq in
++        head :: take seq (n - 1)
++  in
++
++  backend_wait_requests t rx_ring rx_grants (fun () -> n) >|= fun () -> take rx_grants n
++
+ module Unified_TX_Ops = struct
+   (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
+   let ethernet_header_size = 14
+@@ -1016,9 +1092,9 @@
+           notify nf.t.evtchn;
+         Lwt.return_unit
+     | Back { rx_grants ; rx_ring ; _ } ->
+-      (* backend_get_n_grefs drains the same way before it waits, so this only
+-         moves the work to the wake-up. The list is bounded by the ring.
+-         Taken without re-arming req_event: only backend_get_n_grefs, about
++      (* backend_wait_requests drains the same way before it waits, so this
++         only moves the work to the wake-up. The list is bounded by the ring.
++         Taken without re-arming req_event: only backend_wait_requests, about
+          to wait for more, asks the frontend to tell us about its refills.
+          Arming it here made every refill wake us up for nothing. *)
+       Ring.Rpc.Back.take_requests rx_ring (fun slot ->
+@@ -1100,7 +1176,7 @@
+     Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
+-                        tx_scratch = Io_page.get 1 ; refused = 0 } in
++                        tx_scratch = Io_page.get 1 ; waiting = Waiting.create () ; refused = 0 } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+       mac; mtu;
+@@ -1331,9 +1407,9 @@
+      Lwt: it fits in one page, needs no GSO descriptor, nobody else is
+      writing, and the client has posted a receive request for it (taken
+      from the ring if need be). Taken without arming req_event, as
+-     post_receive does: no writer waits for requests now (one that does
+-     holds tx_mutex), and when there are none, write_locked's
+-     backend_get_n_grefs arms the event and looks again before it waits. *)
++     post_receive does: only send_waiting's task waits for requests. If it
++     still does while no frame waits any more, the event for the requests it
++     asked for is on its way, and then it looks again. *)
+   let backend_can_write_now nf ~size =
+     match nf.t.ending with
+     | Front _ -> false
+@@ -1347,7 +1423,7 @@
+                     ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants))
+               with
+               | () -> not (Lwt_dllist.is_empty rx_grants)
+-              | exception Ring.Ring_overflow _ -> false (* write_locked meets it again, and write closes the device *)))
++              | exception Ring.Ring_overflow _ -> false (* has_requests meets it again, and write_csum closes the device *)))
+ 
+   let ok_unit = Lwt.return (Ok ())
+ 
+@@ -1417,17 +1493,146 @@
+       nf.t.on_broken ()
+     end
+ 
++  (* PATCH (qubes-mirage-firewall): from here to [keep]: a frame for a client
++     that has not posted the receive requests for it waits in [Waiting], and
++     its writer does not. *)
++
++  (* How many requests a backend's frame of [size] bytes takes at most: one
++     for each page, as in fragment_data, and one for a GSO descriptor. *)
++  let requests_for nf size =
++    max 1 (Io_page.round_to_page_size size / Io_page.page_size)
++    + (if may_aggregate nf.t && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size then 1 else 0)
++
++  (* Whether the client has posted [n] requests that no frame has used; taken
++     from the ring if need be, without arming req_event (as in
++     backend_can_write_now). Raises Ring.Ring_overflow. *)
++  let has_requests rx_ring rx_grants n =
++    let enough () =
++      match Lwt_dllist.fold_l (fun _ k -> if k = 1 then raise_notrace Exit else k - 1) rx_grants n with
++      | _ -> false
++      | exception Exit -> true
++    in
++    enough () || begin
++      Ring.Rpc.Back.take_requests rx_ring (fun slot ->
++          ignore (Lwt_dllist.add_r (RX.Request.read slot) rx_grants));
++      enough ()
++    end
++
++  (* A frame that waited, now that its requests are there: nothing in here
++     waits. *)
++  let send_kept nf { Waiting.data ; pages ; csum ; gso_size ; cost = _ } =
++    let size = Cstruct.length data in
++    let fillf cs = Cstruct.blit data 0 cs 0 size; size in
++    match pages with
++    | None when backend_can_write_now nf ~size ->
++      backend_write_now nf ~csum ~size fillf >|= fun (_ : (unit, error) result) -> ()
++    | None -> write_locked nf ~csum ~gso_size ~size fillf >|= fun _released -> ()
++    | Some src_page ->
++      let csum_flags = Csum.to_flags ~back:true csum in
++      Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
++          Unified_TX_Ops.fragment_data nf.t ~src_page ~csum_flags ~gso_size data)
++      >|= fun _fragments ->
++      Unified_TX_Ops.notify_if_needed nf.t;
++      Stats.tx nf.t.stats (Int64.of_int size);
++      count_tx nf.t size
++
++  (* How many requests the oldest of the frames that wait takes, 0 if there
++     is none. *)
++  let needed nf (waiting : Waiting.t) =
++    match Queue.peek_opt waiting.frames with
++    | None -> 0
++    | Some f -> requests_for nf (Cstruct.length f.data)
++
++  (* The frames that wait, the oldest first, as far as the client has posted
++     the requests for them. Nothing in here waits, so they are not mixed with
++     anybody else's. *)
++  let send_what_goes nf (waiting : Waiting.t) rx_ring rx_grants =
++    let rec go () =
++      if Queue.is_empty waiting.frames || not (has_requests rx_ring rx_grants (needed nf waiting))
++      then Lwt.return_unit
++      else send_kept nf (Waiting.take waiting) >>= go
++    in
++    Copies.enter ();
++    Lwt.finalize go (fun () -> Copies.leave (); Lwt.return_unit)
++
++  (* Sends a client's frames as it posts requests again, until none is left.
++     It holds nothing while it waits: neither tx_mutex nor a page of Copies,
++     nor does it count as a drain, whose copies would wait with it. *)
++  let send_waiting nf (waiting : Waiting.t) rx_ring rx_grants =
++    let rec next () =
++      send_what_goes nf waiting rx_ring rx_grants >>= fun () ->
++      if Queue.is_empty waiting.frames then begin
++        waiting.sending <- false; (* the next frame that waits starts another one *)
++        Lwt.return_unit
++      end else
++        backend_wait_requests nf.t rx_ring rx_grants (fun () -> needed nf waiting) >>= next
++    in
++    Lwt.catch next (fun ex ->
++        (match ex with
++         | Netback_shutdown -> ()
++         | Ring.Ring_overflow msg -> ring_broken nf msg
++         | ex ->
++           Log.err (fun f -> f "[Backend-TX] dom:%d/vif:%d: the frames that waited are lost: %s"
++                       nf.t.peer_domid nf.t.vif_id (Printexc.to_string ex)));
++        Waiting.clear waiting;
++        waiting.sending <- false;
++        Lwt.return_unit)
++
++  (* Puts a frame behind those that wait, or drops it if there is no room. *)
++  let keep nf (waiting : Waiting.t) rx_ring rx_grants ~csum ~gso_size ~size fillf =
++    if not (Waiting.room waiting size) then begin
++      waiting.dropped <- waiting.dropped + 1;
++      incr Waiting.dropped_in_all;
++      if power_of_ten waiting.dropped then
++        Log.info (fun f -> f "[Backend-TX] dom:%d/vif:%d does not take its frames fast enough: %d dropped"
++                     nf.t.peer_domid nf.t.vif_id waiting.dropped);
++      ok_unit
++    end else begin
++      let data, pages =
++        if size <= Io_page.page_size then (Cstruct.create size, None)
++        else
++          let pages = Io_page.get (Io_page.round_to_page_size size / Io_page.page_size) in
++          (Cstruct.sub (Io_page.to_cstruct pages) 0 size, Some pages)
++      in
++      match fillf data with
++      | exception ex -> Lwt.fail ex
++      | len when len > size -> Lwt.fail (Failure "length exceeds total size")
++      | len when len <= 0 -> ok_unit (* nothing to send, and no request claimed for it *)
++      | len ->
++        Waiting.add waiting { data = Cstruct.sub data 0 len; pages; csum; gso_size; cost = Waiting.cost size };
++        if not waiting.sending then begin
++          waiting.sending <- true;
++          (* bound: one for each client, while something waits for it *)
++          Lwt.async (fun () -> send_waiting nf waiting rx_ring rx_grants)
++        end;
++        ok_unit
++    end
++
+   (* PATCH (qubes-mirage-firewall): see netif.mli. *)
+   let rec write_csum nf ~csum ~gso_size ~size fillf =
+     if csum = Csum.blank && not nf.t.peer_takes_csum_blank then
+       invalid_arg "Netif.write_csum: this peer does not take blank checksums";
+     match nf.t.ending with
+-    | Back _ when backend_can_write_now nf ~size -> backend_write_now nf ~csum ~size fillf
+-    | Back _ ->
+-      (* The backend has already answered its peer by the time write_locked
+-         returns, so there is nothing to wait for. *)
++    | Back _ when nf.t.closed -> Lwt.return (Error `Disconnected)
++    | Back { waiting ; _ } when Queue.is_empty waiting.Waiting.frames && backend_can_write_now nf ~size ->
++      backend_write_now nf ~csum ~size fillf
++    | Back { waiting ; rx_ring ; rx_grants ; _ } ->
+       Lwt.catch
+-        (fun () -> write_locked nf ~csum ~gso_size ~size fillf >|= fun _released -> Ok ())
++        (fun () ->
++          (* What waits goes first, and at once if the client has posted
++             requests: its task hears of them only when this drain has ended,
++             and a whole ring of frames may be in it, far more than there is
++             room for. *)
++          (if Queue.is_empty waiting.frames then Lwt.return_unit
++           else send_what_goes nf waiting rx_ring rx_grants) >>= fun () ->
++          if not (Queue.is_empty waiting.frames
++                  && has_requests rx_ring rx_grants (requests_for nf size))
++          then keep nf waiting rx_ring rx_grants ~csum ~gso_size ~size fillf
++          else if backend_can_write_now nf ~size then backend_write_now nf ~csum ~size fillf
++          else
++            (* The backend has already answered its peer by the time
++               write_locked returns, so there is nothing to wait for. *)
++            write_locked nf ~csum ~gso_size ~size fillf >|= fun _released -> Ok ())
+         (function
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
+           | Ring.Ring_overflow msg -> ring_broken nf msg; Lwt.return (Error `Disconnected)
+@@ -1640,9 +1845,9 @@
+                       (Printexc.to_string ex));
+                     Lwt.return_unit)) ready
+         in
+-        (* The answers go out at the end of the drain, but before a wait:
+-           the callback may wait for what the frontend posts only once it
+-           has them, as it waits itself, for room to send. *)
++        (* The answers go out at the end of the drain, but before a wait,
++           which may be long: until the frontend has them, it can send no
++           more than its ring holds. *)
+         if Lwt.is_sleeping p then
+           (try Unified_RX_Ops.notify_if_needed nf with Netback_shutdown -> ());
+         p >>= fun () -> go rest
+diff --git a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -19,6 +19,14 @@
+   val copy_hypercalls : int ref
+   (** PATCH (qubes-mirage-firewall): the GNTTABOP_copy hypercalls that made
+       the [grant_copies], several copies each. *)
++
++  val waiting : int ref
++  (** PATCH (qubes-mirage-firewall): the bytes of memory that hold frames
++      for clients now, until these post receive requests for them (see
++      {!Make.write_csum}); not a total. *)
++
++  val waiting_dropped : int ref
++  (** The frames for which there was no room among them. *)
+ end
+ 
+ (** PATCH (qubes-mirage-firewall): what the sender of a frame says about
+@@ -89,8 +97,8 @@
+       field.
+ 
+       The callback may wait, and the peer's later frames wait with it. What
+-      the peer sent before is answered first, for a frontend that posts what
+-      the callback waits for only once it has those answers.
++      the peer sent before is answered first: a frontend can send no more
++      than its ring holds until it has the answers.
+ 
+       With [~in_place:true] (default false), a frontend hands a frame that
+       came in one page to the callback in that page, not in a copy: the
+@@ -106,7 +114,13 @@
+       A frame that gets a descriptor is flagged {!Csum.validated} also with
+       {!Csum.none}, as a peer that cuts it needs the flag to make the
+       segments' checksums. [Csum.blank] needs {!peer_takes_csum_blank}:
+-      raises Invalid_argument otherwise. *)
++      raises Invalid_argument otherwise.
++
++      A backend does not wait for its client: a frame for which the client
++      has posted no receive requests yet is kept and sent when it has, up to
++      1 MB for one client and 4 MB for all. Beyond that frames are dropped:
++      the function that would have filled one is not called, and the result
++      is [Ok ()], as for a frame lost on a cable. *)
+ 
+   (** {2 Aggregated (GSO) frames}
+ 

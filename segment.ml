@@ -169,8 +169,9 @@ let iter_s (`IPv4 (ip, transport) as packet : Nat_packet.t) ~mss f =
    cleared (only the first segment would keep it). A segment is made where its
    payload lies, by putting its headers in front of it, over the end of the
    one before, with which [write] must be done when its promise resolves.
-   Other flows get their turn at the latest when the peer's ring, of 256
-   slots, is full and [write] waits for room. *)
+   Other flows get their turn between two segments for the netvm, when its
+   ring, of 256 slots, is full and [write] waits for room. What is for a
+   client is cut in one go, as nothing waits for a client. *)
 let in_place ip ~len ~mss write =
   let headers = headers ip in
   let header = Cstruct.to_string ip ~off:0 ~len:headers in

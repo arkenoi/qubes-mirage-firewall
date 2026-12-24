@@ -16,7 +16,7 @@ let csum_blank = 1 and data_validated = 2 and more_data = 4 and extra_info = 8
 
 type t = {
   dom : int;
-  level : int; (* at most this many receive requests posted *)
+  mutable level : int; (* at most this many receive requests posted *)
   tx : (unit, unit) Ring.Rpc.Front.t;
   rx : (unit, unit) Ring.Rpc.Front.t;
   tx_gref : int;
