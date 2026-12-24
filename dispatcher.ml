@@ -690,6 +690,11 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
       f "Client %d:%d (IP: %s) ready" domid device_id
         (Ipaddr.V4.to_string client_ip));
 
+  (* What the client has left from before: its last vif may not be removed yet,
+     or this one was closed and opened again, and nobody has followed its rules
+     in between. The updater below removes nothing if there are none now. *)
+  My_nat.remove_connections router.nat client_ip;
+
   (* update the rules whenever QubesDB notices a change for this IP *)
   let qubesdb_updater =
     Lwt.catch
@@ -931,7 +936,7 @@ let wait_clients get_ts dns_client dns_servers qubesDB router =
       (* Its connections go too, or the next client with its address gets their
          answers. Not if another vif with that address is there: an HVM has
          two, and a qube's next one can come before its last is gone. That
-         one's connections stay, and new rules remove what it finds. *)
+         one's connections stay; those it found, conf_vif has removed. *)
       if not (Dao.VifMap.exists (fun _ ip' -> Ipaddr.V4.compare ip ip' = 0) new_set)
       then My_nat.remove_connections router.nat ip)
   in
