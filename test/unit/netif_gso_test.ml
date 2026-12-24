@@ -90,14 +90,14 @@ let served ?accept_gso () =
   let back = Printf.sprintf "backend/vif/%d/%d" dom_cl !next_vif in
   let own = Printf.sprintf "/local/domain/%d/device/vif/%d" dom_cl !next_vif in
   let (tx, rx), port = N.test_rings dev in
-  List.iter (fun (dir, k, v) -> now (Xen_os.Xs.write () (dir ^ "/" ^ k) v))
+  List.iter (fun (dir, k, v) -> now (Xen_os.Xs.write None (dir ^ "/" ^ k) v))
     [ (back, "frontend", own); (back, "frontend-id", string_of_int dom_cl); (back, "online", "1");
       (own, "backend", back); (own, "backend-id", string_of_int dom_fw);
       (own, "mac", "00:16:3e:5e:6c:14"); (own, "tx-ring-ref", Int32.to_string tx);
       (own, "rx-ring-ref", Int32.to_string rx); (own, "event-channel", port); (own, "state", "3") ];
   St.current := dom_fw;
   let fc = now (N.make_backend ?accept_gso ~domid:dom_cl ~device_id:!next_vif ()) in
-  (connected dev fc, now (Xen_os.Xs.read () (back ^ "/feature-gso-tcpv4")))
+  (connected dev fc, now (Xen_os.Xs.read None (back ^ "/feature-gso-tcpv4")))
 
 (* One granted page a slot of a frame, its bytes telling the page and the
    place. *)

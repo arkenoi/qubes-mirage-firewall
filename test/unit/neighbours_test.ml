@@ -504,7 +504,7 @@ let broken w =
   set_dom dom_fw;
   Lwt_engine.iter false;
   Domains.run_until_idle ();
-  now (Xen_os.Xs.rm () (Printf.sprintf "/local/domain/%d/device/vif/0" w.b.p.dom));
+  now (Xen_os.Xs.rm None (Printf.sprintf "/local/domain/%d/device/vif/0" w.b.p.dom));
   Domains.run_until_idle ();
   "a client breaks the ring protocol while frames wait for it"
 

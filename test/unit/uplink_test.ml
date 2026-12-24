@@ -39,8 +39,8 @@ let theirs f =
   Xs.answer := (fun () -> Lwt.return_unit);
   f ();
   Xs.answer := answer
-let writes dir l = theirs (fun () -> List.iter (fun (k, v) -> Linux_netfront.now (Xs.write () (dir ^ "/" ^ k) v)) l)
-let removes path = theirs (fun () -> Linux_netfront.now (Xs.rm () path))
+let writes dir l = theirs (fun () -> List.iter (fun (k, v) -> Linux_netfront.now (Xs.write None (dir ^ "/" ^ k) v)) l)
+let removes path = theirs (fun () -> Linux_netfront.now (Xs.rm None path))
 
 (* Its netback answers a frontend that is Connected. *)
 let netback n =
@@ -131,7 +131,7 @@ let show (w, g, o, s) = Printf.sprintf "%d watches, %d granted pages, %d event c
 let fresh_xen () =
   Xs.reset ();
   current := None;
-  theirs (fun () -> Linux_netfront.now (Xs.write () "domid" (string_of_int dom_fw)))
+  theirs (fun () -> Linux_netfront.now (Xs.write None "domid" (string_of_int dom_fw)))
 
 (* the test is over: nothing of it for the next one, once its timers have run out *)
 let over (router : Dispatcher.t) =

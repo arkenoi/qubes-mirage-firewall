@@ -13,8 +13,8 @@ let pass = Sim_time.pass ~idle
 
 (* the tests' own requests to xenstored: waited for *)
 let now p = while Lwt.is_sleeping p do idle () done; Linux_netfront.now p
-let xs_read path = now (Xs.read () path)
-let xs_write dir = List.iter (fun (k, v) -> now (Xs.write () (dir ^ "/" ^ k) v))
+let xs_read path = now (Xs.read None path)
+let xs_write dir = List.iter (fun (k, v) -> now (Xs.write None (dir ^ "/" ^ k) v))
 
 let time () = Int64.to_float !Sim_time.now /. 1e9
 
@@ -68,9 +68,9 @@ let attached dom =
 
 let gone dom cleanup_tasks =
   St.current := dom_fw;
-  now (Xs.rm () (own dom));
+  now (Xs.rm None (own dom));
   idle ();
-  now (Xs.rm () (client_back dom));
+  now (Xs.rm None (client_back dom));
   Cleanup.cleanup cleanup_tasks;
   idle ()
 

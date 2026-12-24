@@ -77,9 +77,9 @@ let grants () = let s = St.per_dom.(dom_fw) in s.St.grant_access - s.St.end_acce
    pages to receive in and the two rings *)
 let idle_uplink = 258
 
-let xs_write_key k v = Linux_netfront.now (Xen_os.Xs.write () k v)
+let xs_write_key k v = Linux_netfront.now (Xen_os.Xs.write None k v)
 let xs_write dir l = List.iter (fun (k, v) -> xs_write_key (dir ^ "/" ^ k) v) l
-let xs_read path = Linux_netfront.now (Xen_os.Xs.read () path)
+let xs_read path = Linux_netfront.now (Xen_os.Xs.read None path)
 
 let client_back dom = Printf.sprintf "backend/vif/%d/0" dom
 

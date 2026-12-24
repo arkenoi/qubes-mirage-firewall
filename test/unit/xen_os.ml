@@ -306,22 +306,31 @@ end
    [wait] looks again after every write, whatever was written. *)
 module Xs = struct
   type client = unit
-  type handle = unit
+  (* What a transaction reads is as it was at its start, and what it writes
+     takes effect at its end, all at once. If the store has changed meanwhile
+     it is run again from the start, as xenstored and its client do. *)
+  type transaction = { copy : (string, string) Hashtbl.t; mutable wrote : (string * string) list }
+  type handle = transaction option  (* None: outside one *)
   let store : (string, string) Hashtbl.t = Hashtbl.create 16
   let changed : unit Lwt_condition.t ref = ref (Lwt_condition.create ())
+  (* how many changes there were: one that comes while a wait looks is not
+     lost, as xenstored keeps a watch's event until it is taken *)
+  let changes = ref 0
+  let something_changed () = incr changes; Lwt_condition.broadcast !changed ()
   (* the waits that go on: each has a watch of its own in xenstored *)
   let waits = ref 0
   (* what an answer from xenstored waits for *)
   let answer = ref (fun () -> Lwt.return_unit)
   (* the paths we may not read: a dead domain's, on Xen *)
   let denied = ref (fun (_ : string) -> false)
+  (* a test can have any write refused, as at the end of our quota *)
+  let refuse_write = ref (fun () -> false)
   (* told of each write *)
   let on_write = ref (fun (_ : string) (_ : string) -> ())
   (* empty again, and nobody waits for a change of the one there was *)
   let reset () = Hashtbl.reset store; changed := Lwt_condition.create (); waits := 0
   let make () = Lwt.return_unit
-  let immediate () f = f ()
-  let transaction = immediate
+  let immediate () f = f None
   (* a request that is out is answered, whoever lost interest *)
   let answered f =
     match !answer () with
@@ -331,25 +340,49 @@ module Xs = struct
      under one are *)
   let on_read = ref (fun (_ : string) -> ())
   let on_directory = ref (fun (_ : string) -> ())
-  let read () path =
+  let seen_by = function None -> store | Some t -> t.copy
+  let read (h : handle) path =
     answered @@ fun () ->
     !on_read path;
     if !denied path then Lwt.fail (Xs_protocol.Error "EACCES") else
-    match Hashtbl.find_opt store path with
+    match Hashtbl.find_opt (seen_by h) path with
     | Some v -> Lwt.return v
     | None -> Lwt.fail (Xs_protocol.Enoent path)
-  let write () path v =
-    answered @@ fun () ->
+  let writes path v =
     Hashtbl.replace store path v;
     !on_write path v;
-    Lwt_condition.broadcast !changed ();
-    Lwt.return_unit
+    something_changed ()
+  let write (h : handle) path v =
+    answered @@ fun () ->
+    if !refuse_write () then Lwt.fail (Xs_protocol.Error "EQUOTA") else begin
+      (match h with
+       | None -> writes path v
+       | Some t -> Hashtbl.replace t.copy path v; t.wrote <- (path, v) :: t.wrote);
+      Lwt.return_unit
+    end
+  (* the transactions whose function raised: the client ends one only after a
+     function that has returned, so on Xen they stay open, and a domain may
+     have ten *)
+  let left_open = ref 0
+  let transaction () f =
+    let open Lwt.Infix in
+    let rec again () =
+      answered (fun () -> Lwt.return ({ copy = Hashtbl.copy store; wrote = [] }, !changes)) >>= fun (t, seen) ->
+      Lwt.catch (fun () -> f (Some t)) (fun ex -> incr left_open; Lwt.fail ex) >>= fun x ->
+      answered (fun () ->
+          if !changes = seen then begin
+            List.iter (fun (path, v) -> writes path v) (List.rev t.wrote);
+            Lwt.return_true
+          end else Lwt.return_false) >>= function
+      | true -> Lwt.return x
+      | false -> again () in
+    again ()
   (* with what is under it *)
-  let rm () path =
+  let rm (_ : handle) path =
     let under = path ^ "/" in
     Hashtbl.filter_map_inplace (fun k v ->
         if k = path || String.starts_with ~prefix:under k then None else Some v) store;
-    Lwt_condition.broadcast !changed ();
+    something_changed ();
     Lwt.return_unit
   (* as Xs_client_lwt's: whoever cancels it is told at once, and the watch
      goes once the function that is running has ended *)
@@ -359,10 +392,12 @@ module Xs = struct
     let off = ref false in
     Lwt.on_cancel result (fun () -> off := true; Lwt.async (fun () -> Lwt.pause () >|= Lwt_condition.broadcast !changed));
     let rec loop () =
-      Lwt.catch (fun () -> f () >|= Option.some)
+      let seen = !changes in
+      Lwt.catch (fun () -> f None >|= Option.some)
         (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
       | Some x -> Lwt.return x
       | None when !off -> Lwt.fail Lwt.Canceled
+      | None when !changes <> seen -> loop ()
       | None ->
         Lwt_condition.wait !changed >>= fun () ->
         if !off then Lwt.fail Lwt.Canceled else loop () in
@@ -373,7 +408,7 @@ module Xs = struct
           (fun ex -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup_exn wakener ex; Lwt.return_unit));
     result
   (* the names of the nodes under [path] *)
-  let directory () path =
+  let directory (h : handle) path =
     !on_directory path;
     let under = path ^ "/" in
     let name key _ l =
@@ -381,18 +416,18 @@ module Xs = struct
         let n = String.length under in
         List.hd (String.split_on_char '/' (String.sub key n (String.length key - n))) :: l
       else l in
-    match List.sort_uniq compare (Hashtbl.fold name store []) with
+    match List.sort_uniq compare (Hashtbl.fold name (seen_by h) []) with
     | [] -> Lwt.fail (Xs_protocol.Enoent path)
     | l -> Lwt.return l
   let no () = Lwt.fail_with "not simulated"
   let suspend () = no ()
   let resume () = no ()
-  let mkdir () _ = no ()
-  let setperms () _ _ = no ()
-  let debug () _ = no ()
-  let getdomainpath () _ = no ()
-  let watch () _ _ = no ()
-  let unwatch () _ _ = no ()
-  let introduce () _ _ _ = no ()
-  let set_target () _ _ = no ()
+  let mkdir (_ : handle) _ = no ()
+  let setperms (_ : handle) _ _ = no ()
+  let debug (_ : handle) _ = no ()
+  let getdomainpath (_ : handle) _ = no ()
+  let watch (_ : handle) _ _ = no ()
+  let unwatch (_ : handle) _ _ = no ()
+  let introduce (_ : handle) _ _ _ = no ()
+  let set_target (_ : handle) _ _ = no ()
 end

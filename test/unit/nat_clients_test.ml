@@ -428,7 +428,7 @@ let gone () =
         w.b in
       let leaves c =
         client_leaves w c;
-        start (fun () -> Xen_os.Xs.rm () (client_back c.p.dom));
+        start (fun () -> Xen_os.Xs.rm None (client_back c.p.dom));
         turn w in
       let flows c = List.map (fun p -> (p, opens w c p 40000)) protocols in
       let a's = flows w.a in
