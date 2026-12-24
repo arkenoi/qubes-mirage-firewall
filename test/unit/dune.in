@@ -43,9 +43,12 @@
    shared-memory-ring shared-memory-ring-lwt xenstore xenstore.client
    mirage-mtime mirage-sleep))
 
+; what malloc has given out, for the tests of memory
+(copy_files stubs/malloc_live.c)
+
 ; the firewall's own modules
-(copy_files# ../{cleanup,client_eth,dispatcher,fast_path,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
-(copy_files# ../{cleanup,client_eth,memory_pressure,my_nat,nat_table,netstat,packet}.mli)
+(copy_files# ../{cleanup,client_eth,dispatcher,fast_path,fragment_cache,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
+(copy_files# ../{cleanup,client_eth,fragment_cache,memory_pressure,my_nat,nat_table,netstat,packet}.mli)
 (copy_files# stubs/qubes.ml)
 
 (rule
@@ -62,7 +65,7 @@
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
  (flags (:standard -w -a))
- (modules qubes dao cleanup client_eth dispatcher fast_path fw_utils memory_pressure my_nat nat_table netstat packet rules segment)
+ (modules qubes dao cleanup client_eth dispatcher fast_path fragment_cache fw_utils memory_pressure my_nat nat_table netstat packet rules segment)
  (libraries netif_sim mirage-nat lru pf-qubes tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.icmpv4
    tcpip.checksum arp.mirage ethernet lwt logs fmt ipaddr macaddr cstruct duration domain-name
    mirage-mtime mirage-sleep xenstore))
@@ -78,11 +81,14 @@
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test)
  (ocamlopt_flags (:standard -O3))
+ (foreign_stubs
+  (language c)
+  (names malloc_live))
  (libraries firewall_sim netif_sim test_peers pf-qubes mtime.clock.os logs.fmt ohex))
 
 ; the programs in which the test makes the time pass
@@ -188,6 +194,7 @@
    (run ./segment_test.exe)
    (run ./rules_test.exe)
    (run ./memory_test.exe)
+   (run ./fragments_test.exe)
    (run ./pipeline.exe -test)
    (run ./pipeline.exe -test -gso)
    (run ./pipeline.exe -test -gso -clnogso)

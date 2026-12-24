@@ -20,7 +20,7 @@ module Stats = struct
                   grant_access = 0; end_access = 0 }
   let reset t = t.gnt_copy <- 0; t.gnt_copy_calls <- 0; t.gnt_copy_bytes <- 0; t.notify <- 0;
     t.wakeups <- 0; t.grant_access <- 0; t.end_access <- 0
-  let ndom = 8
+  let ndom = 12
   let per_dom = Array.init ndom (fun _ -> make ())
   (* which simulated domain is running (set by the test) *)
   let current = ref 0
@@ -294,7 +294,9 @@ end
 
 module Memory = struct
   type stat = { heap_words : int; live_words : int; stack_words : int; free_words : int }
-  let quick_stat () = { heap_words = 4_000_000; live_words = 1_000_000; stack_words = 0; free_words = 3_000_000 }
+  let is ~free = { heap_words = 4_000_000; live_words = 4_000_000 - free; stack_words = 0; free_words = free }
+  let now = ref (is ~free:3_000_000) (* a test can make memory short *)
+  let quick_stat () = !now
   let stat = quick_stat
   let trim () = ()
 end
