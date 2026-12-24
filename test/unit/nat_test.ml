@@ -1,10 +1,9 @@
-(* Nat_table against mirage-nat's Mirage_nat_lru: the same random
-   operations on both, small tables so that eviction at capacity happens
-   all the time, remove_connections included; every answer must agree.
+(* Nat_table against a plain model of it, a list of connections by age: the
+   same random operations on both, small tables so that they are full most of
+   the time; every answer must agree and the table be sound after each.
    And mirage-nat's Nat_packet.into_cstruct, as patched in duniverse/: the
    fragments of a packet longer than the buffer are that packet. *)
 
-module R = Mirage_nat_lru
 module T = Nat_table
 
 let failures = ref 0
@@ -29,12 +28,6 @@ let packet ~proto ~src ~dst ~sport ~dport =
   | `Icmp ->
     `IPv4 ({ ipv4 with proto = 1 }, `ICMP ({ Icmpv4_packet.code = 0; ty = Icmpv4_wire.Echo_request;
                                              subheader = Icmpv4_packet.Id_and_seq (sport, 1) }, Cstruct.empty))
-
-let same_result a b =
-  match a, b with
-  | Ok x, Ok y -> Nat_packet.equal x y
-  | Error `Untranslated, Error `Untranslated | Error `TTL_exceeded, Error `TTL_exceeded -> true
-  | _ -> false
 
 (* The IP packets that [packet] leaves in on a link of [mtu] bytes, after an
    Ethernet header each *)
@@ -88,75 +81,131 @@ let fragments () =
                (match List.rev !wrong with [] -> "" | l -> Printf.sprintf ": %d are not, first %s" (List.length l) (List.hd l)))
         (!wrong = [])) kinds
 
+(* A connection as the model has it: [c]'s from port [sport] to [dst], where
+   it goes to [to_] and [dport'] instead, from the firewall's port [port]. A
+   ping's ports are its id. *)
+type flow = { proto : [ `Tcp | `Udp | `Icmp ]; c : Ipaddr.V4.t; dst : Ipaddr.V4.t; sport : int; dport : int;
+              to_ : Ipaddr.V4.t; dport' : int; port : int }
+
+let same a b = Ipaddr.V4.compare a b = 0
+
+(* the four packets of a flow: the client's, that one translated, the answer
+   to it, that one translated *)
+let out f = packet ~proto:f.proto ~src:f.c ~dst:f.dst ~sport:f.sport ~dport:f.dport
+let out' f = packet ~proto:f.proto ~src:fw ~dst:f.to_ ~sport:f.port ~dport:f.dport'
+let back f = packet ~proto:f.proto ~src:f.to_ ~dst:fw ~sport:(if f.proto = `Icmp then f.port else f.dport') ~dport:f.port
+let back' f = packet ~proto:f.proto ~src:f.dst ~dst:f.c ~sport:(if f.proto = `Icmp then f.sport else f.dport) ~dport:f.sport
+
+(* [a] and a hop less *)
+let translated a = function
+  | Ok (`IPv4 (h, t)) -> Nat_packet.equal a (`IPv4 ({ h with Ipv4_packet.ttl = h.Ipv4_packet.ttl + 1 }, t))
+  | Error _ -> false
+
+let same_out f g =
+  f.proto = g.proto && same f.c g.c && same f.dst g.dst && f.sport = g.sport && (f.proto = `Icmp || f.dport = g.dport)
+let same_back f g =
+  f.proto = g.proto && same f.to_ g.to_ && f.port = g.port && (f.proto = `Icmp || f.dport' = g.dport')
+
+let against_a_model ~tcp ~udp ~icmp steps =
+  let t = T.empty ~tcp_size:tcp ~udp_size:udp ~icmp_size:icmp in
+  let uplink = T.of_side Uplink t in
+  let limit = function `Tcp -> max 1 (tcp / 2) | `Udp -> max 1 (udp / 2) | `Icmp -> max 1 (icmp / 2) in
+  let flows = ref [] (* the oldest first *) in
+  let wrong = ref 0 and first = ref "" in
+  let step = ref 0 in
+  let check what ok =
+    if not ok then begin
+      if !wrong = 0 then first := Printf.sprintf ", first in step %d: %s" !step what;
+      incr wrong
+    end in
+  let hits = ref 0 and evicted = ref 0 and others = ref 0 and removed = ref 0 and refused = ref 0 in
+  let of_ proto = List.filter (fun f -> f.proto = proto) !flows in
+  let young f = flows := List.filter (fun g -> g != f) !flows @ [ f ] in
+  let has f = not (T.is_port_free t f.proto ~src:f.to_ ~dst:fw ~src_port:(if f.proto = `Icmp then f.port else f.dport') ~dst_port:f.port) in
+  let translate ?(known = true) side p p' f =
+    (* the fast path's lookup finds what translate does *)
+    (match p with
+     | `IPv4 (h, `TCP (th, _)) ->
+       let l = T.lookup_tcp side (h.Ipv4_packet.src, h.Ipv4_packet.dst, (th.Tcp.Tcp_packet.src_port, th.Tcp.Tcp_packet.dst_port)) in
+       check "lookup_tcp" (match l, p' with
+           | None, _ -> not known
+           | Some (s, d, (sp, dp)), `IPv4 (h, `TCP (th, _)) ->
+             known && same s h.Ipv4_packet.src && same d h.dst && sp = th.Tcp.Tcp_packet.src_port && dp = th.dst_port
+           | _ -> false)
+     | _ -> ());
+    match T.translate side p with
+    | Error `Untranslated -> check "a flow it has is unknown" (not known)
+    | r -> check "translation" (known && translated p' r); incr hits; young f in
+  while !step < steps && !wrong < 100 do
+    incr step;
+    let proto = match Random.int 10 with 0 | 1 -> `Icmp | 2 | 3 | 4 -> `Udp | _ -> `Tcp in
+    (* now this client opens most, now that one *)
+    let c = if Random.int 3 = 0 then clients.(Random.int 4) else clients.(!step / 500 mod 4) in
+    (match Random.int 200 with
+     | n when n < 80 ->
+       let f = { proto; c; dst = servers.(Random.int 3); sport = 1024 + Random.int 8; dport = 443 + Random.int 2;
+                 to_ = fw; dport' = 0; port = 0 } in
+       let f = if proto <> `Icmp && Random.int 4 = 0 then { f with to_ = servers.(3); dport' = 53 }
+         else { f with to_ = f.dst; dport' = f.dport } in
+       let draws = Array.init (1 + Random.int 3) (fun _ -> 5000 + Random.int 6) in
+       let k = ref 0 in
+       let gen () = incr k; if !k > Array.length draws then None else Some draws.(!k - 1) in
+       let before = of_ proto in
+       let mode = if f.proto <> `Icmp && f.dport' = 53 then `Redirect (f.to_, 53) else `NAT in
+       let free port = not (List.exists (fun g -> same_out f g || same_back { f with port } g) before) in
+       (match T.add t (out f) fw gen mode, List.find_opt free (Array.to_list draws) with
+        | Error `Overlap, None -> incr refused
+        | Ok (), Some port ->
+          if List.length before >= limit proto then begin
+            let count c = List.length (List.filter (fun g -> same g.c c) before) in
+            let most = List.fold_left (fun m g -> max m (count g.c)) 0 before in
+            (* the oldest of a client that has the most: of this one if it is one of them *)
+            let oldest = List.filter (fun g -> count g.c = most && g == List.find (fun g' -> same g'.c g.c) before) before in
+            let oldest = match List.filter (fun g -> same g.c c) oldest with [] -> oldest | own -> own in
+            match List.filter (fun g -> not (has g)) before with
+            | [ g ] ->
+              check "another is evicted" (List.memq g oldest);
+              incr evicted; if not (same g.c c) then incr others;
+              flows := List.filter (fun g' -> g' != g) !flows
+            | l -> check (Printf.sprintf "%d are evicted" (List.length l)) false
+          end;
+          flows := !flows @ [ { f with port } ]
+        | Ok (), None -> check "a flow is added twice, or a port given to two" false
+        | Error _, _ -> check "a flow is not added" false)
+     | n when n < 195 && !flows <> [] ->
+       let f = List.nth !flows (Random.int (List.length !flows)) in
+       (match Random.int 8 with
+        | 0 | 1 | 2 -> translate t (out f) (out' f) f
+        | 3 | 4 | 5 -> translate uplink (back f) (back' f) f
+        | 6 -> translate ~known:false uplink (out f) (out' f) f
+        | _ -> translate ~known:false t (back f) (back' f) f)
+     | n when n < 199 ->
+       let ports = T.remove_connections t c in
+       let own, rest = List.partition (fun f -> same f.c c) !flows in
+       let of_ proto = List.sort compare (List.filter_map (fun f -> if f.proto = proto then Some f.port else None) own) in
+       let sorted = List.sort compare in
+       check "ports of a client's connections"
+         (sorted ports.Mirage_nat.tcp = of_ `Tcp && sorted ports.udp = of_ `Udp && sorted ports.icmp = of_ `Icmp);
+       removed := !removed + List.length own;
+       flows := rest
+     | _ when Random.int 10 = 0 -> T.reset t; flows := []
+     | _ -> ());
+    check "the table is unsound" (T.check t);
+    let n proto = 2 * List.length (of_ proto) in
+    check "sizes" (T.sizes t = (n `Tcp, n `Udp, n `Icmp));
+    check "a connection is lost" (List.for_all has !flows)
+  done;
+  check "too little happened" (!hits > steps / 10 && !evicted > steps / 20 && !others > steps / 1000 && !removed > steps / 200 && !refused > steps / 100);
+  Printf.printf "  %d hits, %d evicted, %d of them another client's, %d removed, %d refused\n" !hits !evicted !others !removed !refused;
+  if !wrong > 0 then Printf.printf "  %d wrong%s\n" !wrong !first;
+  !wrong = 0
+
 let () =
   fragments ();
   Random.init 7;
   T.seed_hash 0x2545f491;
-  let r = R.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6
-  and t = T.empty ~tcp_size:24 ~udp_size:8 ~icmp_size:6 in
-  let disagree = ref 0 and translated = ref 0 and evicted_seen = ref false and removed = ref 0 in
-  let known = ref [] in
-  for step = 1 to 200_000 do
-    let proto = match Random.int 10 with 0 -> `Icmp | 1 | 2 -> `Udp | _ -> `Tcp in
-    let c = clients.(Random.int 4) and s = servers.(Random.int 16) in
-    let sport = 1024 + Random.int 64 and dport = 443 + Random.int 3 in
-    match Random.int 100 with
-    | n when n < 30 ->
-      (* add: both tables get the same port sequence *)
-      let ports = Array.init 8 (fun _ -> 1024 + Random.int 2000) in
-      let gen () = let k = ref 0 in fun () -> let p = ports.(!k mod 8) in incr k; Some p in
-      let p = packet ~proto ~src:c ~dst:s ~sport ~dport in
-      let a = R.add r p fw (gen ()) `NAT and b = T.add t p fw (gen ()) `NAT in
-      if a <> b then incr disagree;
-      if a = Ok () then known := (proto, c, s, sport, dport) :: !known
-    | n when n < 90 ->
-      (* translate, outbound or the reply to a known flow *)
-      let p =
-        match !known with
-        | (proto, c, s, sp, dp) :: _ when Random.bool () ->
-          (match R.translate r (packet ~proto ~src:c ~dst:s ~sport:sp ~dport:dp) with
-           | Ok (`IPv4 (h, `TCP (th, _))) ->
-             packet ~proto ~src:s ~dst:h.Ipv4_packet.src ~sport:th.Tcp.Tcp_packet.dst_port
-               ~dport:th.Tcp.Tcp_packet.src_port
-           | _ -> packet ~proto ~src:c ~dst:s ~sport:sp ~dport:dp)
-        | _ -> packet ~proto ~src:c ~dst:s ~sport ~dport in
-      let t =
-        let (`IPv4 (h, _)) = p in
-        T.of_side (if Array.mem h.Ipv4_packet.src clients then Client else Uplink) t in
-      let a = R.translate r p and b = T.translate t p in
-      if not (same_result a b) then incr disagree;
-      if Result.is_ok a then incr translated
-      else if List.exists (fun (_, c', s', sp, dp) -> c' = c && s' = s && sp = sport && dp = dport) !known then
-        evicted_seen := true;
-      (* the fast path's lookup agrees with translate *)
-      (match proto, p with
-       | `Tcp, `IPv4 (h, `TCP (th, _)) ->
-         let l = T.lookup_tcp t (h.Ipv4_packet.src, h.Ipv4_packet.dst, (th.Tcp.Tcp_packet.src_port, th.Tcp.Tcp_packet.dst_port)) in
-         (match l, a with
-          | None, Error _ -> ()
-          | Some (s', d', (sp', dp')), Ok (`IPv4 (h', `TCP (th', _))) ->
-            if not (Ipaddr.V4.compare s' h'.Ipv4_packet.src = 0 && Ipaddr.V4.compare d' h'.Ipv4_packet.dst = 0
-                    && sp' = th'.Tcp.Tcp_packet.src_port && dp' = th'.Tcp.Tcp_packet.dst_port) then incr disagree
-          | _ -> incr disagree)
-       | _ -> ())
-    | n when n < 95 ->
-      let a = R.is_port_free r `Tcp ~src:s ~dst:fw ~src_port:dport ~dst_port:(1024 + Random.int 2000)
-      and b = T.is_port_free t `Tcp ~src:s ~dst:fw ~src_port:dport ~dst_port:(1024 + Random.int 2000) in
-      ignore (a, b)
-    | _ when step mod 7 = 0 ->
-      let a = R.remove_connections r c and b = T.remove_connections t c in
-      let sort l = List.sort compare l in
-      if sort a.Mirage_nat.tcp <> sort b.Mirage_nat.tcp || sort a.udp <> sort b.udp || sort a.icmp <> sort b.icmp
-      then incr disagree;
-      incr removed;
-      known := List.filter (fun (_, c', _, _, _) -> c' <> c) !known
-    | _ -> ()
-  done;
-  let (tcp, udp, icmp) = T.sizes t in
-  Printf.printf "  %d translations, %d remove_connections, final sizes tcp %d udp %d icmp %d\n" !translated !removed tcp udp icmp;
-  check "nat table: every answer agrees with Mirage_nat_lru" (!disagree = 0);
-  check "nat table: eviction at capacity exercised" (!evicted_seen && tcp <= 24 && udp <= 8 && icmp <= 6);
-  check "nat table: remove_connections exercised" (!removed > 100);
+  check "nat table: 200000 random operations agree with a model of it" (against_a_model ~tcp:24 ~udp:9 ~icmp:6 200_000);
+  check "nat table: so they do with room for few" (against_a_model ~tcp:4 ~udp:3 ~icmp:1 20_000);
   (* buckets: Hashtbl takes the hash's low bits; keys a client controls -
      its source ports to one server, or one server's ports - must spread *)
   let spread keys =

@@ -17,16 +17,18 @@ let () =
           msgf (fun ?header:_ ?tags:_ fmt -> Format.ikfprintf (fun _ -> over (); k ()) Format.str_formatter fmt)) }
 
 let in_world case =
+  Hashtbl.reset Qubes.DB.commits;
   let w = make_world ~gso:true ~blank:true ~b_gso:true ~client_gso:true () in
   case w;
   List.iter (client_leaves w) [ w.a; w.b ];
   if Option.is_some w.router.uplink && not (netvm_leaves w) || grants () <> 0 then bad "%d grants left when all are gone" (grants ())
 
+(* as dom0 changes them *)
 let set_rules w c rules =
   let module M = Qubes.DB.KeyMap in
-  let iface = Option.get (Client_eth.lookup w.router.Dispatcher.clients c.ip) in
-  iface#set_rules (List.fold_left (fun m (i, r) -> M.add (Printf.sprintf "%s/%04d" (Dao.db_root c.ip) i) r m) M.empty
-                     (List.mapi (fun i r -> (i, r)) rules))
+  let root = Dao.db_root c.ip in
+  Qubes.DB.commit root (M.of_seq (List.to_seq (List.mapi (fun i r -> (Printf.sprintf "%s/%04d" root i, r)) rules)));
+  turn w
 
 (* ---- packets ---- *)
 
@@ -255,6 +257,110 @@ let netvm_as_client () =
             [ ("a server", server); ("the netvm", netvm_ip) ]) protocols);
   verdict "a netvm connected as a client: answers and ICMP errors arrive"
 
+(* ---- a connection's life in the table ---- *)
+
+(* The client's next packet on its flow leaves from port [nat], and what is
+   sent there comes to it *)
+let still_has w c p port nat =
+  let now = opens w c p port in
+  if now <> nat then bad "%s's %s leaves from port %d, before from %d" (Ipaddr.V4.to_string c.ip) p.name now nat;
+  ignore (answered w c p port nat)
+
+(* The table is full of B's connections, many times over. A's do not pay for
+   them, idle ones neither, and B still gets its newest. *)
+let many_connections () =
+  in_world (fun w ->
+      let a's = List.map (fun p -> (p, opens w w.a p 40000)) protocols in
+      let newest = ref [] in
+      List.iter (fun p ->
+          for k = 1 to 6000 do
+            let nat = opens w w.b p (1024 + k) in
+            if k = 6000 then newest := (p, 1024 + k, nat) :: !newest
+          done) protocols;
+      List.iter (fun (p, nat) -> ignore (answered w w.a p 40000 nat); still_has w w.a p 40000 nat) a's;
+      List.iter (fun (p, port, nat) -> still_has w w.b p port nat) !newest;
+      let tcp, udp, icmp = My_nat.sizes w.router.nat in
+      if tcp > 4375 || udp > 625 || icmp > 100 then bad "%d, %d and %d entries" tcp udp icmp);
+  verdict "a client's many connections push out its own, not another client's"
+
+(* A client sends and gets no answer for long, and others open connections
+   to the same server meanwhile. Its port is still its own. *)
+let one_port_each p =
+  in_world (fun w ->
+      let state = Random.get_state () in
+      let nat = opens w w.a p 40000 in
+      for k = 1 to 3000 do
+        ignore (opens w w.b p (1024 + k));
+        if k mod 25 = 0 then ignore (opens w w.a p 40000)
+      done;
+      Random.set_state state; (* the port that is drawn next is A's *)
+      let b = opens w w.b p 50000 in
+      if b = nat then bad "B's flow leaves from the port of A's";
+      still_has w w.a p 40000 nat;
+      still_has w w.b p 50000 b);
+  verdict "two clients' %s to one server never have one port" p.name
+
+(* New rules cut the client's connections, both ways, and no one else's *)
+let new_rules () =
+  in_world (fun w ->
+      List.iter (fun c -> set_rules w c [ "action=accept" ]) [ w.a; w.b ];
+      let flows c = List.map (fun p -> (p, opens w c p 40000)) protocols in
+      let a's = flows w.a and b's = flows w.b in
+      List.iter (fun (p, nat) -> ignore (answered w w.a p 40000 nat)) a's;
+      set_rules w w.a drop_all;
+      List.iter (fun (p, nat) ->
+          from_uplink w ~proto:p.proto (p.back ~src:server ~dst:fw_ip nat);
+          nothing w "the answer to A's %s, when A may do nothing any more" p.name;
+          from_client w w.a ~dst:server ~proto:p.proto (p.out ~src:w.a.ip ~dst:server 40000);
+          nothing w "A's %s, when A may do nothing any more" p.name) a's;
+      List.iter (fun (p, nat) -> still_has w w.b p 40000 nat) b's;
+      set_rules w w.a [ "action=accept" ];
+      List.iter (fun (p, nat) -> still_has w w.a p 40000 nat) (flows w.a));
+  verdict "new rules cut a client's connections, both ways"
+
+(* A client's connections go with its vif, but not if another vif with its
+   address is there. *)
+let gone () =
+  in_world (fun w ->
+      let start f = Linux_netfront.set_dom dom_fw; Lwt.async f in
+      start (fun () -> Dispatcher.wait_clients Mtime_clock.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] () w.router);
+      let addr = ip "10.137.0.22" in
+      let vifs = ref Dao.VifMap.empty in
+      let changed m = vifs := m; !Dao.vifs_changed m in
+      let b = w.b in
+      let arrives dom =
+        w.b <- client_arrives w.router ~dom ~ip:addr ~mac:(mac "00:16:3e:5e:6c:16") ~gso:true
+            ~serve:(fun vif ip -> changed (Dao.VifMap.add vif ip !vifs)) [];
+        turn w; forget w;
+        w.b in
+      let leaves c =
+        client_leaves w c;
+        start (fun () -> changed (Dao.VifMap.remove { Dao.ClientVif.domid = c.p.dom; device_id = 0 } !vifs));
+        turn w in
+      let flows c = List.map (fun p -> (p, opens w c p 40000)) protocols in
+      let a's = flows w.a in
+      let sizes = My_nat.sizes w.router.nat in
+      let c = arrives dom_b2 in
+      set_rules w c [ "action=accept" ];
+      let c's = flows c in
+      List.iter (fun (p, nat) -> ignore (answered w c p 40000 nat)) c's;
+      leaves c;
+      if My_nat.sizes w.router.nat <> sizes then bad "its connections are still there";
+      let c = arrives dom_b3 in
+      List.iter (fun (p, nat) ->
+          from_uplink w ~proto:p.proto (p.back ~src:server ~dst:fw_ip nat);
+          nothing w "the answer to the %s of the client that had its address" p.name) c's;
+      let d = arrives dom_b4 in
+      let d's = flows d in
+      leaves c;
+      forget w;
+      List.iter (fun (p, nat) -> still_has w d p 40000 nat) d's;
+      leaves d;
+      if My_nat.sizes w.router.nat <> sizes then bad "the last one's connections are still there";
+      List.iter (fun (p, nat) -> still_has w w.a p 40000 nat) a's;
+      w.b <- b);
+  verdict "a client's connections go with the last vif of its address"
+
 let () =
   List.iter about_others protocols;
   List.iter about_own protocols;
@@ -262,5 +368,9 @@ let () =
   between_clients ();
   List.iter later_a_client protocols;
   netvm_as_client ();
+  many_connections ();
+  List.iter one_port_each protocols;
+  new_rules ();
+  gone ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   if !failures > 0 then exit 1
