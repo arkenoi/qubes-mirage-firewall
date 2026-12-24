@@ -1,0 +1,21 @@
+diff -ruN a/lib/ring.ml b/lib/ring.ml
+--- a/lib/ring.ml
++++ b/lib/ring.ml
+@@ -242,10 +242,14 @@
+       sring: sring;
+     }
+ 
++    (* where the last backend stopped, as Linux's (BACK_RING_ATTACH at the
++       page's rsp_prod). A frontend that stayed connected over the end of our
++       last connection, as Windows' does, goes on with the ring it has, and its
++       indexes are not 0. What was taken and not answered is taken again. A new
++       ring begins at 0. *)
+     let init ~sring =
+-      let rsp_prod_pvt = 0 in
+-      let req_cons = 0 in
+-      { rsp_prod_pvt; req_cons; sring }
++      let at = sring_rsp_prod sring in
++      { rsp_prod_pvt = at; req_cons = at; sring }
+ 
+     let slot t idx = slot t.sring idx
+ 

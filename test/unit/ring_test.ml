@@ -33,7 +33,33 @@ let request f k =
   let id = F.next_req_id f in
   Cstruct.LE.set_uint64 (F.slot f id) 0 (Int64.of_int k)
 
+(* A backend that takes over a ring in use, its frontend having stayed connected:
+   of ten requests the last backend has answered six. It takes the other four, and
+   answers where that one stopped. *)
+let taken_over start =
+  let at n = (start + n) land 0xffff_ffff in
+  let buf = Cstruct.create 4096 in
+  let sring = Ring.Rpc.of_buf ~buf ~idx_size:8 ~name:"test" in
+  put buf 0 (at 10);
+  put buf 8 (at 6);
+  let b = B.init ~sring in
+  let count () =
+    let n = ref 0 in
+    (try B.ack_requests b (fun _ -> incr n) with Ring.Ring_overflow _ -> n := -1);
+    !n in
+  let left = count () in
+  let first = B.next_res_id b in
+  ignore (B.push_responses_and_check_notify b);
+  let answered = get buf 8 in
+  put buf 0 (at 13);
+  let next = count () in
+  check
+    (Printf.sprintf "a ring in use, from %d: the next backend takes the %d requests left, answers in slot %d, and takes the next %d"
+       start left first next)
+    (left = 4 && first = at 6 && answered = at 7 && next = 3)
+
 let () =
+  List.iter taken_over [ 0; 1000; 0xffff_ffff - 7 ];
   let start = 0xffff_ffff - 100 in
   let buf, f, b = make start in
   (* across the wrap: 1000 requests and responses, each consumed once *)

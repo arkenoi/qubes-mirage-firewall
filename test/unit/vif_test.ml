@@ -40,10 +40,13 @@ let () =
         Scanf.ksscanf path (fun _ _ -> ()) "backend/vif/%d/0/state%!"
           (fun dom -> Hashtbl.replace served dom (time () :: Option.value ~default:[] (Hashtbl.find_opt served dom))))
 
+let netfronts : (int, Linux_netfront.t) Hashtbl.t = Hashtbl.create 4
+
 (* A client's netfront makes new rings and says so. [broken]: the producer
    index of its transmit ring is far beyond what a ring holds. *)
 let connects ?(broken = false) ?(state = "4") dom =
   let p = Linux_netfront.create ~dom ~level:256 in
+  Hashtbl.replace netfronts dom p;
   if broken then
     Cstruct.LE.set_uint32 (Io_page.to_cstruct (Option.get (Xen_os.Xen.granted p.Linux_netfront.tx_gref))) 0 0x40000000l;
   St.current := dom_fw;
@@ -338,15 +341,65 @@ let starts name =
   pass 0.2;
   check (Printf.sprintf "%s: nothing is left of that (%s)" name (show (holds ()))) (holds () = nothing)
 
+(* A client whose driver stays connected when our end closes, as Windows' does.
+   Our end closes for a reason of our own here, xenstored refuses us the look at
+   the frontend: the client has broken nothing and knows of nothing. It is served
+   again, over the rings that it has, and their indexes are not 0 by then. *)
+let stays name =
+  let nothing = holds () in
+  let c = attached 7 in
+  connects 7;
+  pass 1.;
+  let working = holds () in
+  let p = Hashtbl.find netfronts 7 in
+  let mac = "\x00\x16\x3e\x5e\x6c\x07" in
+  let who_has_the_gateway =
+    "\xff\xff\xff\xff\xff\xff" ^ mac ^ "\x08\x06\x00\x01\x08\x00\x06\x04\x00\x01" ^ mac ^ "\x0a\x89\x00\x07"
+    ^ "\x00\x00\x00\x00\x00\x00" ^ Ipaddr.V4.to_octets fw_ip in
+  (* more of them than a ring has slots, each question one slot of the transmit
+     ring and each answer one of the other *)
+  let answers () =
+    let before = List.length p.got in
+    (try
+       for _ = 1 to 300 do
+         Linux_netfront.set_dom 7;
+         Linux_netfront.send p who_has_the_gateway;
+         idle ();
+         Linux_netfront.take p;
+         Linux_netfront.refill p
+       done
+     with Failure _ -> ());
+    St.current := dom_fw;
+    List.length p.got - before in
+  let first = answers () in
+  let n = List.length (times 7) in
+  let left = ref 1 in
+  Xs.refuse_read := (fun () -> decr left; !left = 0);
+  set_state 7 "4";
+  let closed = state (client_back 7) in
+  Xs.refuse_read := (fun () -> false);
+  pass 1.;
+  let again = answers () in
+  check (Printf.sprintf "%s: a client that stays connected when our end closes is served again over the rings it has (%d answers of 300, then %s, and %d of 300)"
+           name first closed again)
+    (first = 300 && closed = "6" && again = 300 && List.length (times 7) = n + 1 && state (client_back 7) = "4"
+     && p.tx_errors = [] && p.linux_errors = [] && p.id_mismatches = 0);
+  check (Printf.sprintf "%s: and that leaves nothing behind (%s; before %s)" name (show (holds ())) (show working)) (holds () = working);
+  gone 7 c;
+  pass 0.2;
+  check (Printf.sprintf "%s: nothing is left of it (%s)" name (show (holds ()))) (holds () = nothing)
+
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception that would end the firewall: " ^ Printexc.to_string ex) false);
   run "xenstored answers at once";
   starts "xenstored answers at once";
   removals "xenstored answers at once";
+  stays "xenstored answers at once";
   (* a request is then on its way while the firewall goes on *)
   Xs.answer := Lwt.pause;
   run "xenstored takes its time";
   starts "xenstored takes its time";
   removals "xenstored takes its time";
+  stays "xenstored takes its time";
   check (Printf.sprintf "no transaction was left open (%d)" !Xs.left_open) (!Xs.left_open = 0);
   exit (if !failures = 0 then 0 else 1)

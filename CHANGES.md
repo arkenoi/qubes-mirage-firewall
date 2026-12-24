@@ -239,6 +239,11 @@
   dom0 makes again before the firewall has seen the end of the last one is served like any other,
   and so is a client whose device starts anew without having closed: neither had a network until
   the qube was restarted.
+* A client that stays connected when the firewall's end closes, as Windows' driver does, goes on
+  with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
+  netback does. It began at 0, took answered requests for new ones or the ring for a broken one,
+  and the client was without a network until its driver was started again. One that broke its ring
+  itself is still served again only once it has reset.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
