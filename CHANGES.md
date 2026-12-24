@@ -141,8 +141,8 @@
 * A frame that the netvm answers with an error is lost, as on a wire, and the log says so of the
   first, the tenth, the hundredth and so on (patch 32). It ended the firewall, whether the netvm
   was short of memory or wrote a status there is not. An exception that nobody was there to
-  catch ended the firewall too: it is logged now, at most one a minute, and only what met it
-  ends. Without QubesDB, or without memory, the firewall still ends.
+  catch ended the firewall too: it is logged now, the same one at most once a minute, and only
+  what met it ends. Without QubesDB, or without memory, the firewall still ends.
 * A netvm that goes away while the firewall connects to it for the first time is waited for, as
   one that goes away later is, however long it takes, and the next one's device may have another
   id. The firewall ended when the netvm's domain died in those moments and had to be started by
