@@ -107,7 +107,8 @@
   receive requests, and until it was out the firewall took nothing more from the client. One
   that is a unikernel may post such a request only once the firewall has taken what it sends:
   then neither went on, and with the next frame from the netvm for that client nobody else got
-  anything either. Now only the reply waits, one for each client.
+  anything either. The reply waits in the queue of the next entry now, like any other frame,
+  and is dropped like one when that queue is full; the client asks again.
 * The firewall does not wait for a client to take its frames (patch 30). What a client has
   posted no receive requests for waits in a queue of its own, up to 1 MB of it and 4 MB for
   all clients together; what goes beyond that is dropped. Linux's netback has such a queue
