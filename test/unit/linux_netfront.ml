@@ -154,7 +154,12 @@ let take p =
           if typ = 1 then begin
             if u16 x 2 = 0 then p.linux_errors <- "GSO size must not be zero" :: p.linux_errors;
             if Char.code x.[4] <> 1 && Char.code x.[4] <> 2 then
-              p.linux_errors <- Printf.sprintf "Bad GSO type %d" (Char.code x.[4]) :: p.linux_errors
+              p.linux_errors <- Printf.sprintf "Bad GSO type %d" (Char.code x.[4]) :: p.linux_errors;
+            (* xen-netfront takes either type for any frame, but Linux then
+               refuses to cut an IPv4 one marked TCPv6 (tcp4_gso_segment) *)
+            let d = snd (List.hd (List.rev !acc)) in
+            if String.length d >= 14 && String.sub d 12 2 = "\008\000" && Char.code x.[4] <> 1 then
+              p.linux_errors <- Printf.sprintf "GSO type %d for an IPv4 frame" (Char.code x.[4]) :: p.linux_errors
           end;
           ignore (page_bytes !i None);
           acc := (x, "") :: !acc;
@@ -174,9 +179,11 @@ let take p =
         last := r
       end
     done;
-    (* XEN_NETIF_NR_SLOTS_MIN, one more for a short first slot *)
+    (* xennet_get_responses takes one more, but xennet_fill_frags drops the
+       frame: MAX_SKB_FRAGS, and one more if the first slot's bytes all go
+       to the skb's head (RX_COPY_THRESHOLD) *)
     let st0 = u16 r0 6 in
-    let max = 18 + if st0 <= 256 then 1 else 0 in
+    let max = 17 + if st0 <= 256 then 1 else 0 in
     if !data > max then p.linux_errors <- Printf.sprintf "Too many slots (%d)" !data :: p.linux_errors;
     p.got <- { slots = List.rev !acc } :: p.got
   done;

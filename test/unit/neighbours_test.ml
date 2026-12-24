@@ -380,11 +380,12 @@ let share w =
    ones with a blank checksum: first it takes each at once, then only now and
    then. The second time it gets what it got the first time, with the same
    flags and segment sizes and in the same order, but for the frames that are
-   counted as dropped. *)
+   counted as dropped. The aggregated ones are longer than the link: one that
+   it carries would come as two. *)
 let mixed w =
   let fl = to_server w ~sport:37820 ~from:(fun w -> w.b) in
   let frames = List.init 1500 (fun k ->
-      let n = match int 4 with 0 -> 1449 + int 62000 | 1 -> 1449 + int 3000 | 2 -> int 100 | _ -> int 1449 in
+      let n = match int 4 with 0 -> 1461 + int 62000 | 1 -> 1461 + int 3000 | 2 -> int 100 | _ -> int 1449 in
       let d = down ~seq:(70000 * k) fl n and gso = if n > 1448 then 1448 else 0 in
       if int 2 = 0 then (Wire.blank d, 3, gso) else (d, 1, gso)) in
   let pass ~pauses =

@@ -66,9 +66,12 @@ let polled c =
 
 let aggregated = List.filter (fun (p : W.packet) -> p.mss > 0)
 
-(* no frame longer than the link, and no segment of an aggregated one *)
-let fit link =
+(* no frame longer than the link, and no segment of an aggregated one; nor
+   any with more than [segment] bytes of payload, if that is given *)
+let fit ?(segment = max_int) link =
   List.iter (fun (p : W.packet) ->
+      let largest = if p.mss > 0 then p.mss else if segment < max_int then payload p.bytes else 0 in
+      if largest > segment then bad "a segment of %d bytes, where the server's have %d" largest segment;
       if p.mss > 0 then begin
         if headers p.bytes + p.mss > link + 14 then bad "a frame to be cut into segments of %d bytes" (headers p.bytes + p.mss)
       end
@@ -85,11 +88,14 @@ let runs = [ 1; 2; 3; 4; 7; 10; 17; 30; 44; 1; 45; 5; 2; 1 ]
 (* The server's data on connection [fl], from [at] on (byte 0 is sequence
    number 9000), as the netvm has it for the firewall: in segments that fill a
    link of [link] bytes; up to where *)
+let server_mss ~link ~ip_options ~options =
+  min link mtu - 40 - String.length options - String.length (Option.value ip_options ~default:"")
+
 let download w fl ?(link = mtu) ?(at = 0) ?df ~runs ~said ?ip_options ~options () =
-  let mss = min link mtu - 40 - String.length options - String.length (Option.value ip_options ~default:"") in
+  let mss = server_mss ~link ~ip_options ~options in
   List.fold_left (fun at segments ->
       (* the last segment of some is short, and pushed *)
-      let short = if segments land 3 = 1 then 517 else 0 in
+      let short = if segments land 3 = 1 then min 517 (mss / 2) else 0 in
       let n = (segments * mss) - short in
       let d = tcp_frame ?df ?ip_options ~options ~id:(at / 1000) ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat
           ~seq:(9000 + at) ~ack:(fl.isn + 1) ~flags:(if short > 0 then 0x18 else 0x10) (String.init n (fun i -> stream (at + i))) in
@@ -146,7 +152,9 @@ let downloads ?(link = mtu) ?(server = link) ?(held = false) ?least ?df ~gso ~bl
       if held then begin w.b.reading <- true; turn w end;
       let packets = polled w.b in
       if link = mtu then as_it_takes_them ?least ~gso ~runs packets;
-      fit link packets;
+      (* the server's segments fit the whole path, larger ones may not fit a
+         link behind the client; 536 for smaller ones (netvm_gso_size) *)
+      fit ~segment:(max 536 (server_mss ~link:server ~ip_options ~options)) link packets;
       all_arrives ~link ~mac:w.b.mac ~seq:9000 ~upto packets);
   verdict "a download of %d frames%s, %s, aggregated ones %s, to %s%s%s%s" (List.length runs)
     (if df = Some false then " without don't-fragment" else "") way
@@ -310,8 +318,10 @@ let () =
           downloads ~df:false ~link:1400 ~server:mtu ~gso ~blank:true ~said slow;
           List.iter (fun link -> downloads ~link ~gso ~blank:true ~said fast) [ 1280; 1400; 9000 ];
           downloads ~link:1400 ~server:mtu ~gso ~blank:true ~said fast;
-          (* two of these the link carries: they go as one segment, without a descriptor *)
-          downloads ~server:576 ~least:3 ~gso ~blank:true ~said fast));
+          (* two of these the link carries: they come as two frames, without a descriptor *)
+          List.iter (downloads ~server:576 ~least:3 ~gso ~blank:true ~said) [ fast; slow ];
+          (* a server behind a tunnel *)
+          List.iter (downloads ~server:1400 ~gso ~blank:true ~said) [ fast; slow; ("with IP options", timestamps, Some nops) ]));
   List.iter refused [ 0; 2; 4 ];
   both (fun gso ->
       let answers = ("UDP answers", fun w -> udp_answer w) in
