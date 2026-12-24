@@ -13,7 +13,7 @@ open Domains
 module N = Dispatcher.Netif
 module Nv = Linux_netback
 
-let dom_nv = 0 and dom_fw = 1 and dom_a = 2 and dom_b = 3 and dom_nv2 = 4 and dom_b2 = 5
+let dom_nv = 0 and dom_fw = 1 and dom_a = 2 and dom_b = 3 and dom_nv2 = 4 and dom_b2 = 5 and dom_b3 = 6 and dom_b4 = 7
 
 let ip = Ipaddr.V4.of_string_exn
 let mac = Macaddr.of_string_exn
@@ -117,7 +117,9 @@ let netvm_arrives ~gso ~blank ~dom config (router : Dispatcher.t) =
 (* A client qube starts: dom0's keys and its frontend's, the firewall's own
    add_client, and its rules. It takes GSO frames with [gso], and blank
    checksums with [blank], as Linux's and Windows' frontends do. *)
-let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false) rules =
+let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false)
+    ?(serve = fun vif ip -> Dispatcher.add_client Mtime_clock.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] ~router
+        vif ip () ~cleanup_tasks:(Cleanup.create ())) rules =
   let p = Linux_netfront.create ~dom ~level:256 in
   let own = Printf.sprintf "/local/domain/%d/device/vif/0" dom and back = client_back dom in
   xs_write back [ ("frontend", own); ("frontend-id", string_of_int dom) ];
@@ -128,9 +130,7 @@ let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false) rules =
          ("tx-ring-ref", string_of_int p.tx_gref); ("rx-ring-ref", string_of_int p.rx_gref);
          ("event-channel", string_of_int p.port); ("state", "3") ]);
   set_dom dom_fw;
-  Lwt.async (fun () ->
-      Dispatcher.add_client Mtime_clock.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] ~router
-        { Dao.ClientVif.domid = dom; device_id = 0 } ip () ~cleanup_tasks:(Cleanup.create ()));
+  Lwt.async (fun () -> serve { Dao.ClientVif.domid = dom; device_id = 0 } ip);
   run_until_idle ();
   let module M = Qubes.DB.KeyMap in
   let iface = Option.get (Client_eth.lookup router.Dispatcher.clients ip) in

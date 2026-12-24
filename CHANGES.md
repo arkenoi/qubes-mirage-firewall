@@ -20,11 +20,19 @@
   mirage netvm's writer waiting for them was never woken). A client that breaks the ring
   protocol has its device closed and torn down instead of looping, and the vif is served again
   once its frontend has reset; failed sends to a link are logged at most once a minute.
-* NAT table: keep it in a hash table with an LRU list (Lru.M) instead of mirage-nat's
-  functional priority search queue, whose lookup compared tuples with Stdlib.compare and whose
-  promote copied a path of the tree for every packet. Same entries kept and evicted. Each key
-  field is hashed apart from a secret seed drawn at boot, so that a client cannot put its flows
-  into one bucket.
+* NAT table: a connection is one record in two hash tables, one for each direction, instead
+  of two entries in mirage-nat's functional priority search queue, whose lookup compared
+  tuples with Stdlib.compare and whose promote copied a path of the tree for every packet.
+  Each key field is hashed apart from a secret seed drawn at boot, so that a client cannot put
+  its flows into one bucket. Traffic in either direction keeps the connection. The two entries
+  aged apart: with the one for the answers evicted, the connection's port was given to other
+  connections to the same server, whose client then got the answers.
+* NAT table: a full table evicts the oldest connection of the client that has the most. It was
+  the oldest of all, so a client that opened connections fast enough ended all the others'.
+  The limits are the same (--nat-table-size, two entries for each connection).
+* NAT: new rules for a client end its connections in both directions; what came from outside
+  still reached it, for as long as something came. A client's connections are also removed
+  when its last vif has gone; the next client with its address could get their answers.
 * NAT: a frame with a TTL of 0, of a connection that has its entry, is dropped. It was taken
   for a new connection's first: the rules were asked, and the connection was given another
   port, drawn until it was one in use for the same server, the answers to which then went to

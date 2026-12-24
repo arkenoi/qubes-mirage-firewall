@@ -909,14 +909,20 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
 
 (** Watch XenStore for notifications of new clients. *)
 let wait_clients get_ts dns_client dns_servers qubesDB router =
-  let clients : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let clients : (Cleanup.t * Ipaddr.V4.t) Dao.VifMap.t ref = ref Dao.VifMap.empty in
   Dao.watch_clients @@ fun new_set ->
   (* Check for removed clients *)
-  let clean_up_clients key cleanup =
+  let clean_up_clients key (cleanup, ip) =
     if not (Dao.VifMap.mem key new_set) then (
       clients := !clients |> Dao.VifMap.remove key;
       Log.info (fun f -> f "client %a has gone" Dao.ClientVif.pp key);
-      Cleanup.cleanup cleanup)
+      Cleanup.cleanup cleanup;
+      (* Its connections go too, or the next client with its address gets their
+         answers. Not if another vif with that address is there: an HVM has
+         two, and a qube's next one can come before its last is gone. That
+         one's connections stay, and new rules remove what it finds. *)
+      if not (Dao.VifMap.exists (fun _ ip' -> Ipaddr.V4.compare ip ip' = 0) new_set)
+      then My_nat.remove_connections router.nat ip)
   in
   Dao.VifMap.iter clean_up_clients !clients;
   (* Check for added clients *)
@@ -944,7 +950,7 @@ let wait_clients get_ts dns_client dns_servers qubesDB router =
                           (Printexc.to_string e));
                     Lwt.return_unit));
         Log.debug (fun f -> f "client %a arrived" Dao.ClientVif.pp key);
-        clients := Dao.VifMap.add key cleanup_tasks !clients;
+        clients := Dao.VifMap.add key (cleanup_tasks, ipaddr) !clients;
         go seq
     | Some (_, seq) -> go seq
   in
