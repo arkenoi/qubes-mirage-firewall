@@ -361,6 +361,85 @@ let gone () =
       w.b <- b);
   verdict "a client's connections go with the last vif of its address"
 
+(* ---- the firewall's own queries (my_dns.ml), among the clients' UDP ---- *)
+
+let query w = My_nat.free_udp_port w.router.nat ~src:fw_ip ~dst:w.config.dns ~dst_port:53
+
+(* a datagram from there to a port of the firewall's: whether the DNS client
+   got it. If not, the clients are to be asked. *)
+let is_answer w ~src ~sport port =
+  from_uplink w ~src ~proto:17 (udp ~src ~dst:fw_ip ~sport ~dport:port "answer");
+  match Lwt_mvar.take_available w.dns with
+  | None -> false
+  | Some (_, data) -> if data <> "answer" then bad "the DNS client got %S" data; true
+
+(* only what comes from the port of the server that was asked *)
+let only_answers w port =
+  if not (is_answer w ~src:w.config.dns ~sport:53 port) then bad "the DNS client did not get its answer";
+  nothing w "the answer to the firewall's query";
+  List.iter (fun (what, src, sport) ->
+      if is_answer w ~src ~sport port then bad "the DNS client got a datagram from %s" what;
+      nothing w "a datagram from %s" what)
+    [ ("another server", server, 53); ("the other resolver", w.config.dns2, 53); ("another port", w.config.dns, 5353) ]
+
+let own_queries () =
+  let p = List.hd protocols in
+  in_world (fun w ->
+      let state = Random.get_state () in
+      let nat = opens w w.a p 40000 in
+      Random.set_state state; (* the port that is drawn next is A's *)
+      let port, give_back = query w in
+      if port <> nat then bad "the query leaves from port %d, not %d" port nat;
+      ignore (answered w w.a p 40000 nat);
+      only_answers w port;
+      give_back ();
+      if is_answer w ~src:w.config.dns ~sport:53 port then bad "the DNS client got an answer after its query";
+      nothing w "an answer after the query";
+      ignore (answered w w.a p 40000 nat));
+  verdict "a client's UDP gets its answers while a query of the firewall's has its port";
+  in_world (fun w ->
+      let resolver = w.config.dns in
+      let ask c port =
+        from_client w c ~dst:resolver ~proto:17 (udp ~src:c.ip ~dst:resolver ~sport:port ~dport:53 "question");
+        be16 (one w `Netvm "%s's query" (Ipaddr.V4.to_string c.ip)) 34 in
+      let answered c port nat =
+        if is_answer w ~src:resolver ~sport:53 nat then bad "the DNS client got the answer to a client's query";
+        let d = one w (`Client c) "the answer to %s's query" (Ipaddr.V4.to_string c.ip) in
+        if be16 d 36 <> port then bad "it is for port %d" (be16 d 36) in
+      let state = Random.get_state () in
+      let a = ask w.a 40000 in
+      Random.set_state state;
+      let port, give_back = query w in
+      if port = a then bad "the firewall's query leaves from the port of A's";
+      Random.set_state state;
+      let b = ask w.b 40000 in
+      if b = a || b = port then bad "B's query leaves from the port of another";
+      answered w.a 40000 a; answered w.b 40000 b;
+      only_answers w port;
+      give_back ();
+      answered w.a 40000 a; answered w.b 40000 b);
+  verdict "the clients' queries and the firewall's to one resolver never have one port"
+
+(* So many queries are out that no free port is found: those after them share
+   one, which no connection ever has. *)
+let last_resort () =
+  in_world (fun w ->
+      let out = Hashtbl.create 50000 in
+      let rec go () =
+        let port, give_back = query w in
+        if Hashtbl.mem out port then port
+        else begin Hashtbl.add out port give_back; go () end in
+      let port = go () in
+      if Hashtbl.length out < 10000 then bad "no free port after %d queries" (Hashtbl.length out);
+      let again, give_back = query w in
+      Hashtbl.iter (fun p back -> if p <> port then back ()) out;
+      if again = port then give_back ();
+      only_answers w port;
+      for k = 1 to 3000 do
+        if opens w w.b (List.hd protocols) (1024 + k) = port then bad "a client's UDP leaves from the port"
+      done);
+  verdict "queries for which there is no free port still get their answers"
+
 let () =
   List.iter about_others protocols;
   List.iter about_own protocols;
@@ -372,5 +451,7 @@ let () =
   List.iter one_port_each protocols;
   new_rules ();
   gone ();
+  own_queries ();
+  last_resort ();
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   if !failures > 0 then exit 1
