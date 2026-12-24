@@ -124,9 +124,23 @@ let () =
   each "a question for our address" w.a (arp ~src:a_ip ~dst:fw_ip w.a) [ "who-has " ^ addr fw_ip; "responding" ];
   each "a question for its own address" w.a (arp ~src:elsewhere ~dst:a_ip w.a) [ "who-has"; "own IP" ];
   each "an address as expected" w.a (arp ~op:2 ~mac:mac_fcb ~src:fw_ip ~dst:fw_ip w.a) [ "as expected" ];
+  (* "as expected" has had its line of this minute *)
+  each "an update for an address in .1" w.a (arp ~op:2 ~mac:mac_fcb ~src:(ip "10.9.9.1") ~dst:fw_ip w.a) [ "10.9.9.1 is invalid"; "#5022" ];
   verdict "ARP at the level info: a line for each kind";
 
   Logs.set_level ~all:true (Some Logs.Warning);
+  (* no uplink, and not because the netvm is restarting *)
+  ignore (netvm_leaves w);
+  w.router.uplink_lost <- false;
+  logged := [];
+  costs := ("a datagram while there is no netvm", flood (from w.a) (datagram w.a server 1400)) :: !costs;
+  one_line "a datagram while there is no netvm" [ "not connected to us"; addr netvm_ip ];
+  for _ = 1 to times do
+    ignore (Dispatcher.send_dns_client_query w.router ~src_port:4000 ~dst:server ~dst_port:53 "question")
+  done;
+  one_line "a DNS question while there is no netvm" [ "No uplink interface" ];
+  verdict "while there is no netvm: a line for each kind";
+
   List.iter (fun (what, words) ->
       Printf.printf "%8.0f words for each frame: %s\n" words what;
       if words > 3. *. ordinary then bad "%s: %.0f words" what words)
