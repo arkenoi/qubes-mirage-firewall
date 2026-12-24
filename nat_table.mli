@@ -12,6 +12,13 @@ val empty : tcp_size:int -> udp_size:int -> icmp_size:int -> t
     given limits on the number of entries (the least recently used are
     evicted). Raises [Invalid_argument] before [seed_hash]. *)
 
+type side = Client | Uplink
+
+val of_side : side -> t -> t
+(** [of_side side t] is [t] for the packets that come from [side]: a client's
+    match only the entries for the way out, the uplink's only those for the way
+    back. [empty]'s is the clients'. *)
+
 val pp_summary : t Fmt.t
 
 val lookup_tcp :
