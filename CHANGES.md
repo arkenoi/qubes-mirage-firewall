@@ -9,6 +9,10 @@
   number, as Linux would cut it. A segment size below 536 is never left to a peer to cut, and
   below 48, or on a frame TCP would not aggregate (SYN, RST, URG, a fragment, not TCP) or with
   a wrong checksum, the frame is dropped. Without the option nothing changes.
+* The Salt file installs the release named in it, and only if the image has the sha256 written
+  beside it, compared in dom0. It took the name of the latest release from a disposable qube
+  into commands dom0 runs as root, and checked the image only in the qube that downloaded it.
+  test/salt/run.py tests it.
 * Library patches are carried in patches/ and applied to the fetched sources by
   scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz); test/unit/run.sh runs the
   packet path's unit tests against a configured build tree.

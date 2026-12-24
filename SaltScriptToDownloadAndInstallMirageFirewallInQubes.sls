@@ -1,23 +1,33 @@
 # How to install the superlight mirage-firewall for Qubes OS by using saltstack
 # Tested on Qubes v4.3 and mirage v0.9.5
-# Integrity checks are using sha256 from github. Latest release version of mirage is downloaded and installed into dom0.
+# (the form with the pinned release below: tested with test/salt/run.py only)
+# The release named by Release below is downloaded in a qube. dom0 installs it only if its sha256 is Sha256.
 # After the install, you have to switch your AppVMs to use the mirage firewall vm created by this script e.g. by using "Qubes Global Settings"
 # inspired by: https://github.com/one7two99/my-qubes/tree/master/mirage-firewall
 
-# default template + dispvm template are used. Possible optimization is to use min-dvms
+# the default template is used. Possible optimization is to use a minimal one
 {% set DownloadVMTemplate = salt['cmd.shell']("qubes-prefs default_template") %}
-{% set DispVM = salt['cmd.shell']("qubes-prefs default_dispvm") %}
 
 {% set DownloadVM = "DownloadVmMirage" %}
 {% set MirageFW = "sys-mirage-fw" %}
 {% set GithubUrl = "https://github.com/mirage/qubes-mirage-firewall" %}
 {% set KernelFileName = "qubes-firewall.xen" %}
-{% set Shasum = "qubes-firewall-release.sha256" %}
 {% set MirageInstallDir = "/var/lib/qubes/vm-kernels/mirage-firewall" %}
 
-{% set Release = salt['cmd.shell']("qvm-run --dispvm " ~ DispVM ~ " --pass-io \"curl --silent --location -o /dev/null -w %{url_effective} " ~ GithubUrl ~ "/releases/latest | rev | cut -d \"/\" -f 1 | rev\"") %}
+# The release to install, and the sha256 of its qubes-firewall.xen: to install another release, change both.
+# The hash is in the file qubes-firewall-release.sha256 of the repository at the release's tag. Take it from
+# a checkout you trust, not from the download page the image comes from.
+{% set Release = "v0.9.5" %}
+{% set Sha256 = "2bfb49696e59a8ffbb660399e52bd82ffadbd02437d282eb8daab568b3261999" %}
+{% set MaxImageBytes = 64 * 1024 * 1024 %}
 
-{% if Release != salt['cmd.shell']("[ ! -f " ~ MirageInstallDir ~ "/version.txt" ~ " ] && mkdir -p " ~ MirageInstallDir ~ " && touch " ~ MirageInstallDir ~ "/version.txt" ~ " ; cat " ~ MirageInstallDir ~ "/version.txt") %}
+# Both go into commands that run in dom0 as root: nothing else than a version and a hash gets there.
+{% if not Release is match('^v[0-9]+([.][0-9]+){1,3}$') %}{{ raise("Release is not a version like v0.9.5: nothing installed") }}{% endif %}
+{% if not Sha256 is match('^[0-9a-f]{64}$') %}{{ raise("Sha256 is not the sha256 of the release's qubes-firewall.xen: nothing installed") }}{% endif %}
+
+# nothing to do when this release, or a newer one, is there already
+{% set Newest = salt['cmd.shell']("{ echo '" ~ Release ~ "'; cat '" ~ MirageInstallDir ~ "/version.txt'; } 2>/dev/null | sort -V | tail -n 1") %}
+{% if Newest == Release and Release != salt['cmd.shell']("cat '" ~ MirageInstallDir ~ "/version.txt' 2>/dev/null || true") %}
 
 create-downloader-VM:
   qvm.vm:
@@ -30,37 +40,35 @@ create-downloader-VM:
        - include-in-backups: false
 
 {% set DownloadBinary = GithubUrl ~ "/releases/download/" ~ Release ~ "/" ~ KernelFileName %}
-{% set DownloadShasum = GithubUrl ~ "/releases/download/" ~ Release ~ "/" ~ Shasum %}
 
 download-and-unpack-in-DownloadVM4mirage:
   cmd.run: 
     - names:
-      - qvm-run --pass-io {{ DownloadVM }} {{ "curl -L -O " ~ DownloadBinary }}
-      - qvm-run --pass-io {{ DownloadVM }} {{ "curl -L -O " ~ DownloadShasum }}
+      - qvm-run --pass-io {{ DownloadVM }} {{ "'curl --fail -L -O " ~ DownloadBinary ~ "'" }}
     - require: 
       - create-downloader-VM
 
-
-check-checksum-in-DownloadVM:
-  cmd.run: 
-    - names:
-      - qvm-run --pass-io {{ DownloadVM }} {{ "\"echo \\\"Checksum of release on github:\\\";cat " ~ Shasum ~ " | cut -d\' \' -f1\"" }}
-      - qvm-run --pass-io {{ DownloadVM }} {{ "\"echo \\\"Checksum of downloaded local file:\\\";sha256sum " ~ KernelFileName ~ " | cut -d\' \' -f1\"" }}
-      - qvm-run --pass-io {{ DownloadVM }} {{ "\"diff <(cat " ~ Shasum ~ " | cut -d\' \' -f1) <(sha256sum " ~ KernelFileName ~ " | cut -d\' \' -f1) && echo \\\"Checksums DO match.\\\" || (echo \\\"Checksums do NOT match.\\\";exit 101)\"" }}
-    - require: 
-      - download-and-unpack-in-DownloadVM4mirage
-
+# The hash is checked here, not in the qube that made the download. A file that is too large or not the
+# pinned one is removed; the kernel that is installed stays as it is.
 copy-mirage-kernel-to-dom0:
   cmd.run: 
-    - name: mkdir -p {{ MirageInstallDir }}; qvm-run --pass-io --no-gui {{ DownloadVM }} {{ "cat " ~ KernelFileName }} > {{ MirageInstallDir ~ "/vmlinuz" }}
+    - name: |
+        new='{{ MirageInstallDir }}/vmlinuz.new'
+        mkdir -p '{{ MirageInstallDir }}' || exit 1
+        qvm-run --pass-io --no-gui {{ DownloadVM }} {{ "'cat " ~ KernelFileName ~ "'" }} | head -c {{ MaxImageBytes }} > "$new"
+        if echo "{{ Sha256 }}  $new" | sha256sum -c -; then
+            chmod 0644 "$new" && mv -f "$new" '{{ MirageInstallDir }}/vmlinuz'
+        else
+            echo "the image from {{ DownloadVM }} is not {{ Release }} as pinned in this file: not installed"
+            rm -f "$new"; exit 1
+        fi
     - require: 
       - download-and-unpack-in-DownloadVM4mirage
-      - check-checksum-in-DownloadVM
 
 update-version:
   cmd.run: 
     - names: 
-      - echo {{ Release }} > {{ MirageInstallDir ~ "/version.txt" }}
+      - echo '{{ Release }}' > '{{ MirageInstallDir ~ "/version.txt" }}'
     - require: 
       - copy-mirage-kernel-to-dom0
 
@@ -93,7 +101,7 @@ create-sys-mirage-fw:
 cleanup-in-DownloadVM:
   cmd.run:
    - names:
-      - qvm-run -a --pass-io --no-gui {{ DownloadVM }} "{{ "rm " ~ KernelFileName ~ " " ~ Shasum }}"
+      - qvm-run -a --pass-io --no-gui {{ DownloadVM }} "{{ "rm " ~ KernelFileName }}"
    - require: 
      - update-version 
 
