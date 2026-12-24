@@ -240,6 +240,12 @@
   dom0 makes again before the firewall has seen the end of the last one is served like any other,
   and so is a client whose device starts anew without having closed: neither had a network until
   the qube was restarted.
+* A request that xenstored refuses at the end of a client's connection no longer costs the
+  client its network. The vif was served again, but a driver that waits for each of the
+  firewall's answers, as Windows' does, waited for one it had not got, and the firewall for
+  the driver. And when dom0 takes a vif away and xenstored refuses one of the last steps, the
+  firewall tries again, up to five times, a second apart; the vif's directory stayed, and the
+  toolstack's removal failed.
 * A client that stays connected when the firewall's end closes, as Windows' driver does, goes on
   with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
   netback does. It began at 0, took answered requests for new ones or the ring for a broken one,

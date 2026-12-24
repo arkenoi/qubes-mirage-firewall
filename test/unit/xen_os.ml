@@ -310,7 +310,7 @@ module Xs = struct
   (* What a transaction reads is as it was at its start, and what it writes
      takes effect at its end, all at once. If the store has changed meanwhile
      it is run again from the start, as xenstored and its client do. *)
-  type transaction = { copy : (string, string) Hashtbl.t; mutable wrote : (string * string) list }
+  type transaction = { copy : (string, string) Hashtbl.t; mutable does : (unit -> unit) list }
   type handle = transaction option  (* None: outside one *)
   let store : (string, string) Hashtbl.t = Hashtbl.create 16
   let changed : unit Lwt_condition.t ref = ref (Lwt_condition.create ())
@@ -324,10 +324,12 @@ module Xs = struct
   let answer = ref (fun () -> Lwt.return_unit)
   (* the paths we may not read: a dead domain's, on Xen *)
   let denied = ref (fun (_ : string) -> false)
-  (* a test can have any write refused, as at the end of our quota, and any
-     read, as of an xenstored in trouble *)
+  (* a test can have any write refused, as at the end of our quota, any read,
+     as of an xenstored in trouble, and any transaction, at its start or at its
+     end *)
   let refuse_write = ref (fun () -> false)
   let refuse_read = ref (fun () -> false)
+  let refuse_transaction = ref (fun () -> false)
   (* told of each write *)
   let on_write = ref (fun (_ : string) (_ : string) -> ())
   (* empty again, and nobody waits for a change of the one there was *)
@@ -356,38 +358,40 @@ module Xs = struct
     Hashtbl.replace store path v;
     !on_write path v;
     something_changed ()
-  let write (h : handle) path v =
+  (* a node goes with what is under it *)
+  let take_out nodes path =
+    let under = path ^ "/" in
+    Hashtbl.filter_map_inplace (fun k v ->
+        if k = path || String.starts_with ~prefix:under k then None else Some v) nodes
+  let removes path = take_out store path; something_changed ()
+  let changes_it (h : handle) in_copy at_last =
     answered @@ fun () ->
     if !refuse_write () then Lwt.fail (Xs_protocol.Error "EQUOTA") else begin
       (match h with
-       | None -> writes path v
-       | Some t -> Hashtbl.replace t.copy path v; t.wrote <- (path, v) :: t.wrote);
+       | None -> at_last ()
+       | Some t -> in_copy t.copy; t.does <- at_last :: t.does);
       Lwt.return_unit
     end
-  (* the transactions whose function raised: the client ends one only after a
-     function that has returned, so on Xen they stay open, and a domain may
-     have ten *)
-  let left_open = ref 0
+  let write h path v = changes_it h (fun nodes -> Hashtbl.replace nodes path v) (fun () -> writes path v)
+  let rm h path = changes_it h (fun nodes -> take_out nodes path) (fun () -> removes path)
+  (* One whose function raises ends as well, changes nothing and raises that
+     (patches/ocaml-xenstore; xs_test.ml tries it with the real client). *)
   let transaction () f =
     let open Lwt.Infix in
+    let answered f =
+      answered (fun () -> if !refuse_transaction () then Lwt.fail (Xs_protocol.Error "EIO") else f ()) in
     let rec again () =
-      answered (fun () -> Lwt.return ({ copy = Hashtbl.copy store; wrote = [] }, !changes)) >>= fun (t, seen) ->
-      Lwt.catch (fun () -> f (Some t)) (fun ex -> incr left_open; Lwt.fail ex) >>= fun x ->
-      answered (fun () ->
-          if !changes = seen then begin
-            List.iter (fun (path, v) -> writes path v) (List.rev t.wrote);
-            Lwt.return_true
-          end else Lwt.return_false) >>= function
-      | true -> Lwt.return x
-      | false -> again () in
+      answered (fun () -> Lwt.return ({ copy = Hashtbl.copy store; does = [] }, !changes)) >>= fun (t, seen) ->
+      Lwt.try_bind (fun () -> f (Some t))
+        (fun x ->
+           answered (fun () ->
+               if !changes <> seen then Lwt.return_none
+               else (List.iter (fun does -> does ()) (List.rev t.does); Lwt.return_some x)))
+        (fun ex -> Lwt.catch (fun () -> answered Lwt.return) (fun _ -> Lwt.return_unit) >>= fun () -> Lwt.fail ex)
+      >>= function
+      | Some x -> Lwt.return x
+      | None -> again () in
     again ()
-  (* with what is under it *)
-  let rm (_ : handle) path =
-    let under = path ^ "/" in
-    Hashtbl.filter_map_inplace (fun k v ->
-        if k = path || String.starts_with ~prefix:under k then None else Some v) store;
-    something_changed ();
-    Lwt.return_unit
   (* as Xs_client_lwt's: whoever cancels it is told at once, and the watch
      goes once the function that is running has ended *)
   let wait () f =
@@ -413,7 +417,10 @@ module Xs = struct
     result
   (* the names of the nodes under [path] *)
   let directory (h : handle) path =
+    answered @@ fun () ->
     !on_directory path;
+    if !denied path then Lwt.fail (Xs_protocol.Error "EACCES")
+    else if !refuse_read () then Lwt.fail (Xs_protocol.Error "EIO") else
     let under = path ^ "/" in
     let name key _ l =
       if String.starts_with ~prefix:under key then

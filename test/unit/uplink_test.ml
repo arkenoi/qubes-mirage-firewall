@@ -41,7 +41,7 @@ let get path = Hashtbl.find_opt Xs.store path
 
 (* dom0's and the netvm's own requests: nobody here waits for their answers *)
 let writes dir l = List.iter (fun (k, v) -> Xs.writes (dir ^ "/" ^ k) v) l
-let removes path = Linux_netfront.now (Xs.rm None path)
+let removes = Xs.removes
 
 (* the rings our frontend offers *)
 let offered n = List.map (fun key -> get (front n ^ "/" ^ key)) [ "tx-ring-ref"; "rx-ring-ref"; "event-channel" ]
@@ -400,7 +400,7 @@ let twice () =
    find rings there that it would never look at. *)
 let one_refused ?(hangs = false) (what, hook, again) =
   Xs.answer := Lwt.pause;
-  let bad = ref [] and refused = ref 0 and late = ref 0 and open_before = !Xs.left_open in
+  let bad = ref [] and refused = ref 0 and late = ref 0 in
   for k = 1 to 60 do
     fresh_xen ();
     let left = ref k in
@@ -419,8 +419,7 @@ let one_refused ?(hangs = false) (what, hook, again) =
   check (Printf.sprintf "xenstored refuses %s as we connect (%d cases, in %d of them the netvm is connected already%s): connected in the end%s"
            what !refused !late (if hangs then ", and hangs then for 30 s" else "")
            (match List.rev !bad with [] -> "" | l -> ", but not without number " ^ String.concat " " (List.map string_of_int l)))
-    (!bad = [] && !refused >= 5 && (not hangs || !late > 0));
-  check (Printf.sprintf "and no transaction stays open (%d did)" (!Xs.left_open - open_before)) (!Xs.left_open = open_before)
+    (!bad = [] && !refused >= 5 && (not hangs || !late > 0))
 
 (* It refuses a read as the netvm says for the last time how our device is. *)
 let last_word_refused (what, goes) =
@@ -491,5 +490,4 @@ let () =
   after_each_request ();
   twice ();
   chaos (match Sys.argv with [| _; n |] -> int_of_string n | _ -> 200);
-  check (Printf.sprintf "no transaction with xenstored was left open (%d were)" !Xs.left_open) (!Xs.left_open = 0);
   exit (if !failures = 0 then 0 else 1)

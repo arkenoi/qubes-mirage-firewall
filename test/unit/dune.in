@@ -100,9 +100,9 @@
  (libraries lwt sim_time))
 
 (executables
- (names vif_test uplink_test clients_test)
+ (names vif_test refused_test uplink_test clients_test)
  (enabled_if (= %{context_name} "default"))
- (modules vif_test uplink_test clients_test)
+ (modules vif_test refused_test uplink_test clients_test)
  (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes))
 
 ; the firewall's own queries, by its transport and the DNS client of duniverse/
@@ -186,6 +186,7 @@
    (run ./agents_test.exe)
    (run ./timers_test.exe)
    (run ./vif_test.exe)
+   (run ./refused_test.exe)
    (run ./uplink_test.exe)
    (run ./netif_test.exe)
    (run ./netif_gso_test.exe)

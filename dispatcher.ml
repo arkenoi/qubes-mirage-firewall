@@ -1370,23 +1370,17 @@ let start_over (devid, backend) =
   let ours = Fmt.str "device/vif/%d" devid in
   Xen_os.Xs.make () >>= fun xs ->
   let from before after =
-    Xen_os.Xs.transaction xs (fun h ->
-        (* never raises: that would leave the transaction open *)
-        Lwt.catch
-          (fun () ->
+    Lwt.catch
+      (fun () ->
+        Xen_os.Xs.transaction xs (fun h ->
             Xen_os.Xs.read h (ours ^ "/backend") >>= fun be ->
             Xen_os.Xs.read h (ours ^ "/state") >>= fun st ->
             if be = backend && Xen_os.Device_state.of_string st = before then
               Xen_os.Xs.write h (ours ^ "/state")
                 (Xen_os.Device_state.to_string after)
-              >|= fun () -> Ok true
-            else Lwt.return (Ok false))
-          (function
-            | Xs_protocol.Enoent _ -> Lwt.return (Ok false)
-            | e -> Lwt.return (Error e)))
-    >>= function
-    | Ok changed -> Lwt.return changed
-    | Error e -> Lwt.fail e
+              >|= fun () -> true
+            else Lwt.return_false))
+      (function Xs_protocol.Enoent _ -> Lwt.return_false | e -> Lwt.fail e)
   in
   let has_let_go () =
     Lwt.catch

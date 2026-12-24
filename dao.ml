@@ -194,46 +194,47 @@ let wait_vif_removed { ClientVif.domid; device_id } =
    hotplug scripts for a Linux backend. Each step looks at the state and
    changes it in one transaction, so a directory removed meanwhile is not
    recreated, and one that the toolstack has made again since (it is at
-   Initialising, which we never write, and online) is left to that vif. The
-   transaction's body never raises: Xs.transaction ends a transaction only
-   when its body returns, so an exception would leave it open in xenstored,
-   against this domain's transaction quota. *)
+   Initialising, which we never write, and online) is left to that vif. A step
+   that xenstored refuses is tried again, a few times: a directory that stayed
+   would make the toolstack's removal fail. *)
 let finish_vif_removal ~gone { ClientVif.domid; device_id } =
   let path = Fmt.str "backend/vif/%d/%d" domid device_id in
-  let failed ex =
-    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
-    Lwt.return `Gone
-  in
   let step ~last =
     Xen_os.Xs.make () >>= fun xs ->
     Xen_os.Xs.transaction xs (fun h ->
-        Lwt.catch
-          (fun () ->
-            let read key = Xen_os.Xs.read h (path ^ "/" ^ key) in
-            read "online" >>= fun online ->
-            read "state" >>= fun state ->
-            match Xen_os.Device_state.of_string state with
-            | _ when gone () -> Lwt.return `Gone
-            | Initialising when String.trim online <> "0" ->
-                Lwt.return `Made_again
-            | Closed when last -> Xen_os.Xs.rm h path >|= fun () -> `Gone
-            | Closed -> Lwt.return `Closed
-            | _ ->
-                Xen_os.Xs.write h (path ^ "/state")
-                  Xen_os.Device_state.(to_string Closed)
-                >|= fun () -> `Closed)
-          (function
-            | Xs_protocol.Enoent _ -> Lwt.return `Gone (* by the toolstack *)
-            | ex -> failed ex))
+        let read key = Xen_os.Xs.read h (path ^ "/" ^ key) in
+        read "online" >>= fun online ->
+        read "state" >>= fun state ->
+        match Xen_os.Device_state.of_string state with
+        | _ when gone () -> Lwt.return `Gone
+        | Initialising when String.trim online <> "0" ->
+            Lwt.return `Made_again
+        | Closed when last -> Xen_os.Xs.rm h path >|= fun () -> `Gone
+        | Closed -> Lwt.return `Closed
+        | _ ->
+            Xen_os.Xs.write h (path ^ "/state")
+              Xen_os.Device_state.(to_string Closed)
+            >|= fun () -> `Closed)
   in
-  let rec go ~last =
-    Lwt.catch (fun () -> step ~last) failed >>= function
+  let rec go ~tries ~last =
+    let next () = Mirage_sleep.ns (Duration.of_sec 1) in
+    Lwt.catch
+      (fun () -> step ~last)
+      (function
+        | Xs_protocol.Enoent _ -> Lwt.return `Gone (* by the toolstack *)
+        | ex -> Lwt.return (`Refused ex))
+    >>= function
     | `Gone -> Lwt.return_false
     | `Made_again -> Lwt.return_true
-    | `Closed ->
-        Mirage_sleep.ns (Duration.of_sec 1) >>= fun () -> go ~last:true
+    | `Closed -> next () >>= fun () -> go ~tries ~last:true
+    | `Refused ex ->
+        Log.warn (fun f ->
+            f "Cannot remove %s: %s%s" path (Printexc.to_string ex)
+              (if tries > 1 then "; trying again" else ""));
+        if tries > 1 then next () >>= fun () -> go ~tries:(tries - 1) ~last
+        else Lwt.return_false
   in
-  go ~last:false
+  go ~tries:5 ~last:false
 
 let watch_clients fn =
   let backend_vifs = "backend/vif" in

@@ -401,5 +401,4 @@ let () =
   starts "xenstored takes its time";
   removals "xenstored takes its time";
   stays "xenstored takes its time";
-  check (Printf.sprintf "no transaction was left open (%d)" !Xs.left_open) (!Xs.left_open = 0);
   exit (if !failures = 0 then 0 else 1)

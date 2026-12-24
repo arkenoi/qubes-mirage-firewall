@@ -1,0 +1,82 @@
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -86,7 +86,8 @@
+ 
+   (* Blocks until the frontend is ready, so a reconnect does not announce InitWait
+      into a frontend that is still closing.
+-     PATCH (qubes-mirage-firewall): this and the next fail with [Vif_removed]. *)
++     PATCH (qubes-mirage-firewall): a close of its that has had no answer yet
++     gets it here. This and the next fail with [Vif_removed]. *)
+   val wait_frontend_ready: id -> unit Lwt.t
+ 
+   (* PATCH (qubes-mirage-firewall): blocks until the frontend is in any
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -46,9 +46,10 @@
+ module Make(Xs: Xs_client_lwt.S) = struct
+   open S
+ 
+-  (* PATCH (qubes-mirage-firewall): a transaction whose function can fail. The
+-     client ends a transaction only after a function that has returned: one
+-     that raises would leave it open, and xenstored lets a domain have ten. *)
++  (* PATCH (qubes-mirage-firewall): a transaction whose function can fail: what
++     that raises is raised once the transaction has ended. ocaml-xenstore's
++     client leaves one open whose function raises, unless it is patched as ours
++     is, and xenstored lets a domain have ten. *)
+   let transaction xsc f =
+     Xs.transaction xsc (fun h ->
+         Lwt.catch
+@@ -277,15 +278,14 @@
+         | Xs_protocol.Enoent _ -> if closes then return () else fail S.Vif_removed
+         | e -> fail e)
+ 
+-  (* PATCH (qubes-mirage-firewall): blocks until the frontend is ready to be
+-     connected (see s.ml). init_backend writes InitWait whatever the frontend
+-     does, which livelocks a reconnect: a frontend still closing answers InitWait
+-     by writing Closing again. So wait for it, as xen-netback does. *)
+-  let wait_frontend_ready id =
+-    wait_frontend_state id (function
+-        | Xen_os.Device_state.Initialising | Initialised | Connected -> true
+-        | Unknown | InitWait | Closing | Closed | Reconfigured | Reconfiguring -> false)
+-    >|= ignore
++  (* PATCH (qubes-mirage-firewall): our own state, as xenstore has it *)
++  let backend_state id =
++    backend id >>= fun backend ->
++    Xs.make () >>= fun xsc ->
++    Lwt.catch
++      (fun () -> Xs.(immediate xsc (fun h -> read h (backend / "state"))))
++      (function Xs_protocol.Enoent _ -> fail S.Vif_removed | e -> fail e)
++    >|= Xen_os.Device_state.of_string
+ 
+   (* PATCH (qubes-mirage-firewall): walks the backend out of a connection, or of
+      an offer of one, as xen-netback does, for a frontend found in state [was].
+@@ -306,6 +306,27 @@
+     >>= fun () ->
+     set_backend_state id Closed
+ 
++  (* PATCH (qubes-mirage-firewall): blocks until the frontend is ready to be
++     connected (see s.ml). init_backend writes InitWait whatever the frontend
++     does, which livelocks a reconnect: a frontend still closing answers InitWait
++     by writing Closing again. So wait for it, as xen-netback does.
++
++     A close that it has begun is answered first if our own state is not Closed:
++     it began while nobody served the vif, or one of our requests was refused at
++     the end of the connection before. A frontend that waits for our Closing and
++     our Closed, as Windows' does, would wait for them for ever, and we for it. *)
++  let wait_frontend_ready id =
++    let open Xen_os.Device_state in
++    let ready = function Initialising | Initialised | Connected -> true | _ -> false in
++    let closing = function Closing | Closed -> true | _ -> false in
++    wait_frontend_state id (fun state -> ready state || closing state) >>= fun was ->
++    if ready was then return ()
++    else
++      backend_state id >>= fun ours ->
++      begin if ours = Closed then return () else close_backend id was end
++      >>= fun () ->
++      wait_frontend_state id ready >|= ignore
++
+   let read_frontend_configuration id =
+     frontend id
+     >>= fun frontend ->
