@@ -14,7 +14,10 @@
   into commands dom0 runs as root, and checked the image only in the qube that downloaded it.
   test/salt/run.py tests it.
 * Library patches are carried in patches/ and applied to the fetched sources by
-  scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz); test/unit/run.sh runs the
+  scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz). A patched library is known by
+  the hashes of the patches and of the files they changed, checked before every build: one that
+  was changed or put back since is refused, not built without its patches (it was, if its stamp
+  file was still there); test/patch-libs/run.sh tests it. test/unit/run.sh runs the
   packet path's unit tests against a configured build tree.
 * Rings: count the shared indices modulo 2^32 (a ring stopped, looping, after 2^32 slots),
   notify the peer only when something was pushed (each wake-up sent the netvm or the client a
