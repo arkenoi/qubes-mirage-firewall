@@ -9,7 +9,9 @@ type limited = { mutable next : int64; mutable suppressed : int }
 
 (** The same for all that one neighbour can cause: a line a minute for each
     [kind], so that what is frequent and harmless does not hide the rest. The
-    kinds are the few that the code names. *)
+    kinds are the few that the code names, and the numbers of a client's rules
+    whose name does not resolve: with very many of those, whatever comes after
+    the first 64 kinds shares one line a minute (see [of_kind]). *)
 type drops = (string, limited) Hashtbl.t
 
 (** An Ethernet interface. *)
