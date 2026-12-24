@@ -379,7 +379,7 @@ let new_rules () =
 let waits_for_dns () =
   let p = List.hd protocols in
   let addr = ip "10.137.0.22" and to_ = ip "10.137.0.23" in
-  let while_waiting what ?(sent = 0) change =
+  let while_waiting what ?(sent = 0) ?(two_vifs = false) change =
     in_world (fun w ->
         let answer, answered = Lwt.wait () in
         let arrives dom =
@@ -387,6 +387,8 @@ let waits_for_dns () =
             ~serve:(fun vif ip -> Dispatcher.add_client Mtime_clock.elapsed_ns (fun _ -> answer) [] ~router:w.router vif ip ()
                        ~cleanup_tasks:(Cleanup.create ())) [] in
         client_leaves w w.b;
+        let other = lazy (arrives dom_b3) in
+        if two_vifs then ignore (Lazy.force other);
         w.b <- arrives dom_b2;
         let b = w.b and rules = [ "action=accept dsthost=example.com" ] in
         set_rules w b rules;
@@ -395,7 +397,7 @@ let waits_for_dns () =
         let connections = My_nat.sizes w.router.nat in
         ask ();
         nothing w "a packet that waits for the address of a dsthost";
-        change w b arrives;
+        change w b other;
         forget w;
         Lwt.wakeup_later answered (Ok (60l, Ipaddr.V4.Set.singleton to_));
         turn w;
@@ -406,7 +408,10 @@ let waits_for_dns () =
   while_waiting "nothing changes" ~sent:1 (fun _ _ _ -> ());
   while_waiting "the client may do nothing any more" (fun w b _ -> set_rules w b drop_all);
   while_waiting "the client has left" (fun w b _ -> client_leaves w b);
-  while_waiting "the client has come back" (fun w b arrives -> client_leaves w b; w.b <- arrives dom_b3; turn w);
+  while_waiting "the client has come back" (fun w b other -> client_leaves w b; w.b <- Lazy.force other; turn w);
+  (* an HVM's two: the rules of the vif that is left are the ones that count *)
+  while_waiting "one of the client's two vifs has gone, and it may do nothing any more" ~two_vifs:true (fun w b other ->
+      client_leaves w b; w.b <- Lazy.force other; set_rules w w.b drop_all);
   while_waiting "a client comes up where it goes" (fun w _ _ ->
       w.b <- client_arrives w.router ~dom:dom_b4 ~ip:to_ ~mac:(mac "00:16:3e:5e:6c:17") ~gso:true drop_all;
       turn w);

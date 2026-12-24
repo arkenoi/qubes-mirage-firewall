@@ -35,6 +35,8 @@
   when its last vif has gone, and when a new one is connected; the next client with its address
   could get their answers. A packet that waits for the address of a rule's dsthost while the
   rules change is dropped; it opened a connection that the new rules were never asked about.
+  So is one that waits when its vif goes and the client has another vif with that address, as an
+  HVM can: it was asked about by the rules as they had been when the first vif went.
 * NAT: the ports are drawn from a random seed of each boot. They were the same ones in the same
   order after every start of the firewall.
 * The firewall's own DNS queries (for rules with a dsthost): the port of a query is never one

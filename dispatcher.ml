@@ -803,7 +803,11 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
         update Qubes.DB.KeyMap.empty [])
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
   in
-  Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
+  Cleanup.on_cleanup cleanup_tasks (fun () ->
+      Lwt.cancel qubesdb_updater;
+      (* nobody follows this vif's rules any more: a packet of it that still
+         waits for a name must not go out by those of now *)
+      iface#set_rules Qubes.DB.KeyMap.empty);
 
   let fixed_arp = Client_eth.ARP.create ~net:client_eth iface in
   let fragment_cache = fragment_cache (Ipaddr.V4.to_string client_ip) in
