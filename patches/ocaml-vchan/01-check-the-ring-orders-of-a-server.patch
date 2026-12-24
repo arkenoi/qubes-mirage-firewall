@@ -1,0 +1,46 @@
+diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
+--- a/lib/endpoint.ml
++++ b/lib/endpoint.ml
+@@ -405,10 +405,16 @@
+   let mapping = M.map ~domid ~grant:(M.grant_of_int32 (Int32.of_string gntref)) ~rw:true in
+   let v = Io_page.to_cstruct (M.buf_of_mapping mapping) in
+ 
+-  Location.of_order (get_lo v)
+-  >>|= fun lo ->
+-  Location.of_order (get_ro v)
+-  >>|= fun ro ->
++  (* PATCH (qubes-mirage-firewall): a page whose orders are refused is
++     unmapped again. The grant references of the others fit in it: 256 for
++     each ring at most, Location.max_order. *)
++  let orders =
++    match Location.of_order (get_lo v), Location.of_order (get_ro v) with
++    | Ok lo, Ok ro -> Ok (lo, ro)
++    | Error e, _ | _, Error e -> M.unmap mapping; Error e
++  in
++  orders
++  >>|= fun (lo, ro) ->
+   let nb_left_pages = Location.to_length lo / 4096 in
+   let nb_right_pages = Location.to_length ro / 4096 in
+ 
+diff -ruN a/lib/location.ml b/lib/location.ml
+--- a/lib/location.ml
++++ b/lib/location.ml
+@@ -36,10 +36,17 @@
+   | Within_shared_page Second -> 11
+   | External n -> n + 12
+ 
++(* PATCH (qubes-mirage-firewall): a client reads the orders from the page the
++   server shares, and allocated one entry for each page of a ring before
++   anything was checked: 2 GB for an order of 40. 20, rings of 1 MB, is the
++   most this library offers as a server ([all] below) and the most that
++   libxenvchan accepts (MAX_RING_SHIFT). *)
++let max_order = 20
++
+ let of_order = function
+   | 10 -> Ok (Within_shared_page First)
+   | 11 -> Ok (Within_shared_page Second)
+-  | n when n >= 12 -> Ok (External (n - 12))
++  | n when n >= 12 && n <= max_order -> Ok (External (n - 12))
+   | x -> Error (`Msg (Printf.sprintf "Invalid ring order: %d" x))
+ 
+ (* in increasing order of bytes *)

@@ -175,6 +175,12 @@
   hand, and when only the device was taken away it waited for ever for one that was gone (patch
   33). It says "still no uplink" after 10 s and then once an hour. A try that fails gives back
   its rings and its event channel.
+* qrexec: commands are taken only from dom0 (patches/mirage-qubes/02). For a call that dom0 let
+  another qube make, the firewall mapped the pages that qube shared and read its messages before
+  it looked at the command, which it does not know anyway. A ring order above 20 in a vchan's
+  shared page is refused (patches/ocaml-vchan/01; one of 40 asked for 2 GB), a message longer
+  than its protocol has ends its vchan, and a vchan's end that is closed is not touched any more
+  (patches/ocaml-vchan/02).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
