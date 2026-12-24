@@ -197,9 +197,32 @@ let refused k =
       all_arrives ~seq:9000 ~from ~upto packets);
   verdict "the copy into page %d of an aggregated frame refused: that one is an error, and what follows it arrives" k
 
+let bytes n = String.init n stream
+
+(* A merged frame of the server's with a flag that a segment made of it must
+   not repeat. Linux merges none of those: such a frame goes on as one frame or
+   not at all, whatever its descriptor says. *)
+let flagged ~gso (what, flags) =
+  in_world ~gso ~blank:true ~client_gso:false (fun w ->
+      List.iteri (fun i (mss, segments) ->
+          let fl = to_server w ~sport:(41000 + i) ~from:(fun w -> w.b) in
+          w.b.p.got <- [];
+          let data = bytes (mss * segments) in
+          Nv.send ~flags:1 ~gso_size:mss w.nv
+            (tcp_frame ~options:timestamps ~macs:(mac_fu, mac_nvb) ~src:server ~dst:fw_ip ~sport:443 ~dport:fl.nat ~seq:9000
+               ~ack:(fl.isn + 1) ~flags data);
+          turn w;
+          let short = mss * segments < 1448 in
+          match polled w.b with
+          | [ p ] when String.sub p.bytes (headers p.bytes) (payload p.bytes) = data && (p.mss = 0 || not short) -> ()
+          | [] when not (short || gso) -> ()
+          | l -> bad "%d segments of %d: %d frames, of %s bytes" segments mss (List.length l)
+                   (String.concat ", " (List.map (fun (p : W.packet) -> string_of_int (payload p.bytes)) l)))
+        [ (536, 2); (1448, 4) ]);
+  verdict "a merged frame with %s set, to %s: not cut" what (client ~gso ~blank:true)
+
 (* ---- packets that are longer than the link and no TCP ---- *)
 
-let bytes n = String.init n stream
 let ids = ref 0
 
 let packet ?ip_options ~macs ~src ~dst ~proto payload =
@@ -323,6 +346,7 @@ let () =
           (* a server behind a tunnel *)
           List.iter (downloads ~server:1400 ~gso ~blank:true ~said) [ fast; slow; ("with IP options", timestamps, Some nops) ]));
   List.iter refused [ 0; 2; 4 ];
+  both (fun gso -> List.iter (flagged ~gso) [ ("URG", 0x30); ("RST", 0x14); ("SYN", 0x12) ]);
   both (fun gso ->
       let answers = ("UDP answers", fun w -> udp_answer w) in
       List.iter (fun link ->
