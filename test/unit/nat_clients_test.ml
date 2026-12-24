@@ -393,7 +393,18 @@ let gone () =
       leaves c;
       forget w;
       List.iter (fun (p, nat) -> still_has w d p 40000 nat) d's;
+      (* it shuts down, and all its rules are removed before its vif is *)
+      client_leaves w d;
+      set_rules w d [];
+      let e = arrives dom_b2 in
       leaves d;
+      forget w;
+      List.iter (fun (p, nat) ->
+          from_uplink w ~proto:p.proto (p.back ~src:server ~dst:fw_ip nat);
+          nothing w "the answer to the %s its last vif has sent" p.name;
+          from_client w e ~dst:server ~proto:p.proto (p.out ~src:addr ~dst:server 40000);
+          nothing w "the %s its last vif has sent, when it has no rules" p.name) d's;
+      leaves e;
       if My_nat.sizes w.router.nat <> sizes then bad "the last one's connections are still there";
       List.iter (fun (p, nat) -> still_has w w.a p 40000 nat) a's;
       w.b <- b);
