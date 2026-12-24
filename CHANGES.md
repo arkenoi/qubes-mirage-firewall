@@ -132,6 +132,9 @@
   It could connect just before that and take it for a netvm that can do nothing: with
   --client-gso no aggregated frames went to that netvm any more, and the firewall computed the
   checksums that were left to the netvm.
+* A client can no longer fill the firewall's memory by writing its own frontend's state
+  (patches/ocaml-xenstore/01). The firewall watches that key for as long as the client is there,
+  and every write left 232 bytes behind for good.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

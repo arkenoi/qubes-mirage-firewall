@@ -75,6 +75,13 @@
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
+; the xenstore client, as patched in duniverse/
+(executable
+ (name xs_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules xs_test)
+ (libraries lwt lwt.unix xenstore xenstore.client))
+
 ; mirage-xen's grant table stubs, as patched in duniverse/, built for the
 ; host: only the checks they make before a hypercall are run
 (copy_files stubs/gnttab_host.c)
@@ -97,6 +104,7 @@
   (progn
    (run ./ring_test.exe)
    (run ./gnttab_stub_test.exe)
+   (run ./xs_test.exe)
    (run ./netif_test.exe)
    (run ./netif_gso_test.exe)
    (run ./waiting_test.exe)
