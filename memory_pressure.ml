@@ -31,8 +31,9 @@ let status () =
    be counted: with [custom_major_ratio] = 1 a bigarray of 1/150 of the heap
    counts as a whole cycle. The advance is 6 * before at most (three cycles
    that each mark and sweep the heap), and a cycle is 1.45 * after (at
-   space_overhead = 120). A few blocks too many cost time, not memory.
-   bound: 64 blocks of 1/150 of the heap each, garbage at once *)
+   space_overhead = 120). A few blocks too many cost time, not memory: a minor
+   collection behind each frees it before the next is made.
+   bound: 64 blocks of 1/150 of the heap each, one at a time *)
 let forced gc () =
   let heap_bytes () = (Gc.quick_stat ()).Gc.heap_words * (Sys.word_size / 8) in
   let before = heap_bytes () in
@@ -45,19 +46,22 @@ let forced gc () =
       Gc.set { settings with Gc.custom_major_ratio = 1; custom_minor_max_size = 0 };
       try
         for _ = 1 to min 64 ((600 * before / (145 * after)) + 1) do
-          ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout ((after / 150) + 1)))
+          ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout ((after / 150) + 1)));
+          Gc.minor ()
         done
       with Out_of_memory -> ())
 
-(* The check made for every forwarded packet. Below [fraction] percent of
-   the heap free it used to run Gc.full_major for every packet (mirage-qubes'
-   Misc.check_memory), so a firewall short of memory spent its time in
-   full collections. A collection now runs at most once per [interval]; in
-   between, a packet gets the verdict of the last one: dropped if it did not
-   free enough, forwarded if it did - but forwarded only while free memory
-   stays above half of [fraction]. Below that floor the earlier collection
-   says nothing about now: collect again, at most once per [recheck], and
-   drop in between.
+(* The check made for every frame before there is a buffer for it, and once
+   more on the way of those the slow path forwards. While no more than
+   [fraction] percent of the heap are free only a collection can let one
+   through. It used to run for every packet (mirage-qubes' Misc.check_memory),
+   so a firewall short of memory spent its time in full collections. Now the
+   next one waits for [recheck] after one that freed enough, for [interval]
+   after one that did not, and what comes in between is dropped. Nothing is
+   let through on the strength of an earlier collection: what is left then is
+   what the collector needs itself. A minor collection can ask for as much as
+   the whole minor heap, 2 MB, at once, and the unikernel ends if it does not
+   get them.
 
    The memory looked at here is malloc's. What a collection frees in OCaml's
    heap stays with OCaml, and only a compaction gives it back: without one, a
@@ -67,39 +71,36 @@ let forced gc () =
 let critical_drops = ref 0
 
 let checker ~fraction ~interval ~recheck ~compaction ~now ~stat ~collect ~compact =
-  let above percent { Xen_os.Memory.free_words; heap_words; _ } =
-    free_words * 100 > heap_words * percent
+  let enough () =
+    let { Xen_os.Memory.free_words; heap_words; _ } = stat () in
+    free_words * 100 > heap_words * fraction
   in
-  let floor = fraction / 2 in
-  let last = ref None and compacted = ref None and verdict = ref `Ok in
+  let last = ref None and compacted = ref None and pause = ref recheck in
   fun () ->
-    let s = stat () in
-    if above fraction s then `Ok
+    if enough () then `Ok
     else begin
       let t = now () in
       let since = function Some l -> Int64.sub t l | None -> Int64.max_int in
-      let v =
-        if
-          since !last >= interval
-          || (!verdict = `Ok && since !last >= recheck && not (above floor s))
-        then begin
+      let freed =
+        since !last >= !pause
+        && begin
           collect ();
-          if (not (above fraction (stat ()))) && since !compacted >= compaction then begin
+          if (not (enough ())) && since !compacted >= compaction then begin
             compact ();
             compacted := Some (now ())
           end;
           (* the time after it: a collection may take longer than [recheck] *)
           last := Some (now ());
-          verdict := if above fraction (stat ()) then `Ok else `Memory_critical;
-          !verdict
+          let freed = enough () in
+          pause := if freed then recheck else interval;
+          freed
         end
-        else
-          match !verdict with
-          | `Ok when not (above floor s) -> `Memory_critical
-          | v -> v
       in
-      (match v with `Memory_critical -> incr critical_drops | `Ok -> ());
-      v
+      if freed then `Ok
+      else begin
+        incr critical_drops;
+        `Memory_critical
+      end
     end
 
 let check_packet =

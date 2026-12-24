@@ -315,9 +315,8 @@
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
-  packet. It now runs at most ten a second; packets in between get the last one's verdict
-  (dropped if it did not free enough), a verdict to forward only while more than 10% is free
-  (below that, another collection, at most one every 10 ms).
+  packet. It now runs one at most every 10 ms, and every 100 ms while they do not free enough;
+  a packet that comes in between is dropped.
 * A firewall that had been short of memory once could go on dropping every packet after the
   shortage was over, until it was restarted, or run out of memory altogether. What a collection
   frees stays with OCaml, and the check only counts what OCaml has given back: where a

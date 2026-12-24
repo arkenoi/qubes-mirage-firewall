@@ -1,7 +1,7 @@
-(* Memory_pressure.checker: while memory is short, at most one full collection
-   per interval, and in between the last collection's verdict, unless free
-   memory has fallen below half the threshold since; and a compaction, more
-   rarely, where a collection does not free enough. *)
+(* Memory_pressure.checker: while memory is short a packet is forwarded only
+   behind a collection that has freed enough, the next one comes 10 ms after
+   such a one and 100 ms after one that has not; and a compaction, more rarely,
+   where a collection does not free enough. *)
 
 let failures = ref 0
 let check name ok =
@@ -45,24 +45,30 @@ let () =
   check "memory: a collection that frees enough lets packets through" (w.packet () = `Ok && w.collections = 3);
   check "memory: drops counted" (!Memory_pressure.critical_drops = 1001)
 
-(* After a collection that freed enough, its verdict holds only while free
-   memory stays above half the threshold. *)
+(* A collection that freed enough says nothing about the time when memory is
+   short again. *)
 let () =
   let w = world () in
   w.free <- 10; w.frees <- 15;
-  check "memory floor: a collection frees enough" (w.packet () = `Ok && w.collections = 1);
-  w.clock <- ms 50; w.free <- 15;
-  check "memory floor: above half the threshold, no collection, forwarded" (w.packet () = `Ok && w.collections = 1);
+  check "memory again: a collection frees enough" (w.packet () = `Ok && w.collections = 1);
+  w.clock <- ms 9; w.free <- 20; w.frees <- 0;
+  check "memory again: at the limit 9 ms on: dropped, no collection yet" (w.packet () = `Memory_critical && w.collections = 1);
+  w.free <- 21;
+  check "memory again: above it, forwarded" (w.packet () = `Ok && w.collections = 1);
+  w.clock <- ms 10; w.free <- 20; w.frees <- 1;
+  check "memory again: at the limit 10 ms on, a collection that frees enough" (w.packet () = `Ok && w.collections = 2);
   w.clock <- ms 90; w.free <- 1; w.frees <- 0;
   let v = packets w 1000 in
-  check (Printf.sprintf "memory floor: below it, a collection within the 100 ms (%d)" w.collections) (w.collections = 2);
-  check "memory floor: which freed nothing, so 1000 packets dropped" (dropped v);
-  w.clock <- ms 200; w.free <- 10; w.frees <- 15;
-  check "memory floor: later, a collection that frees enough" (w.packet () = `Ok && w.collections = 3);
+  check (Printf.sprintf "memory again: below it, a collection within the 100 ms (%d)" w.collections) (w.collections = 3);
+  check "memory again: which freed nothing, so 1000 packets dropped" (dropped v);
+  w.clock <- ms 189; w.free <- 10; w.frees <- 15;
+  check "memory again: 99 ms on: dropped, no collection yet" (w.packet () = `Memory_critical && w.collections = 3);
+  w.clock <- ms 190;
+  check "memory again: 100 ms on, a collection that frees enough" (w.packet () = `Ok && w.collections = 4);
   w.clock <- ms 201; w.free <- 5; w.frees <- 0;
-  check "memory floor: below it 1 ms on: dropped, no collection yet" (w.packet () = `Memory_critical && w.collections = 3);
-  w.clock <- ms 211;
-  check "memory floor: 10 ms on, another collection" (w.packet () = `Memory_critical && w.collections = 4)
+  check "memory again: 11 ms on, another one, which does not" (w.packet () = `Memory_critical && w.collections = 5);
+  w.clock <- ms 212;
+  check "memory again: 11 ms on: dropped, no collection" (w.packet () = `Memory_critical && w.collections = 5)
 
 (* A collection that takes longer than the 10 ms: the packets behind it do not
    get one each. *)
@@ -72,10 +78,10 @@ let () =
   ignore (w.packet ());
   w.free <- 5; w.frees <- 0;
   let v = packets w 100 in
-  check (Printf.sprintf "memory floor: 100 packets behind a collection of 30 ms, no other yet (%d)" (w.collections - 1))
+  check (Printf.sprintf "memory again: 100 packets behind a collection of 30 ms, no other yet (%d)" (w.collections - 1))
     (dropped v && w.collections = 1);
   w.clock <- Int64.add w.clock (ms 10);
-  check "memory floor: 10 ms after its end, the next" (w.packet () = `Memory_critical && w.collections = 2)
+  check "memory again: 10 ms after its end, the next" (w.packet () = `Memory_critical && w.collections = 2)
 
 (* What only a compaction gives back. *)
 let () =
