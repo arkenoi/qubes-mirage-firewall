@@ -29,7 +29,9 @@ let finish_vif_removal _ = Lwt.return_unit
 (* a test says which vifs there are by calling this *)
 let vifs_changed : (Ipaddr.V4.t VifMap.t -> unit Lwt.t) ref = ref (fun _ -> Lwt.return_unit)
 let watch_clients fn = vifs_changed := fn; never ()
-let read_network_config _ = never ()
+(* what a test says QubesDB has about our netvm *)
+let network_config : network_config option ref = ref None
+let read_network_config _ = match !network_config with Some c -> Lwt.return c | None -> never ()
 let print_network_config _ = ()
 let set_iptables_error _ _ = Lwt.return_unit
 

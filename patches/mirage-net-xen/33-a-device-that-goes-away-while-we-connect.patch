@@ -1,0 +1,120 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1209,9 +1209,25 @@
+       event_channel = string_of_int (Xen_os.Eventchn.to_int transport.evtchn);
+       feature_requests = Features.supported;
+     } in
+-    C.write_frontend_configuration id front_conf >>= fun () ->
+-    C.connect id >>= fun () ->
+-    C.wait_until_backend_connected backend_conf >>= fun () ->
++    Lwt.catch
++      (fun () ->
++        C.write_frontend_configuration id front_conf >>= fun () ->
++        C.connect id >>= fun () ->
++        C.wait_until_backend_connected id backend_conf)
++      (fun ex ->
++        (* PATCH (qubes-mirage-firewall): the backend went away while we
++           connected. Whoever asked tries again with the next one: this
++           one's port and what it was granted, the two rings, are taken
++           back. *)
++        close transport;
++        (match transport.ending with
++         | Front front ->
++           let gnts = front.ring_grants in
++           front.ring_grants <- [];
++           Unified_RX_Ops.end_grants gnts
++         | Back _ -> ());
++        Xen_os.Eventchn.unbind h transport.evtchn;
++        Lwt.fail ex) >>= fun () ->
+     (* packets are dropped until listen is called *)
+     Log.info (fun f -> f "[Frontend] Connected to backend dom:%d/vif:%d"
+       backend_id vif_id);
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -60,7 +60,8 @@
+   val disconnect_backend: id -> unit Lwt.t
+   (** Delete the backend directory. *)
+ 
+-  val wait_until_backend_connected: backend_configuration -> unit Lwt.t
++  val wait_until_backend_connected: id -> backend_configuration -> unit Lwt.t
++  (** Fails when the device goes away before, or gets another backend. *)
+ 
+   val read_backend: id -> backend_configuration Lwt.t
+ 
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -272,11 +272,22 @@
+       )
+     )
+ 
+-  let wait_until_backend_connected conf =
++  (* PATCH (qubes-mirage-firewall): fails when the device is taken away, or is
++     another backend's, before the two are connected. The backend's state then
++     never changes any more, and we waited for it for ever. (Of a backend
++     whose domain has died the state cannot be read, EACCES, which fails as
++     well.) A backend that is Closing or Closed is waited for: Linux's
++     netback leaves both for a frontend that is Connected. *)
++  let wait_until_backend_connected id conf =
++    frontend id >>= fun frontend ->
+     Xs.make () >>= fun xsc ->
+     Xs.wait xsc (fun h ->
+       Lwt.catch
+         (fun () ->
++          Xs.read h (frontend / "backend") >>= fun backend ->
++          if backend <> conf.backend then
++            fail (Xs_protocol.Error (Printf.sprintf "%s has another backend now, %s" (id_to_string id) backend))
++          else
+           Xs.read h (conf.backend / "state") >>= fun state ->
+           let open Xen_os.Device_state in
+           match of_string state with
+@@ -291,7 +302,8 @@
+           | Reconfiguring -> fail Xs_protocol.Eagain
+         )
+         (function
+-          | Xs_protocol.Enoent _ -> fail Xs_protocol.Eagain
++          | Xs_protocol.Enoent path ->
++            fail (Xs_protocol.Error (Printf.sprintf "%s is gone: no %s" (id_to_string id) path))
+           | ex -> fail ex
+         )
+     )
+@@ -340,32 +352,19 @@
+     Xs.make ()
+     >>= fun xsc ->
+     Xs.(immediate xsc (fun h ->
+-      (* [safe_read] waits for the path to exists before reading it *)
+-      let safe_read path =
+-         Xs.wait xsc (fun h ->
+-           Lwt.catch
+-             (fun () ->
+-               Xs.read h path
+-             )
+-             (function
+-               | Xs_protocol.Enoent _
+-               | Xs_protocol.Invalid
+-               | Xs_protocol.Eagain -> fail Xs_protocol.Eagain
+-               | Xs_protocol.Eexist -> fail Xs_protocol.Eexist
+-               | ex -> fail ex
+-             )
+-         )
+-      in
++      (* PATCH (qubes-mirage-firewall): a device that is not there fails here.
++         The wait for one that went away just now was for ever, if the next
++         one has another id: who connects looks for its device first. *)
+       begin match id with
+       | `Client _ -> read h "domid" >>= read_int
+       | `Server (frontend_id, _) -> return frontend_id
+       end
+       >>= fun frontend_id ->
+-      safe_read (frontend / "backend-id")
++      read h (frontend / "backend-id")
+       >>= fun backend_id ->
+       read_int backend_id
+       >>= fun backend_id ->
+-      safe_read (frontend / "backend")
++      read h (frontend / "backend")
+       >>= fun backend ->
+       read_features `Server backend
+       >>= fun features_available ->
