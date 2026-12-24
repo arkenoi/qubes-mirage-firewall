@@ -181,7 +181,7 @@ type uplink = {
   eth : Eth.t;
   arp : Arp.t;
   interface : interface;
-  mutable fragments : Fragments.Cache.t;
+  fragments : Fragment_cache.t;
   ip : I.t;
   udp : U.t;
   vif : string; (* our network device in xenstore, e.g. device/vif/0 *)
@@ -265,6 +265,27 @@ let resolve t = function
   | `Firewall -> Ipaddr.V4 t.config.our_ip
   | `NetVM -> Ipaddr.V4 t.config.netvm_ip
   | #Client_eth.host as host -> Client_eth.resolve t.clients host
+
+(* The check made before a packet is forwarded, or a fragment kept. If memory is
+   short, the fragments kept so far go: whoever sends them has to send nothing
+   more to hold on to that memory. *)
+let check_memory () =
+  let v = Memory_pressure.check_packet () in
+  if v = `Memory_critical then Fragment_cache.clear_all ();
+  v
+
+(* Whether a packet from the netvm may say it comes from [src] *)
+let is_outside t src =
+  match classify t (Ipaddr.V4 src) with `External _ | `NetVM -> true | _ -> false
+
+(* What fragments [who] sends and what becomes of them: see Fragment_cache *)
+let fragment_cache who =
+  let drops = limited () in
+  Fragment_cache.create ~dropped:(fun why ->
+      limited_log drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+          Log.warn (fun f ->
+              f "dropped an IPv4 fragment from %s: %s (%d more since the last such message)"
+                who why suppressed)))
 
 (* Transmission *)
 
@@ -483,7 +504,7 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
       in
       if not source_ok then None
       else
-        match Memory_pressure.check_packet () with
+        match check_memory () with
         | `Memory_critical -> Some Lwt.return_unit
         | `Ok -> (
             match My_nat.lookup_tcp t.nat (c.src, c.dst, (c.src_port, c.dst_port)) with
@@ -509,7 +530,7 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
                     Some (iface#write_ipv4 ~csum ~gso_size ~len ip))))
 
 let ipv4_from_netvm ~gso_size t packet =
-  match Memory_pressure.check_packet () with
+  match check_memory () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
       let (`IPv4 (ip, _transport)) = packet in
@@ -535,7 +556,7 @@ let ipv4_from_netvm ~gso_size t packet =
       )
 
 let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
-  match Memory_pressure.check_packet () with
+  match check_memory () with
   | `Memory_critical -> Lwt.return_unit
   | `Ok -> (
       (* Check for existing NAT entry for this packet *)
@@ -590,9 +611,19 @@ let client_handle_arp ~fixed_arp ~(iface : #interface) request =
     not 0. *)
 let client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_servers packet
     =
-  let cache', r = Nat_packet.of_ipv4_packet !cache ~now:(get_ts ()) packet in
-  cache := cache';
-  match r with
+  let from_client src = src = iface#other_ip
+  (* This can occurs when used with *BSD as netvm (and a gateway is set) *)
+  and from_netvm = iface#other_ip = router.config.netvm_ip in
+  let incorrect_source src =
+    Log.warn (fun f ->
+        f "Incorrect source IP %a in IP packet from %a (dropping)"
+          Ipaddr.V4.pp src Ipaddr.V4.pp iface#other_ip)
+  in
+  let accept src =
+    if from_client src || (from_netvm && is_outside router src) then check_memory () = `Ok
+    else (incorrect_source src; false)
+  in
+  match Fragment_cache.input cache ~now:(get_ts ()) ~accept packet with
   | Error e ->
       Log.warn (fun f ->
           f "Ignored unknown IPv4 message: %a" Nat_packet.pp_error e);
@@ -601,15 +632,11 @@ let client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_serv
   | Ok (Some packet) ->
       let (`IPv4 (ip, _)) = packet in
       let src = ip.Ipv4_packet.src in
-      if src = iface#other_ip then
+      if from_client src then
         ipv4_from_client ~gso_size dns_client dns_servers router ~src:iface packet
-      else if iface#other_ip = router.config.netvm_ip then
-        (* This can occurs when used with *BSD as netvm (and a gateway is set) *)
-        ipv4_from_netvm ~gso_size router packet
+      else if from_netvm then ipv4_from_netvm ~gso_size router packet
       else (
-        Log.warn (fun f ->
-            f "Incorrect source IP %a in IP packet from %a (dropping)"
-              Ipaddr.V4.pp src Ipaddr.V4.pp iface#other_ip);
+        incorrect_source src;
         Lwt.return_unit)
 
 let aggregate_drops = limited ()
@@ -670,7 +697,8 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel qubesdb_updater);
 
   let fixed_arp = Client_eth.ARP.create ~net:client_eth iface in
-  let fragment_cache = ref (Fragments.Cache.empty (256 * 1024)) in
+  let fragment_cache = fragment_cache (Ipaddr.V4.to_string client_ip) in
+  Cleanup.on_cleanup cleanup_tasks (fun () -> Fragment_cache.clear fragment_cache);
   let listener =
     Lwt.catch
       (fun () ->
@@ -941,6 +969,7 @@ let send_dns_client_query t ~src_port ~dst ~dst_port buf =
    twice. *)
 let disconnect_uplink uplink =
   uplink.let_go ();
+  Fragment_cache.clear uplink.fragments;
   U.disconnect uplink.udp >>= fun () ->
   I.disconnect uplink.ip >>= fun () ->
   Arp.disconnect uplink.arp >>= fun () ->
@@ -975,14 +1004,12 @@ let rec uplink_listen get_ts dns_responses router =
                 with
                 | Some sent -> sent
                 | None ->
-                (* The slow path gets a copy: it can keep parts of a packet
-                   beyond this frame (the reassembly cache keeps an IPv4
-                   fragment's payload until the rest comes), and the page
-                   goes back to the netvm once this returns. The fast path
-                   above keeps nothing: it rewrites the frame where it lies
-                   and copies it into the client's frame before its promise
-                   resolves. A frame above a page came in several and is a
-                   copy already. *)
+                (* The slow path gets a copy, so that nothing in it has to
+                   know that the page goes back to the netvm once this
+                   returns. The fast path above keeps nothing: it rewrites
+                   the frame where it lies and copies it into the client's
+                   frame before its promise resolves. A frame above a page
+                   came in several and is a copy already. *)
                 let frame =
                   let len = Cstruct.length frame in
                   if len > 4096 then frame
@@ -995,12 +1022,10 @@ let rec uplink_listen get_ts dns_responses router =
                 in
                 Eth.input uplink.eth ~arpv4:(Arp.input uplink.arp)
                   ~ipv4:(fun ip ->
-                    let cache, r =
-                      Nat_packet.of_ipv4_packet uplink.fragments
-                        ~now:(get_ts ()) ip
-                    in
-                    uplink.fragments <- cache;
-                    match r with
+                    let accept src = is_outside router src && check_memory () = `Ok in
+                    match
+                      Fragment_cache.input uplink.fragments ~now:(get_ts ()) ~accept ip
+                    with
                     | Error e ->
                         Log.warn (fun f ->
                             f "Ignored unknown IPv4 message from uplink: %a"
@@ -1085,7 +1110,7 @@ let connect ~client_gso ?(devid = 0) config =
   let interface =
     new netvm_iface eth net netvm_mac ~my_ip ~other_ip:config.Dao.netvm_ip
   in
-  let fragments = Fragments.Cache.empty (256 * 1024) in
+  let fragments = fragment_cache "the uplink" in
   read_vif_backend vif >>= fun backend ->
   Log.info (fun f -> f "uplink connected on %s (backend %s)" vif backend);
   let since = Mirage_mtime.elapsed_ns () in

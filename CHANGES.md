@@ -156,6 +156,14 @@
   UDP datagram or a ping with more than 1,476 bytes of data never reached a Windows client. And
   the first fragment carries a multiple of 8 bytes, whatever the link's MTU and the IP options
   (patches/mirage-nat/01): with a remainder in it no one could put the packet together.
+* Fragments that wait for the rest of their packet are bounded, by number, size and time
+  (fragment_cache.ml): 64 packets and 256 KB for a client and as much for the uplink, 1 MB for
+  all of them together, 10 seconds for a packet whether another fragment comes or not. A
+  fragment counts with what it takes to keep it, and is copied out of its frame. Over a limit
+  the oldest packet of that neighbour goes, or of the one that holds the most, never another's.
+  Fragments without payload are dropped, and so are, before anything of them is kept, those
+  from an address that is not the sender's. When memory is short all of it is let go. Before,
+  only the bytes of payload were counted, and one client could fill the firewall's memory.
 * test/unit/gro_replay.ml: the receive slots a mirage netvm (qubes-mirage-net's software GRO
   and netback) writes, recorded in test/unit/data/corenet-gro.cap, written into the uplink's
   real netfront slot for slot and followed through the fast and slow paths and the netback to
@@ -194,6 +202,9 @@
   byte, how many requests a frame takes, the order, the flags and the segment size of a frame
   that waited, what is counted and logged, and what is left after the client broke its ring,
   a frame could not be sent or the device was closed.
+* test/unit/fragments_test.ml: packets in fragments through the firewall, in any order, and up to
+  eight clients that send fragments and never the rest: the memory in use, and that another
+  client's packets and the netvm's get through meanwhile.
 * A packet a firewall rule drops no longer has its reason formatted (Format.asprintf of the
   rule) unless the debug log shows it.
 * Below 20% of the heap free, the per-packet memory check ran a full collection for every
