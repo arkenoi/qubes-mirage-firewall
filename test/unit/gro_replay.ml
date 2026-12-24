@@ -26,14 +26,18 @@
      its first slot flagged data_validated (as the netvm flagged it, and
      as every frame with a descriptor is) and not csum_blank, a
      descriptor exactly when it is longer than the link, carrying the
-     netvm's segment size if that is from 536 up to the link's own and
-     the link's otherwise; without GSO, the frames that fit unchanged in
-     the same way and each longer one cut into segments as Linux's
-     tcp_gso_segment cuts it at the link's size (here too), with both
-     checksums right. And for both: every connection's payload bytes, in
+     netvm's segment size (536 for a smaller one, and no more than the
+     link's own); without GSO, the frames of one segment unchanged in the
+     same way and each longer one cut into segments of the same size as
+     Linux's tcp_gso_segment cuts it (here too), with both checksums
+     right. A frame of several segments that fits the link is cut for
+     either client. And for both: every connection's payload bytes, in
      order, are the netvm's; Linux's netfront would take every frame; the
-     uplink's receive pages all come back. With -out the client's receive
-     slots are written to FILE in the same format (for qubes-mirage-tor's
+     uplink's receive pages all come back, each posted again. At the end
+     the aggregated frames come once more, with the error status Linux's
+     netback gives a page it could not fill: they go nowhere and cost no
+     receive request. With -out the client's receive slots are written to
+     FILE in the same format (for qubes-mirage-tor's
      netfront test). With -client-gso the firewall runs with --client-gso,
      which changes nothing for what comes from the netvm.
    gro_replay.exe -bench [-clnogso] [-mb N] CAPTURE CASE
@@ -92,8 +96,7 @@ let rewrite d =
    path, which parses and marshals it with mirage-tcpip's options: the
    blocks come back in reverse order (fast_path.ml), the frame is flagged
    with nothing (a checksum it computed itself) unless it goes with a GSO
-   descriptor, and that gets the link's own segment size, the netvm's not
-   carried there. Pinned, so that a change shows. *)
+   descriptor. Pinned, so that a change shows. *)
 let slow_path d = sack_blocks d <> None
 
 let failures = ref 0
@@ -119,6 +122,34 @@ let () =
   Logs.set_reporter (Logs.format_reporter ());
   let capture = match !anon with c :: _ -> c | [] -> failwith "no capture named" in
   let cases = read_capture capture in
+  (* Two things Linux's GRO does and qubes-mirage-net's does not: it merges
+     segments however short they are, and segments without DF. Frames of the
+     capture made so. *)
+  let made name suffix say =
+    let c = List.find (fun c -> c.name = name) cases in
+    let say f = if gso_of f > 0 then say f else f in
+    { name = name ^ suffix; batches = List.map (List.map say) c.batches }
+  in
+  let short =
+    made "536-byte segments, no PSH" ", said to be 200" (fun f ->
+        match f.slots with
+        | first :: (x, _) :: rest ->
+            let b = Bytes.of_string x in
+            Bytes.set_uint16_le b 2 200;
+            { slots = first :: (Bytes.to_string b, "") :: rest }
+        | _ -> assert false)
+  and no_df =
+    made "path MSS 1380 + timestamps" ", without DF" (fun f ->
+        match f.slots with
+        | (raw, d) :: rest ->
+            let b = Bytes.of_string d in
+            set16 b 20 0;
+            set16 b 24 0;
+            set16 b 24 (lnot (sum16 (Bytes.to_string b) 14 20) land 0xffff);
+            { slots = (raw, Bytes.to_string b) :: rest }
+        | _ -> assert false)
+  in
+  let made = [ short; no_df ] in
   let get_ts () = Mtime_clock.elapsed_ns () in
   let poll p = match Lwt.poll p with Some x -> x | None -> failwith "blocked" in
   let gso = not !arg_clnogso in
@@ -176,6 +207,13 @@ let () =
   if not ports_ok then exit 1;
   peer.got <- [];
   let pages0 = N.test_rx_pages fu in
+  (* the uplink's receive requests the netvm has yet to answer (req_prod
+     less rsp_prod): a slot given up without posting its page again lowers
+     them for good, and not the page count *)
+  let posted () =
+    let s = N.test_rx_sring fu in
+    Int32.to_int (Int32.sub (Cstruct.LE.get_uint32 s 0) (Cstruct.LE.get_uint32 s 8)) in
+  let posted0 = posted () in
   (* Replay [frames]: written while the uplink's posted requests take them,
      then everything runs, the client takes its frames and posts again *)
   let replay frames =
@@ -250,7 +288,7 @@ let () =
       let e0 = List.length peer.linux_errors in
       let out_batches = replay_case c in
       let got = List.concat out_batches in
-      out := { name = c.name; batches = out_batches } :: !out;
+      if not (List.memq c made) then out := { name = c.name; batches = out_batches } :: !out;
       let c = { c with batches = [ frames_of c ] } in
       let frames_in = frames_of c in
       let ins = List.map bytes_of frames_in in
@@ -260,48 +298,34 @@ let () =
       (* what the netvm sent: right, to begin with *)
       List.iteri (fun i d -> if not (ipv4_ok d && tcp_ok d) then bad "netvm frame %d: a wrong checksum" i) ins;
       let gso_in = List.length (List.filter (fun f -> gso_of f > 0) frames_in) in
-      if gso then begin
-        if List.length got <> List.length ins then bad "%d frames for %d" (List.length got) (List.length ins)
-        else
-          List.iteri (fun i (fi, fo) ->
-              let din = bytes_of fi and dout = bytes_of fo in
-              let slow = slow_path din in
-              let e = if slow then reverse_sack (rewrite din) else rewrite din in
-              if dout <> e then bad "frame %d: not the rewrite of the netvm's (%s)" i (first_diff dout e);
-              if not (ipv4_ok dout && tcp_ok dout) then bad "frame %d: a wrong checksum" i;
-              let fl = first_flags fo land 3 and wanted = if slow && String.length dout <= 14 + mtu then 0 else 1 in
-              if fl <> wanted then bad "frame %d: checksum flags %#x, not %#x" i fl wanted;
-              let g = gso_of fo and gin = gso_of fi in
-              let want =
-                if String.length dout <= 14 + mtu then 0
-                else if gin >= 536 && gin < link_mss din && not slow then gin
-                else link_mss din
-              in
-              if g <> want then bad "frame %d: gso_size %d where %d (the netvm's %d)" i g want gin)
-            (List.combine frames_in got)
-      end else begin
-        (* with the flag each is to have: data_validated as the netvm said,
-           where the fast path takes the frame; nothing where the slow path
-           marshals it (cuts it, or leaves it its options) *)
-        let want =
-          List.concat_map
-            (fun d ->
-              let slow = slow_path d in
-              let e = if slow then reverse_sack (rewrite d) else rewrite d in
-              if String.length d <= 14 + mtu then [ (e, if slow then 0 else 1) ]
-              else List.map (fun x -> (x, 0)) (cut ~mss:(link_mss d) e))
-            ins
-        in
-        if List.length outs <> List.length want then bad "%d frames where %d" (List.length outs) (List.length want)
-        else
-          List.iteri (fun i ((w, fl), (o, fo)) ->
-              if first_flags fo land 3 <> fl then bad "segment %d: checksum flags %#x, not %#x" i (first_flags fo land 3) fl;
-              if o <> w then bad "segment %d: not the netvm's frame as Linux would cut it (%s)" i (first_diff o w);
-              if not (ipv4_ok o && tcp_ok o) then bad "segment %d: a wrong checksum" i;
-              if String.length o > 14 + mtu then bad "segment %d: %d bytes" i (String.length o))
-            (List.combine want (List.combine outs got));
-        List.iteri (fun i f -> if gso_of f <> 0 then bad "frame %d: a GSO descriptor for a client without GSO" i) got
-      end;
+      (* the frames the client is to get, each with its checksum flag and
+         its descriptor's segment size: data_validated as the netvm said,
+         where the fast path takes the frame, and with every descriptor;
+         nothing where the slow path marshals it (cuts it, or leaves it its
+         options) *)
+      let want =
+        List.concat_map
+          (fun f ->
+            let d = bytes_of f in
+            let slow = slow_path d in
+            let e = if slow then reverse_sack (rewrite d) else rewrite d in
+            let mss = match gso_of f with 0 -> link_mss d | g -> min (link_mss d) (max 536 g) in
+            let headers = 14 + mtu - link_mss d and long = String.length d > 14 + mtu in
+            if long && gso then [ (e, 1, mss) ]
+            else if long || (gso_of f > 0 && String.length d > headers + mss) then
+              List.map (fun x -> (x, 0, 0)) (cut ~mss e)
+            else [ (e, (if slow then 0 else 1), 0) ])
+          frames_in
+      in
+      if List.length outs <> List.length want then bad "%d frames where %d" (List.length outs) (List.length want)
+      else
+        List.iteri (fun i ((w, fl, g), (o, fo)) ->
+            if first_flags fo land 3 <> fl then bad "frame %d: checksum flags %#x, not %#x" i (first_flags fo land 3) fl;
+            if o <> w then bad "frame %d: not the netvm's, rewritten or as Linux would cut it (%s)" i (first_diff o w);
+            if not (ipv4_ok o && tcp_ok o) then bad "frame %d: a wrong checksum" i;
+            if gso_of fo <> g then bad "frame %d: gso_size %d where %d" i (gso_of fo) g;
+            if g = 0 && String.length o > 14 + mtu then bad "frame %d: %d bytes" i (String.length o))
+          (List.combine want (List.combine outs got));
       let s_in = List.map (fun (p, b, r) -> (client_port (p - nat_port 0), b, r)) (streams ins) in
       if streams outs <> s_in then bad "the connections' bytes or sequence numbers differ";
       let lin = List.length peer.linux_errors - e0 in
@@ -310,6 +334,7 @@ let () =
       List.iter (bad "%s") peer.tx_errors;
       let pages = N.test_rx_pages fu in
       if pages <> pages0 then bad "the uplink holds %d receive pages, not %d" pages pages0;
+      if posted () <> posted0 then bad "the uplink has %d receive requests posted, not %d" (posted ()) posted0;
       let gso_out = List.length (List.filter (fun f -> gso_of f > 0) got) in
       let sizes = List.sort_uniq compare (List.filter_map (fun f -> match gso_of f with 0 -> None | g -> Some g) got) in
       check
@@ -321,7 +346,20 @@ let () =
             | [] -> ""
             | l -> "; problems: " ^ String.concat "; " (List.filteri (fun i _ -> i < 8) l)))
         (!problems = []))
-    cases;
+    (cases @ made);
   if !arg_out <> "" then write_capture !arg_out (List.rev !out);
+  peer.got <- [];
+  let failed f =
+    let raw = Bytes.of_string (fst (List.hd f.slots)) in
+    Bytes.set_int16_le raw 6 (-1);
+    { slots = (Bytes.to_string raw, "") :: List.tl f.slots }
+  in
+  let l = List.filter (fun f -> gso_of f > 0) (List.concat_map frames_of cases) in
+  Logs.set_level (Some Logs.Error); (* a line or two for each otherwise *)
+  replay (List.map failed l);
+  check
+    (Printf.sprintf "%d aggregated frames whose first slot has an error status: the client gets %d; %d receive requests posted (%d before), %d pages (%d)"
+       (List.length l) (List.length peer.got) (posted ()) posted0 (N.test_rx_pages fu) pages0)
+    (l <> [] && peer.got = [] && posted () = posted0 && N.test_rx_pages fu = pages0);
   Printf.printf "SUMMARY %d passed, %d failed\n" !passes !failures;
   exit (if !failures = 0 then 0 else 1)

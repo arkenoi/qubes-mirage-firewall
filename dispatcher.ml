@@ -344,12 +344,14 @@ let goes_whole (iface : #interface) ~largest ~gso_size len =
    header-only frame sent in its place (into_cstruct refused it, and the fill
    returned 0).
 
-   [gso_size] is 0, or a client's aggregated packet's segment size (see
-   client_handle_aggregated). Such a packet goes whole to a client that takes
-   it so, and otherwise, don't-fragment or not, in segments of this size, or
-   less on a narrower link. The uplink gets segments from here too, though it
-   may take it whole: that is send_aggregated's to do, once the NAT table
-   knows the flow. *)
+   [gso_size] is 0, or an aggregated packet's segment size: a client's (see
+   client_handle_aggregated) or the netvm's (netvm_gso_size). Such a packet
+   goes whole to a client that takes it so, and otherwise, don't-fragment or
+   not, in segments of this size, or less on a narrower link: the sender's
+   segments fit the whole path, larger ones may not fit a link behind the
+   client. The uplink gets segments from here too, though it may take it
+   whole: that is send_aggregated's to do, once the NAT table knows the
+   flow. *)
 let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
   let (`IPv4 (ip, transport)) = packet in
   let max_payload =
@@ -512,6 +514,11 @@ let send_aggregated (iface : interface) (c : Fast_path.candidate) ip ~gso_size ~
         iface#write_ipv4 ~csum ~gso_size:0 ~len segment)
   end
 
+(* The segment size of a frame from the netvm as it is used here: what its
+   descriptor says, but at least Netif.min_gso_size, so that a frame makes no
+   more than some 120 segments; 0 if it has none. *)
+let netvm_gso_size gso_size = if gso_size > 0 then max Netif.min_gso_size gso_size else 0
+
 (* An established TCP flow's segment, rewritten in place by Fast_path and
    sent as the slow path would have sent it, after the same checks in the
    same order: the source (a client's own address, or an outside one from
@@ -546,8 +553,12 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
                 | Some iface when gso_size > 0 && t.client_gso && Option.is_some from_client ->
                     Some (send_aggregated iface c ip ~gso_size ~src ~dst ~src_port ~dst_port)
                 | Some iface
-                  when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len ->
-                    (* too big for the link: the slow path segments or drops it *)
+                  when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len
+                       || (gso_size > 0 && c.len <= iface#mtu
+                          && c.len - Segment.headers ip > gso_size) ->
+                    (* too big for the link, or several segments in a packet
+                       the link carries, for which a client gets no
+                       descriptor: the slow path cuts or drops it *)
                     None
                 | Some iface ->
                     let len = c.len in
@@ -1114,6 +1125,7 @@ let rec uplink_listen get_ts dns_responses router =
                callback's until it returns (Netif.listen_csum) *)
             Netif.listen_csum ~in_place:true uplink.net
               (fun frame ~csum ~gso_size ->
+                let gso_size = netvm_gso_size gso_size in
                 (* Handle one Ethernet frame from NetVM: an established TCP
                    flow's, addressed to us, by the fast path *)
                 match
@@ -1178,7 +1190,18 @@ let rec uplink_listen get_ts dns_responses router =
                                   header.dst_port);
                             Lwt_mvar.put dns_responses
                               (header, Cstruct.to_string packet)
-                        | _ -> ipv4_from_netvm ~gso_size:0 router (`IPv4 (header, packet))))
+                        | _ ->
+                            (* more than one segment of what is aggregated
+                               at all (Segment) *)
+                            let gso_size =
+                              match packet with
+                              | `TCP (tcp, data)
+                                when Cstruct.length data > gso_size
+                                     && not (tcp.Tcp.Tcp_packet.syn || tcp.rst || tcp.urg) ->
+                                  gso_size
+                              | _ -> 0
+                            in
+                            ipv4_from_netvm ~gso_size router (`IPv4 (header, packet))))
                   ~ipv6:(fun _ip -> Lwt.return_unit)
                   frame)
             >|= or_raise "Uplink listen loop" Netif.pp_error)
