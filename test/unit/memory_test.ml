@@ -97,6 +97,21 @@ let () =
   w.clock <- ms 1200; w.free <- 5;
   check "memory compaction: a second later, the next" (w.packet () = `Ok && w.compactions = 2)
 
+(* What [forced] allocates to use up the collector's advance does not pile up:
+   behind a compaction that has given most of the heap back they are 64 blocks,
+   each of 1/150 of what is left. *)
+external malloc_live : unit -> int = "malloc_live"
+
+let () =
+  let mb = 1 lsl 20 in
+  let all = Array.init (160 * mb / 2000) (fun _ -> Bytes.create 2000) in
+  let held = Sys.opaque_identity (Array.sub all 0 (8 * mb / 2000)) in
+  let before = ref 0 in
+  Memory_pressure.forced (fun () -> Gc.compact (); before := malloc_live ()) ();
+  let more = malloc_live () - !before in
+  ignore (Sys.opaque_identity held);
+  check (Printf.sprintf "memory: behind a forced compaction, with 8 MB in use, %d KB more" (more / 1024)) (more < mb / 2)
+
 (* The real collector, which has to go on by itself after a forced one: the
    heap was large, most of it is let go, and then the program replaces the
    blocks it holds, one after the other. *)

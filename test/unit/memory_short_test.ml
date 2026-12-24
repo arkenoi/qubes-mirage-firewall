@@ -112,7 +112,25 @@ let nothing_passes w =
   if Fragment_cache.total () > 0 then bad "a fragment is kept";
   "nothing is forwarded or answered while memory is short"
 
-let cases = [ ("clients", from_clients); ("netvm", from_the_netvm); ("nothing", nothing_passes) ]
+(* short begins where a fifth of the heap is free *)
+let where_it_begins w =
+  let fl = to_server w ~sport:40003 in
+  let plenty = !Xen_os.Memory.now in
+  let passes free =
+    (* behind the longest pause after a collection *)
+    let from = Int64.add (Mirage_mtime.elapsed_ns ()) 110_000_000L in
+    while Mirage_mtime.elapsed_ns () < from do () done;
+    Xen_os.Memory.(now := is ~free);
+    w.read <- [];
+    Fun.protect (fun () -> send w w.a [ linux (data fl 1000) ]) ~finally:(fun () -> Xen_os.Memory.now := plenty);
+    w.read <> [] in
+  let percent n = n * (plenty.heap_words / 100) in
+  if passes (percent 19) then bad "a frame passes with 19 percent free";
+  if not (passes (percent 21)) then bad "none passes with 21 percent free";
+  "a frame passes with 21 percent of the heap free, none with 19"
+
+let cases =
+  [ ("clients", from_clients); ("netvm", from_the_netvm); ("nothing", nothing_passes); ("limit", where_it_begins) ]
 
 let () =
   let named = List.tl (Array.to_list Sys.argv) in
