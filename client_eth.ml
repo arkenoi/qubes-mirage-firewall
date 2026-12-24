@@ -75,14 +75,19 @@ let resolve t : host -> Ipaddr.t = function
 module ARP = struct
   type arp = { net : t; client_link : client_link }
 
+  (* A client can send these messages at any rate: a line a minute of each kind *)
+  let limited t kind log =
+    limited_log (of_kind t.client_link#drops kind) ~now:(Mirage_mtime.elapsed_ns ()) log
+
   let lookup t ip =
     if ip = t.net.my_ip then Some t.client_link#my_mac
     else if (Ipaddr.V4.to_octets ip).[3] = '\x01' then (
-      Log.info (fun f ->
-          f ~header:t.client_link#log_header
-            "Request for %a is invalid, but pretending it's me (see Qubes \
-             issue #5022)"
-            Ipaddr.V4.pp ip);
+      limited t "ARP 5022" (fun suppressed ->
+          Log.info (fun f ->
+              f ~header:t.client_link#log_header
+                "Request for %a is invalid, but pretending it's me (see Qubes \
+                 issue #5022) (%d more since the last such message)"
+                Ipaddr.V4.pp ip suppressed));
       Some t.client_link#my_mac)
     else None
   (* We're now treating client networks as point-to-point links,
@@ -102,11 +107,16 @@ module ARP = struct
         req_ipv4
     in
     if req_ipv4 = t.client_link#other_ip then (
-      Log.info (fun f -> pf f "ignoring request for client's own IP");
+      limited t "ARP own" (fun suppressed ->
+          Log.info (fun f ->
+              pf f "ignoring request for client's own IP (%d more since the last such message)"
+                suppressed));
       None)
     else (
-      Log.info (fun f ->
-          pf f "responding with %a" Macaddr.pp t.client_link#my_mac);
+      limited t "ARP who-has" (fun suppressed ->
+          Log.info (fun f ->
+              pf f "responding with %a (%d more since the last such message)" Macaddr.pp
+                t.client_link#my_mac suppressed));
       Some
         {
           Arp_packet.operation = Arp_packet.Reply;
@@ -123,22 +133,30 @@ module ARP = struct
     let header = t.client_link#log_header in
     match lookup t source_ip with
     | Some real_mac when Macaddr.compare source_mac real_mac = 0 ->
-        Log.info (fun f ->
-            f ~header "client suggests updating %s -> %s (as expected)"
-              (Ipaddr.V4.to_string source_ip)
-              (Macaddr.to_string source_mac))
+        limited t "ARP update" (fun suppressed ->
+            Log.info (fun f ->
+                f ~header
+                  "client suggests updating %s -> %s (as expected) (%d more since the last \
+                   such message)"
+                  (Ipaddr.V4.to_string source_ip)
+                  (Macaddr.to_string source_mac) suppressed))
     | Some other_mac ->
-        Log.warn (fun f ->
-            f ~header "client suggests incorrect update %s -> %s (should be %s)"
-              (Ipaddr.V4.to_string source_ip)
-              (Macaddr.to_string source_mac)
-              (Macaddr.to_string other_mac))
+        limited t "ARP wrong MAC" (fun suppressed ->
+            Log.warn (fun f ->
+                f ~header
+                  "client suggests incorrect update %s -> %s (should be %s) (%d more since \
+                   the last such message)"
+                  (Ipaddr.V4.to_string source_ip)
+                  (Macaddr.to_string source_mac)
+                  (Macaddr.to_string other_mac) suppressed))
     | None ->
-        Log.warn (fun f ->
-            f ~header
-              "client suggests incorrect update %s -> %s (unexpected IP)"
-              (Ipaddr.V4.to_string source_ip)
-              (Macaddr.to_string source_mac))
+        limited t "ARP wrong IP" (fun suppressed ->
+            Log.warn (fun f ->
+                f ~header
+                  "client suggests incorrect update %s -> %s (unexpected IP) (%d more since \
+                   the last such message)"
+                  (Ipaddr.V4.to_string source_ip)
+                  (Macaddr.to_string source_mac) suppressed))
 
   let input t arp =
     let op = arp.Arp_packet.operation in

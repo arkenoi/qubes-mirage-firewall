@@ -63,8 +63,14 @@ module Classifier = struct
         | Ok (_ttl, found_ips) ->
             if Ipaddr.V4.Set.mem ip found_ips then `Match rule else `No_match
         | Error (`Msg m) ->
-            Log.warn (fun f ->
-                f "Ignoring rule %a, could not resolve" Q.pp_rule rule);
+            let (`Client client) = packet.src in
+            Fw_utils.(limited_log (of_kind client#drops (string_of_int rule.Q.number)))
+              ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+                Log.warn (fun f ->
+                    f
+                      "Ignoring rule %a, could not resolve (%d more since the last \
+                       such message)"
+                      Q.pp_rule rule suppressed));
             Log.debug (fun f -> f "%s" m);
             `No_match
         | Error _ ->

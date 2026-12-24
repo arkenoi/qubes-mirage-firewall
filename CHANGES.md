@@ -248,6 +248,10 @@
   firewall (its directory in xenstore was listed and then not there any more). It is gone now,
   and the others stay. Any other error of xenstore there is logged, and the firewall looks
   again at the next change instead of ending.
+* Log: a packet that is dropped, or an address that is wrong, made a line for each packet, some
+  with a hex dump of it, which took as long as forwarding 30 packets. There is one line a minute
+  now for each kind and client, without the dump: who sent it, to whom, what and why, and how
+  many more there were since the last line. The same for ARP at the level info.
 
 ### 0.9.5 (2025-10-29)
 
