@@ -159,7 +159,9 @@
 * A piece the netvm says begins past its page is an error like any other: the frame is dropped and
   its pages go back. The piece was skipped, the frame handed up without it, and its page lost to
   the uplink for good; after 256 of them nothing more was received. A frame longer than 65,549
-  bytes is dropped before a buffer is allocated for it (up to 8 MB).
+  bytes is dropped before a buffer is allocated for it (up to 8 MB). Frames and answers of no
+  use from the netvm are counted for each uplink, and the log tells of the first, the tenth, the
+  hundredth and so on (patch 37); it had a line for each one.
 * Timers: a sleep started while the main loop always has something to do ends in time, not at the
   first moment of rest (ARP's retries, DNS timeouts, the waits of a change of netvm), and a
   timeout that is cancelled is dropped soon, not at its deadline.

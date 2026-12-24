@@ -20,11 +20,12 @@
   (** A backend for a frontend the test plays: its granted ring pages and
       its event channel port. *)
 
-  val test_rx_write_raw : t -> (string * string) list -> bool
+  val test_rx_write_raw : ?stray:bool -> t -> (string * string) list -> bool
   (** A backend writes one frame's receive slots as recorded (see
       netif_tail.ml): the bytes of each slot, the id of a data slot set to
       its request's, and each data slot's page bytes. Pushed once; false if
-      too few requests are posted. *)
+      too few requests are posted.
+      With [stray], in answers whose ids nobody gave. *)
 
   val test_takes_blank : no_csum_offload:bool -> ipv6_csum_offload:bool -> bool
   (** Whether a peer that wrote these features is sent blank checksums. *)

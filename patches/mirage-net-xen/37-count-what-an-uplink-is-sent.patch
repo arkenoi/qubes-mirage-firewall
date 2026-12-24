@@ -1,0 +1,192 @@
+diff -ruN a/lib/assemble.ml b/lib/assemble.ml
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -178,7 +178,9 @@
+     if with_extras then (
+       match !pending_msg with
+       | Some base_msg ->
+-          Log.warn (fun f -> f "[%s] Orphan message recovered" C.name);
++          (* PATCH (qubes-mirage-firewall): not a warning: the peer can do
++             this with every frame, and the frame is taken as it is. *)
++          Log.debug (fun f -> f "[%s] Orphan message recovered" C.name);
+           messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages
+       | None -> ());
+     List.rev !messages
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -154,6 +154,11 @@
+   (* PATCH (qubes-mirage-firewall): a frontend's frames that the backend
+      answered with an error (see peer_refused). *)
+   mutable tx_refused: int;
++  (* PATCH (qubes-mirage-firewall): what a frontend was sent and could not
++     use (see count_unusable), and the callbacks of either end's listener
++     that failed (see callback_failed). *)
++  mutable rx_unusable: int;
++  mutable rx_failed: int;
+   ending : ending;
+ 
+   (* The two halves of feature-gso-tcpv4, which the protocol keeps separate.
+@@ -320,6 +325,20 @@
+       Log.warn (fun f -> f "[Backend] dom:%d/vif:%d: dropped %d frame(s) for their slots, the last for %s"
+         t.peer_domid t.vif_id b.refused why)
+ 
++(* The same for a frontend, whose backend writes what it likes into its
++   answers. A frame and a slot of it can each count. *)
++let count_unusable t why =
++  t.rx_unusable <- t.rx_unusable + 1;
++  if power_of_ten t.rx_unusable then
++    Log.warn (fun f -> f "[Frontend-RX] dom:%d/vif:%d: %d frame(s) or slot(s) of no use, the last for %s"
++      t.peer_domid t.vif_id t.rx_unusable why)
++
++let no_such_page = "an answer to a request there is not"
++let past_its_page = "a piece that runs past its page"
++
++(* A received frame that is not handed up, and why. *)
++exception Bad_frame of string
++
+ let copy_failed st = "a grant that could not be copied, status " ^ string_of_int st
+ 
+ let notify evtchn =
+@@ -951,7 +970,7 @@
+         let id = frag.Assemble.id in
+         match Hashtbl.find_opt rx_map id with
+         | None ->
+-          Log.warn (fun f -> f "[Frontend-RX] No page registered for id %d" id);
++          count_unusable nf.t no_such_page;
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+@@ -984,7 +1003,7 @@
+       ids |> Lwt_list.iter_s (fun id ->
+         match Hashtbl.find_opt rx_map id with
+         | None ->
+-          Log.warn (fun f -> f "[Frontend-RX] no page for descriptor slot %d" id);
++          count_unusable nf.t no_such_page;
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+@@ -1026,9 +1045,7 @@
+     | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
+       let id = frag.Assemble.id in
+       (match Hashtbl.find_opt rx_map id with
+-       | None ->
+-         Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
+-         Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
++       | None -> Lwt.fail (Bad_frame no_such_page)
+        | Some (gref, page) ->
+          (* PATCH (qubes-mirage-firewall): the page goes back whatever
+             [read] does: a response whose offset and size run past the page
+@@ -1159,7 +1176,7 @@
+       free_pages = Io_page.to_pages (Io_page.get 256);
+       evtchn; stats = Mirage_net.Stats.create (); closed = false;
+       gone = Lwt.wait (); (* bound: one a device *)
+-      tx_refused = 0;
++      tx_refused = 0; rx_unusable = 0; rx_failed = 0;
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+@@ -1197,7 +1214,7 @@
+       free_pages = [];
+       evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
+       gone = Lwt.wait (); (* bound: one a device *)
+-      tx_refused = 0;
++      tx_refused = 0; rx_unusable = 0; rx_failed = 0;
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
+@@ -1785,11 +1802,22 @@
+         else bad := true;
+         next := !next + frag.size)
+     ) >>= fun () ->
+-    if !bad then Lwt.fail_with "Netif: a received fragment runs past its page or the packet"
++    if !bad then Lwt.fail (Bad_frame past_its_page)
+     else Lwt.return data
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
++  (* PATCH (qubes-mirage-firewall): a frame's callback failed: that frame is
++     lost, and the next one is handed up all the same. Counted apart from
++     the bad frames, which the peer can send in any number and which would
++     hide it. *)
++  let callback_failed nf ex =
++    nf.t.rx_failed <- nf.t.rx_failed + 1;
++    if power_of_ten nf.t.rx_failed then
++      Log.err (fun f -> f "[%s-RX] dom:%d/vif:%d: %d callback(s) FAILED, the last with %s"
++        (direction nf) nf.t.peer_domid nf.t.vif_id nf.t.rx_failed (Printexc.to_string ex));
++    Lwt.return_unit
++
+   (* PATCH (qubes-mirage-firewall): a backend's packets, their fragments
+      copied out of the peer's pages in batches (see Copies), a chunk of at
+      most Copies.capacity fragments at a time: each fragment answered with
+@@ -1898,10 +1926,7 @@
+                 (fun () -> Copies.around (callback data ~csum ~gso_size))
+                 (function
+                   | Netback_shutdown as e -> Lwt.fail e
+-                  | ex ->
+-                    Log.err (fun f -> f "[Backend-RX] Callback FAILED with exception: %s"
+-                      (Printexc.to_string ex));
+-                    Lwt.return_unit)) ready
++                  | ex -> callback_failed nf ex)) ready
+         in
+         (* The answers go out at the end of the drain, but before a wait,
+            which may be long: until the frontend has them, it can send no
+@@ -1924,7 +1949,7 @@
+       let id = frag.Assemble.id in
+       match Hashtbl.find_opt rx_map id with
+       | None ->
+-        Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
++        count_unusable nf.t no_such_page;
+         Lwt.return_unit
+       | Some (gref, page) ->
+         Hashtbl.remove rx_map id;
+@@ -1934,7 +1959,7 @@
+         Xen_os.Xen.Export.end_access ~release_ref:true gref >>= fun () ->
+         if frag.Assemble.offset + frag.Assemble.size > Io_page.page_size then begin
+           Unified_RX_Ops.return_page nf page;
+-          Log.warn (fun f -> f "[Frontend-RX] Dropping a fragment past its page (id %d)" id);
++          count_unusable nf.t past_its_page;
+           Lwt.return_unit
+         end else begin
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+@@ -1946,9 +1971,7 @@
+                   ~csum:(Csum.of_flags ~back:false packet.Assemble.flags) ~gso_size:packet.Assemble.gso_size)
+               (function
+                 | Netback_shutdown as e -> Lwt.fail e
+-                | ex ->
+-                  Log.err (fun f -> f "[Frontend-RX] Callback FAILED with exception: %s" (Printexc.to_string ex));
+-                  Lwt.return_unit)
++                | ex -> callback_failed nf ex)
+           in
+           if Lwt.is_sleeping p then
+             Lwt.finalize (fun () -> p) (fun () ->
+@@ -2002,14 +2025,13 @@
+         check_open nf.t;
+         in_place nf packet frag callback
+       | Error { Assemble.dropped_fragments = frags; dropped_extra_ids; why } ->
+-        Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments) for %s"
+-          (direction nf) (List.length frags) why);
++        count_unusable nf.t why;
+         discard nf frags dropped_extra_ids
+       | Ok packet when packet.Assemble.total_size > max_aggregated_frame ->
+         (* PATCH (qubes-mirage-firewall): longer than any frame there is, and
+            the pieces a backend may claim come to 8 MB: dropped before there
+            is a buffer for it. *)
+-        Log.warn (fun f -> f "[%s-RX] Dropping a frame of %d bytes" (direction nf) packet.Assemble.total_size);
++        count_unusable nf.t "more bytes than a frame can have";
+         discard nf packet.Assemble.fragments packet.Assemble.extra_ids
+       | Ok packet ->
+         Copies.around @@ Lwt.catch (fun () ->
+@@ -2026,10 +2048,8 @@
+         ) (function
+           (* Teardown raced this frame; listen's outer catch makes it a clean stop. *)
+           | Netback_shutdown as e -> Lwt.fail e
+-          | ex ->
+-            Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+-              (direction nf) (Printexc.to_string ex));
+-            Lwt.return_unit))
++          | Bad_frame why -> count_unusable nf.t why; Lwt.return_unit
++          | ex -> callback_failed nf ex))
+ 
+   (* PATCH (qubes-mirage-firewall): see netif.mli. *)
+   let listen_csum ?(in_place = false) nf callback =

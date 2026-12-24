@@ -38,6 +38,21 @@ let front ?send_gso ?(peer_gso = false) ~dom ~backend () =
   now (N.test_front ?send_gso ~vif_id:!next_vif ~backend_id:backend ~mac:(mac "00:16:3e:5e:6c:14")
          ~mtu:1500 ~peer_accepts_gso_v4:peer_gso ())
 
+(* The log's lines while [f] runs, last first, debug ones left out. *)
+let logged f =
+  let said = ref [] in
+  Logs.set_level (Some Logs.Info);
+  Logs.set_reporter { Logs.report = fun _ _ ~over k msgf ->
+      msgf (fun ?header:_ ?tags:_ fmt ->
+          Format.kasprintf (fun s -> said := s :: !said; over (); k ()) fmt) };
+  f ();
+  Logs.set_level None;
+  !said
+
+(* Whether the callbacks of the listeners below fail. *)
+let failing = ref false
+let fail_if_told () = if !failing then failwith "a callback's"
+
 (* The transmit ring of a client played by hand: 256 slots of 12 bytes from
    byte 64 of the shared page, req_prod at 0, rsp_prod at 8. *)
 type client = {
@@ -52,6 +67,7 @@ type client = {
 let connected dev fc =
   let c = { dev; tx = N.test_tx_sring dev; prod = 0; seen = 0; got = [] } in
   Lwt.on_any (N.listen_csum fc (fun f ~csum ~gso_size ->
+      fail_if_told ();
       c.got <- (Cstruct.to_string f, csum, gso_size) :: c.got;
       Lwt.return_unit))
     (fun _ -> check "a backend that stops listening" false)
@@ -832,22 +848,34 @@ let () =
   let long n last =
     ((raw 0 0 (1 lor 4 lor 8) 4096, page) :: (raw 1 1448 1 0, "") :: List.init (n - 1) (fun _ -> (raw 0 0 4 4096, page)))
     @ [ (raw 0 0 0 last, String.make last 'x') ] in
-  let try_bad ?(whole = whole) ?in_place name bad =
+  (* An uplink, how many frames its listener was handed, and what the netvm
+     writes to it. *)
+  let uplink ?in_place () =
     let cl = front ~dom:dom_cl ~backend:dom_fw () in
     St.current := dom_fw;
     let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
                     ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:true ()) in
     let delivered = ref 0 in
     St.current := dom_cl;
-    ignore (N.listen_csum ?in_place cl (fun _ ~csum:_ ~gso_size:_ -> incr delivered; Lwt.return_unit));
+    ignore (N.listen_csum ?in_place cl (fun _ ~csum:_ ~gso_size:_ -> fail_if_told (); incr delivered; Lwt.return_unit));
     drain ();
-    let write f = St.current := dom_fw; let ok = N.test_rx_write_raw fc f in drain (); ok in
+    let write ?stray f = St.current := dom_fw; let ok = N.test_rx_write_raw ?stray fc f in drain (); ok in
+    (cl, delivered, write) in
+  let try_bad ?(whole = whole) ?in_place name bad =
+    let cl, delivered, write = uplink ?in_place () in
     let pages0 = N.test_rx_pages cl in
     let taken = ref 0 in
-    for _ = 1 to 300 do if write bad then incr taken done;
-    check (Printf.sprintf "frontend: 300 frames %s: %d taken, %d of %d pages left, %d handed up" name
-             !taken (N.test_rx_pages cl) pages0 !delivered)
-      (!taken = 300 && N.test_rx_pages cl = pages0 && !delivered = 0);
+    let said = logged (fun () -> for _ = 1 to 300 do if write bad then incr taken done) in
+    check (Printf.sprintf "frontend: 300 frames %s: %d taken, %d of %d pages left, %d handed up, %d log lines" name
+             !taken (N.test_rx_pages cl) pages0 !delivered (List.length said))
+      (!taken = 300 && N.test_rx_pages cl = pages0 && !delivered = 0 && List.length said = 3);
+    (* a listener's callback that fails is not lost among them *)
+    failing := true;
+    let said = logged (fun () -> for _ = 1 to 300 do ignore (write whole) done) in
+    failing := false;
+    check (Printf.sprintf "frontend: then 300 callbacks fail: %d log lines, the last %s" (List.length said)
+             (match said with s :: _ -> s | [] -> "none"))
+      (List.length said = 3 && !delivered = 0 && N.test_rx_pages cl = pages0);
     let ok = write whole in
     check "frontend: a whole one after them is handed up, its pages back"
       (ok && !delivered = 1 && N.test_rx_pages cl = pages0) in
@@ -866,4 +894,26 @@ let () =
   try_bad ~whole:(long 16 13) "of 65,550 bytes" (long 16 14);
   try_bad "of 256 pieces of 32,767 bytes each"
     (List.init 256 (fun i -> (raw 0 0 (if i < 255 then 4 else 0) 32767, "")));
+  (* Answers to requests there are not. Each costs the netvm a slot of the
+     ring for good, so there are only 30 of them. *)
+  List.iter (fun (name, in_place, bad) ->
+      let _, delivered, write = uplink ~in_place () in
+      let taken = ref 0 in
+      let said = logged (fun () -> for _ = 1 to 30 do if write ~stray:true bad then incr taken done) in
+      check (Printf.sprintf "frontend: 30 answers with an id nobody gave, %s: %d taken, %d handed up, %d log lines" name
+               !taken !delivered (List.length said))
+        (!taken = 30 && !delivered = 0 && List.length said = 2))
+    [ ("read in place", true, [ (raw 0 0 1 100, "") ]); ("copied", false, [ (raw 0 0 1 100, "") ]);
+      ("with an error", false, [ (raw 0 0 1 error, "") ]) ];
+  (* A descriptor announced and not there: the frame is taken without it. *)
+  let _, delivered, write = uplink () in
+  let said = logged (fun () -> for _ = 1 to 300 do ignore (write [ (raw 0 0 (1 lor 8) 100, String.make 100 'x') ]) done) in
+  check (Printf.sprintf "frontend: 300 frames without the descriptor they announce: %d handed up, %d log lines"
+           !delivered (List.length said))
+    (!delivered = 300 && said = []);
+  let c = client () in
+  failing := true;
+  let said = logged (fun () -> for _ = 1 to 300 do ignore (send c [ Request { page = 0; offset = 0; size = 100; flags = 0 } ]) done) in
+  failing := false;
+  check (Printf.sprintf "backend: 300 callbacks fail: %d log lines" (List.length said)) (List.length said = 3);
   exit (if !failures = 0 then 0 else 1)
