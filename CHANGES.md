@@ -159,6 +159,9 @@
   its pages go back. The piece was skipped, the frame handed up without it, and its page lost to
   the uplink for good; after 256 of them nothing more was received. A frame longer than 65,549
   bytes is dropped before a buffer is allocated for it (up to 8 MB).
+* Timers: a sleep started while the main loop always has something to do ends in time, not at the
+  first moment of rest (ARP's retries, DNS timeouts, the waits of a change of netvm), and a
+  timeout that is cancelled is dropped soon, not at its deadline.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

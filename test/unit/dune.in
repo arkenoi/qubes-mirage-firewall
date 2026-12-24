@@ -132,6 +132,26 @@
  (modules agents_test)
  (libraries agents firewall_sim lwt lwt.unix logs vchan))
 
+; mirage-xen's main loop and its timers, as patched in duniverse/, over a
+; clock of the test's
+(subdir timers
+ (copy_files# ../../duniverse/mirage-xen/lib/{main,time}.ml)
+ (copy_files ../stubs/timers_host.c)
+ (rule (with-stdout-to eventchn.ml (echo "let init () = ()")))
+ (rule (with-stdout-to activations.ml (echo "let run () = ()")))
+ (library
+  (name timers)
+  (enabled_if (= %{context_name} "default"))
+  (modules main time eventchn activations)
+  (foreign_stubs (language c) (names timers_host))
+  (libraries lwt bheap duration mirage-runtime mirage-sleep)))
+
+(executable
+ (name timers_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules timers_test)
+ (libraries timers lwt mirage-sleep.solo5))
+
 ; mirage-xen's grant table stubs, as patched in duniverse/, built for the
 ; host: only the checks they make before a hypercall are run
 (copy_files stubs/gnttab_host.c)
@@ -156,6 +176,7 @@
    (run ./gnttab_stub_test.exe)
    (run ./xs_test.exe)
    (run ./agents_test.exe)
+   (run ./timers_test.exe)
    (run ./vif_test.exe)
    (run ./uplink_test.exe)
    (run ./netif_test.exe)
