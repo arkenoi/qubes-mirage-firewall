@@ -296,6 +296,7 @@ module Memory = struct
   type stat = { heap_words : int; live_words : int; stack_words : int; free_words : int }
   let is ~free = { heap_words = 4_000_000; live_words = 4_000_000 - free; stack_words = 0; free_words = free }
   let now = ref (is ~free:3_000_000) (* a test can make memory short *)
+  let refuse = ref (fun (_ : int) -> false) (* and refuse the library a buffer of so many bytes: netif_head.ml *)
   let quick_stat () = !now
   let stat = quick_stat
   let trim () = ()

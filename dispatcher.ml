@@ -299,13 +299,19 @@ let resolve t = function
   | `NetVM -> Ipaddr.V4 t.config.netvm_ip
   | #Client_eth.host as host -> Client_eth.resolve t.clients host
 
-(* The check made before a packet is forwarded, or a fragment kept. If memory is
-   short, the fragments kept so far go: whoever sends them has to send nothing
-   more to hold on to that memory. *)
+(* The check made before a frame is taken in, a packet forwarded, or a fragment
+   kept. If memory is short, the fragments kept so far go: whoever sends them
+   has to send nothing more to hold on to that memory. *)
 let check_memory () =
   let v = Memory_pressure.check_packet () in
   if v = `Memory_critical then Fragment_cache.clear_all ();
   v
+
+(* Asked for every frame before there is a buffer for it (Netif.listen_csum).
+   While memory is short none is taken in: a buffer made only to be dropped, of
+   up to 64 KB, stays until a collection has freed it, and until then the next
+   frames may have used up what is left. *)
+let has_memory () = check_memory () = `Ok
 
 (* Whether a packet from the netvm may say it comes from [src] *)
 let is_outside t src =
@@ -527,9 +533,9 @@ let netvm_gso_size gso_size = if gso_size > 0 then max Netif.min_gso_size gso_si
 (* An established TCP flow's segment, rewritten in place by Fast_path and
    sent as the slow path would have sent it, after the same checks in the
    same order: the source (a client's own address, or an outside one from
-   the netvm), the memory check, the NAT lookup, the target. [None]: the
-   slow path takes it. [ip] is the IPv4 packet, a view of a frame the
-   caller owns. *)
+   the netvm), the NAT lookup, the target. Whether there is memory for it was
+   asked before the frame was taken in (has_memory). [None]: the slow path
+   takes it. [ip] is the IPv4 packet, a view of a frame the caller owns. *)
 let fast_tcp t ~from_client ~csum ~gso_size ip =
   match Fast_path.candidate ip with
   | None -> None
@@ -544,35 +550,32 @@ let fast_tcp t ~from_client ~csum ~gso_size ip =
       in
       if not source_ok then None
       else
-        match check_memory () with
-        | `Memory_critical -> Some Lwt.return_unit
-        | `Ok -> (
-            let from = if Option.is_none from_client then My_nat.Uplink else Client in
-            match My_nat.lookup_tcp t.nat ~from (c.src, c.dst, (c.src_port, c.dst_port)) with
-            | None -> None
-            | Some (src, dst, (src_port, dst_port)) -> (
-                let target =
-                  if Option.is_none from_client then target_client else target_ip in
-                match target t dst with
-                | None -> Some Lwt.return_unit
-                | Some iface when gso_size > 0 && t.client_gso && Option.is_some from_client ->
-                    Some (send_aggregated iface c ip ~gso_size ~src ~dst ~src_port ~dst_port)
-                | Some iface
-                  when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len
-                       || (gso_size > 0 && c.len <= iface#mtu
-                          && c.len - Segment.headers ip > gso_size) ->
-                    (* too big for the link, or several segments in a packet
-                       the link carries, for which a client gets no
-                       descriptor: the slow path cuts or drops it *)
-                    None
-                | Some iface ->
-                    let len = c.len in
-                    let csum =
-                      Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum
-                        ~blank_ok:iface#takes_csum_blank
-                    in
-                    (* write_ipv4 catches what it raises *)
-                    Some (iface#write_ipv4 ~csum ~gso_size ~len ip))))
+        let from = if Option.is_none from_client then My_nat.Uplink else Client in
+        match My_nat.lookup_tcp t.nat ~from (c.src, c.dst, (c.src_port, c.dst_port)) with
+        | None -> None
+        | Some (src, dst, (src_port, dst_port)) -> (
+            let target =
+              if Option.is_none from_client then target_client else target_ip in
+            match target t dst with
+            | None -> Some Lwt.return_unit
+            | Some iface when gso_size > 0 && t.client_gso && Option.is_some from_client ->
+                Some (send_aggregated iface c ip ~gso_size ~src ~dst ~src_port ~dst_port)
+            | Some iface
+              when iface#max_frame_size - Ethernet.Packet.sizeof_ethernet < c.len
+                   || (gso_size > 0 && c.len <= iface#mtu
+                      && c.len - Segment.headers ip > gso_size) ->
+                (* too big for the link, or several segments in a packet
+                   the link carries, for which a client gets no
+                   descriptor: the slow path cuts or drops it *)
+                None
+            | Some iface ->
+                let len = c.len in
+                let csum =
+                  Fast_path.rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum
+                    ~blank_ok:iface#takes_csum_blank
+                in
+                (* write_ipv4 catches what it raises *)
+                Some (iface#write_ipv4 ~csum ~gso_size ~len ip)))
 
 let ipv4_from_netvm ~gso_size t packet =
   match check_memory () with
@@ -816,7 +819,7 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
     Lwt.catch
       (fun () ->
         let from_client = Some (iface :> client_link) in
-        Netif.listen_csum backend
+        Netif.listen_csum ~accept:has_memory backend
           (fun frame ~csum ~gso_size ->
             match
               if gso_size > 0 && router.client_gso then
@@ -1133,7 +1136,7 @@ let rec uplink_listen get_ts dns_responses router =
             let my_mac = Cstruct.of_string (Macaddr.to_octets (Eth.mac uplink.eth)) in
             (* in place: a frame that came in one page is that page, the
                callback's until it returns (Netif.listen_csum) *)
-            Netif.listen_csum ~in_place:true uplink.net
+            Netif.listen_csum ~in_place:true ~accept:has_memory uplink.net
               (fun frame ~csum ~gso_size ->
                 let gso_size = netvm_gso_size gso_size in
                 (* Handle one Ethernet frame from NetVM: an established TCP

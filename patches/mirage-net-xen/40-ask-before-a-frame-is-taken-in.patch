@@ -1,0 +1,192 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -325,7 +325,7 @@
+   | Back b ->
+     b.refused <- b.refused + 1;
+     if power_of_ten b.refused then
+-      Log.warn (fun f -> f "[Backend] dom:%d/vif:%d: dropped %d frame(s) for their slots, the last for %s"
++      Log.warn (fun f -> f "[Backend] dom:%d/vif:%d: dropped %d frame(s), the last for %s"
+         t.peer_domid t.vif_id b.refused why)
+ 
+ (* The same for a frontend, whose backend writes what it likes into its
+@@ -338,6 +338,9 @@
+ 
+ let no_such_page = "an answer to a request there is not"
+ let past_its_page = "a piece that runs past its page"
++(* a heap full of holes may have none for 64 KB although listen_csum's
++   [accept] has found memory enough: that frame is lost, and only it *)
++let no_buffer = "want of memory in one piece"
+ 
+ (* A received frame that is not handed up, and why. *)
+ exception Bad_frame of string
+@@ -1789,9 +1792,8 @@
+      be asked to segment, and it is above any MTU that field can describe. *)
+   let max_aggregated_frame = 65535 + Unified_TX_Ops.ethernet_header_size
+ 
+-  let assemble_packet packet with_page_fn =
++  let assemble_packet data packet with_page_fn =
+     let open Assemble in
+-    let data = Cstruct.create packet.total_size in
+     let next = ref 0 in
+     (* PATCH (qubes-mirage-firewall): a fragment that does not fit its page
+        or the packet fails the packet once every fragment's page is back,
+@@ -1829,7 +1831,7 @@
+      error (Linux's netback takes at most 18 slots). A descriptor's slot is
+      answered with NULL whatever becomes of its packet: the peer has the
+      slot back only once a response has passed it. *)
+-  let backend_rx nf tx_ring packets callback =
++  let backend_rx ~accept nf tx_ring packets callback =
+     let nfrags = function
+       | Ok p -> List.length p.Assemble.fragments
+       | Error d -> List.length d.Assemble.dropped_fragments
+@@ -1846,6 +1848,7 @@
+       let next = ref 0 in
+       let planned =
+         List.map (function
++            | Ok packet when not (accept ()) -> Error (`Not_accepted packet)
+             | Ok packet when List.length packet.Assemble.fragments <= Copies.capacity ->
+               let ops = List.map (fun frag ->
+                   (* a piece of no bytes costs its slot, no copy *)
+@@ -1876,6 +1879,9 @@
+               count_refused nf.t "more pieces than a batch copies";
+               Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
+               None
++            | Error (`Not_accepted packet) -> (* the caller's to count *)
++              Unified_RX_Ops.refuse tx_ring packet.Assemble.fragments packet.Assemble.extra_ids;
++              None
+             | Ok (packet, ops) ->
+               let failed = ref 0 in (* the status of a copy that did *)
+               (* PATCH (qubes-mirage-firewall): its slots answered in their
+@@ -1899,19 +1905,23 @@
+                    together at most Copies.capacity pages, one packet at a
+                    time handed up and dropped by the callback *)
+                 let size = packet.Assemble.total_size in
+-                (* not zeroed first where the reader has made sure that the
+-                   pieces fill it *)
+-                let data = if nf.t.accepts_gso_v4 then Cstruct.create_unsafe size else Cstruct.create size in
+-                let at = ref 0 in
+-                List.iter (fun (frag, page, _) ->
+-                    Cstruct.blit (Io_page.to_cstruct page) frag.Assemble.offset data !at frag.Assemble.size;
+-                    at := !at + frag.Assemble.size) ops;
+-                if !at <> size then None
+-                else begin
+-                  Stats.rx nf.t.stats (Int64.of_int size);
+-                  count_rx nf.t size;
+-                  Some (data, Csum.of_flags ~back:true packet.Assemble.flags, packet.Assemble.gso_size)
+-                end
++                match
++                  (* not zeroed first where the reader has made sure that the
++                     pieces fill it *)
++                  if nf.t.accepts_gso_v4 then Cstruct.create_unsafe size else Cstruct.create size
++                with
++                | exception Out_of_memory -> count_refused nf.t no_buffer; None
++                | data ->
++                  let at = ref 0 in
++                  List.iter (fun (frag, page, _) ->
++                      Cstruct.blit (Io_page.to_cstruct page) frag.Assemble.offset data !at frag.Assemble.size;
++                      at := !at + frag.Assemble.size) ops;
++                  if !at <> size then None
++                  else begin
++                    Stats.rx nf.t.stats (Int64.of_int size);
++                    count_rx nf.t size;
++                    Some (data, Csum.of_flags ~back:true packet.Assemble.flags, packet.Assemble.gso_size)
++                  end
+               end) planned
+       in
+       Copies.finish ();
+@@ -1989,8 +1999,8 @@
+   (* PATCH (qubes-mirage-firewall): a frame that cannot be put together
+      (a fragment past its page) gives back the page behind its descriptor's
+      slot too. *)
+-  let assemble_or_release nf packet =
+-    let assemble () = assemble_packet packet (Unified_RX_Ops.with_page nf) in
++  let assemble_or_release nf data packet =
++    let assemble () = assemble_packet data packet (Unified_RX_Ops.with_page nf) in
+     match packet.Assemble.extra_ids with
+     | [] -> assemble ()
+     | ids ->
+@@ -2008,7 +2018,7 @@
+          is handed up *)
+       Unified_RX_Ops.release_extra_slots nf extra_ids)
+ 
+-  let rx_poll ?(in_place_ok = false) nf callback =
++  let rx_poll ?(in_place_ok = false) ~accept nf callback =
+     (* Reading must not take the listen loop down: everything here is driven by
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+@@ -2020,9 +2030,11 @@
+       Lwt.return_unit
+     | packets ->
+     match nf.t.ending with
+-    | Back { tx_ring ; _ } -> backend_rx nf tx_ring packets callback
++    | Back { tx_ring ; _ } -> backend_rx ~accept nf tx_ring packets callback
+     | Front _ ->
+     packets |> Lwt_list.iter_s (function
++      | Ok packet when not (accept ()) -> (* the caller's to count *)
++        discard nf packet.Assemble.fragments packet.Assemble.extra_ids
+       | Ok ({ Assemble.fragments = [ frag ]; extra_ids = []; _ } as packet) when in_place_ok ->
+         check_open nf.t;
+         in_place nf packet frag callback
+@@ -2036,8 +2048,14 @@
+         count_unusable nf.t "more bytes than a frame can have";
+         discard nf packet.Assemble.fragments packet.Assemble.extra_ids
+       | Ok packet ->
++        match Cstruct.create packet.Assemble.total_size with
++        | exception Out_of_memory ->
++          (* the pages of its slots go back all the same *)
++          count_unusable nf.t no_buffer;
++          discard nf packet.Assemble.fragments packet.Assemble.extra_ids
++        | data ->
+         Copies.around @@ Lwt.catch (fun () ->
+-          assemble_or_release nf packet >>= fun data ->
++          assemble_or_release nf data packet >>= fun data ->
+           Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+           >>= fun () ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+@@ -2054,14 +2072,14 @@
+           | ex -> callback_failed nf ex))
+ 
+   (* PATCH (qubes-mirage-firewall): see netif.mli. *)
+-  let listen_csum ?(in_place = false) nf callback =
++  let listen_csum ?(in_place = false) ?(accept = fun () -> true) nf callback =
+     let side = side nf.t in
+     let rec loop after =
+       side.Totals.wakes <- side.Totals.wakes + 1;
+       (* the drain: frames it writes to backends wait in Copies' batch
+          until it ends (or waits) *)
+       Copies.enter ();
+-      (match rx_poll ~in_place_ok:in_place nf callback with
++      (match rx_poll ~in_place_ok:in_place ~accept nf callback with
+        | exception ex -> Copies.leave (); Lwt.fail ex
+        | p ->
+          (* allocation free unless a callback waited (Copies.around has
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -107,7 +107,7 @@
+       PATCH (qubes-mirage-firewall). *)
+ 
+   val listen_csum :
+-    ?in_place:bool ->
++    ?in_place:bool -> ?accept:(unit -> bool) ->
+     t -> (Cstruct.t -> csum:int -> gso_size:int -> unit Lwt.t) -> (unit, error) result Lwt.t
+   (** [listen] that also tells the callback what the sender said about each
+       frame's checksum ([csum], one of {!Csum}) and, for a GSO frame, the
+@@ -124,7 +124,15 @@
+       buffer is the callback's only until its promise resolves, when the
+       page is zeroed and offered to the backend again, so whatever the
+       callback keeps beyond that it must copy. The backend's access to the
+-      page has ended before the callback sees it. *)
++      page has ended before the callback sees it.
++
++      [accept] (by default always true) is asked for each frame before there
++      is a buffer for it. A frame it answers [false] for is lost: the peer
++      gets its slots back, the callback does not see it, and it is in no
++      counter here. That is for a program short of memory. If it drops such
++      frames in the callback, each has had its buffer, up to 64 KB, by then,
++      and until a collection has freed those they use up the memory that is
++      left. *)
+ 
+   val write_csum :
+     t -> csum:int -> gso_size:int -> size:int -> (Cstruct.t -> int) -> (unit, error) result Lwt.t

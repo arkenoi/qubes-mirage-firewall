@@ -8,10 +8,11 @@
 
 (rule
  (target netif.ml)
- (deps ../duniverse/mirage-net-xen/lib/netif.ml netif_tail.ml)
+ (deps ../duniverse/mirage-net-xen/lib/netif.ml netif_head.ml netif_tail.ml)
  (action
   (with-stdout-to %{target}
    (progn
+    (cat netif_head.ml)
     (run sed "$d" ../duniverse/mirage-net-xen/lib/netif.ml)
     (cat netif_tail.ml)))))
 
@@ -66,16 +67,16 @@
  (name test_peers)
  (enabled_if (= %{context_name} "default"))
  (wrapped false)
- (modules world wire linux_netfront linux_netback windows_rx domains)
+ (modules world wire linux_netfront linux_netback windows_rx domains buffers)
  (ocamlopt_flags (:standard -O3))
  (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test memory_short_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test memory_short_test)
  (ocamlopt_flags (:standard -O3))
  (foreign_stubs
   (language c)
@@ -195,6 +196,7 @@
    (run ./segment_test.exe)
    (run ./rules_test.exe)
    (run ./memory_test.exe)
+   (run ./memory_short_test.exe)
    (run ./fragments_test.exe)
    (run ./clients_test.exe)
    (run ./dns_test.exe)

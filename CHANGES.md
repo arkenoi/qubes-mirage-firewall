@@ -324,6 +324,14 @@
   collection does not free enough a compaction now follows, at most one a second. And OCaml's
   automatic collector works on right after a forced collection. It used to rest until the
   firewall had allocated several times the size of its heap.
+* While memory is short a frame no longer gets a buffer. The check came after the frame had
+  been copied, and not at all for ARP, IPv6 and frames with a wrong source: up to 64 KB for
+  every frame, given back only by the next collection, so that a client that went on sending
+  could use up what was left. Now it comes first, for every frame from a client or the netvm.
+  So ARP and the answers to the firewall's own DNS queries are dropped then as well.
+* A frame that there is no buffer for because the heap is full of holes (64 KB in one piece)
+  is lost, and nothing else. One from a client ended the service of the client's interface,
+  and one from the netvm kept its receive pages: after fifteen of 64 KB nothing arrived any more.
 * Log a [net] line once a minute: frames, bytes and the average frame each way on the uplink
   and with the clients, listen-loop wake-ups and frames received per wake-up, notifications
   sent, grant copies, minor and major collections, NAT entries, what waits for slow clients and

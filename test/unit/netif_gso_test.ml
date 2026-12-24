@@ -64,9 +64,9 @@ type client = {
 }
 
 (* A client on [dev], the firewall's end of it [fc] listening. *)
-let connected dev fc =
+let connected ?accept dev fc =
   let c = { dev; tx = N.test_tx_sring dev; prod = 0; seen = 0; got = [] } in
-  Lwt.on_any (N.listen_csum fc (fun f ~csum ~gso_size ->
+  Lwt.on_any (N.listen_csum ?accept fc (fun f ~csum ~gso_size ->
       fail_if_told ();
       c.got <- (Cstruct.to_string f, csum, gso_size) :: c.got;
       Lwt.return_unit))
@@ -75,10 +75,10 @@ let connected dev fc =
   drain ();
   c
 
-let client ?(gso = true) () =
+let client ?accept ?(gso = true) () =
   let dev = front ~dom:dom_cl ~backend:dom_fw () in
   St.current := dom_fw;
-  connected dev
+  connected ?accept dev
     (now (N.test_back ~accepts_gso_v4:gso ~domid:dom_cl ~device_id:!next_vif
             ~frontend_mac:(mac "00:16:3e:5e:6c:14") ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500
             ~front:dev ~peer_accepts_gso_v4:false ()))
@@ -789,6 +789,71 @@ let answered_from_the_callback ~name ~send_gso ~peer_gso ~fill ~writer () =
            (if !handled = 1 then "went out" else "NEVER WENT OUT"))
     (waits && not (Lwt.is_sleeping blocked) && !handled = 1)
 
+(* Frames the caller does not take in (listen_csum's [accept]): each of their
+   slots is answered as a refused frame's, nothing is copied, handed up or
+   logged, and no buffer made. It is asked for every frame, so that one may
+   pass right behind one that does not. *)
+let not_accepted () =
+  let asked = ref 0 and takes = ref (fun _ -> false) in
+  let c = client ~accept:(fun () -> incr asked; !takes !asked) () in
+  let one = frame ~first:1514 ~extra:[] [] and three = frame [ (0, 4096); (100, 2000) ]
+  and most = frame (List.init 15 (fun _ -> (0, 4096)) @ [ (7, 4029) ]) in
+  (* the frames in one push, and whether the answers are right for those [taken] *)
+  let sent ~taken frames =
+    let at = c.prod in
+    ignore (send c (List.concat frames));
+    let slots = List.concat (List.mapi (fun i f -> List.map (fun s -> (s, taken (i + 1))) f) frames) in
+    responses c = List.mapi (fun k (s, taken) -> match s with
+        | Request _ -> ((at + k) land 255, if taken then okay else error)
+        | Descriptor _ -> (-1, null)) slots in
+  let copies = !Netif.Totals.grant_copies and wrong = ref 0 and made = ref 0 in
+  let said = logged (fun () ->
+      made := fst (Buffers.made (fun () ->
+          for _ = 1 to 100 do
+            List.iter (fun f -> if not (sent ~taken:(fun _ -> false) [ f ]) then incr wrong) [ one; three; most ]
+          done))) in
+  check (Printf.sprintf "backend: 300 frames that are not accepted, asked %d times: %d answered otherwise, %d handed up, \
+                         %d pieces copied, %d buffers, %d log lines"
+           !asked !wrong (List.length c.got) (!Netif.Totals.grant_copies - copies) !made (List.length said))
+    (!asked = 300 && !wrong = 0 && c.got = [] && !Netif.Totals.grant_copies = copies && !made = 0 && said = []);
+  let every_second n = n land 1 = 0 in
+  takes := every_second;
+  let wrong = ref 0 in
+  for _ = 1 to 100 do
+    asked := 0;
+    c.got <- [];
+    let ok = sent ~taken:every_second [ one; three; three; one; three; most ] in
+    let blank = Netif.Csum.blank in
+    if not (ok && List.rev c.got = [ (content three, blank, 1460); (content one, blank, 0); (content most, blank, 1460) ])
+    then incr wrong
+  done;
+  check (Printf.sprintf "backend: 100 pushes of six frames, every second one accepted: %d answered or handed up otherwise" !wrong)
+    (!wrong = 0)
+
+(* Memory enough, but no 64 KB in one piece: that frame is lost, the frames
+   before and behind it are not, and the client is served on. *)
+let no_buffer () =
+  let c = client () in
+  let one = frame ~first:1514 ~extra:[] [] and most = frame (List.init 15 (fun _ -> (0, 4096)) @ [ (7, 4029) ]) in
+  let refused = ref 0 and wrong = ref 0 in
+  Xen_os.Memory.refuse := (fun n -> n > 4096 && (incr refused; true));
+  let said = logged (fun () ->
+      for _ = 1 to 100 do
+        c.got <- [];
+        ignore (send c (one @ most @ one));
+        ignore (responses c);
+        let it = (content one, Netif.Csum.blank, 0) in
+        if List.rev c.got <> [ it; it ] || unanswered c > 0 then incr wrong
+      done) in
+  Xen_os.Memory.refuse := (fun _ -> false);
+  check (Printf.sprintf "backend: a frame of 64 KB without a buffer between two of 1514 bytes, 100 times: %d buffers refused, \
+                         %d times not as it should be, %d log lines" !refused !wrong (List.length said))
+    (!refused = 100 && !wrong = 0 && List.length said = 3);
+  c.got <- [];
+  ignore (send c most);
+  ignore (responses c);
+  check "backend: with memory again it is handed up" (c.got = [ (content most, Netif.Csum.blank, 1460) ])
+
 let () =
   Logs.set_level None;
   (* A frame dropped for what its slots say: every slot it took is answered,
@@ -823,6 +888,8 @@ let () =
   without_the_feature ();
   sender ();
   pages_when_memory_is_short ();
+  not_accepted ();
+  no_buffer ();
   let plain up = N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:60 (fun _ -> 60) in
   answered_from_the_callback ~name:"an uplink's reply while its ring is full" ~send_gso:true ~peer_gso:false
     ~fill:(fun up -> for _ = 1 to 256 do ignore (plain up) done) ~writer:plain ();
@@ -850,14 +917,14 @@ let () =
     @ [ (raw 0 0 0 last, String.make last 'x') ] in
   (* An uplink, how many frames its listener was handed, and what the netvm
      writes to it. *)
-  let uplink ?in_place () =
+  let uplink ?in_place ?accept () =
     let cl = front ~dom:dom_cl ~backend:dom_fw () in
     St.current := dom_fw;
     let fc = now (N.test_back ~domid:dom_cl ~device_id:!next_vif ~frontend_mac:(mac "00:16:3e:5e:6c:14")
                     ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500 ~front:cl ~peer_accepts_gso_v4:true ()) in
     let delivered = ref 0 in
     St.current := dom_cl;
-    ignore (N.listen_csum ?in_place cl (fun _ ~csum:_ ~gso_size:_ -> fail_if_told (); incr delivered; Lwt.return_unit));
+    ignore (N.listen_csum ?in_place ?accept cl (fun _ ~csum:_ ~gso_size:_ -> fail_if_told (); incr delivered; Lwt.return_unit));
     drain ();
     let write ?stray f = St.current := dom_fw; let ok = N.test_rx_write_raw ?stray fc f in drain (); ok in
     (cl, delivered, write) in
@@ -911,6 +978,36 @@ let () =
   check (Printf.sprintf "frontend: 300 frames without the descriptor they announce: %d handed up, %d log lines"
            !delivered (List.length said))
     (!delivered = 300 && said = []);
+  (* Those the caller does not take in: no buffer, and their pages back. *)
+  List.iter (fun (name, in_place) ->
+      let asked = ref 0 and takes = ref false in
+      let cl, delivered, write = uplink ~in_place ~accept:(fun () -> incr asked; !takes) () in
+      let pages0 = N.test_rx_pages cl and one = [ (raw 0 0 1 1514, String.make 1514 'x') ] in
+      let taken = ref 0 and made = ref 0 in
+      let said = logged (fun () ->
+          made := fst (Buffers.made ~dom:dom_cl (fun () ->
+              for _ = 1 to 150 do List.iter (fun f -> if write f then incr taken) [ whole; one ] done))) in
+      check (Printf.sprintf "frontend: 300 frames that are not accepted, %s, asked %d times: %d taken, %d of %d pages left, \
+                             %d handed up, %d buffers, %d log lines"
+               name !asked !taken (N.test_rx_pages cl) pages0 !delivered !made (List.length said))
+        (!asked = 300 && !taken = 300 && N.test_rx_pages cl = pages0 && !delivered = 0 && !made = 0 && said = []);
+      takes := true;
+      let ok = write whole && write one in
+      check (Printf.sprintf "frontend: then two that are: %d handed up" !delivered)
+        (ok && !delivered = 2 && N.test_rx_pages cl = pages0))
+    [ ("read in place", true); ("copied", false) ];
+  (* Those there is no buffer for: their pages go back all the same. *)
+  let cl, delivered, write = uplink () in
+  let pages0 = N.test_rx_pages cl and refused = ref 0 and taken = ref 0 in
+  Xen_os.Memory.refuse := (fun _ -> incr refused; true);
+  let said = logged (fun () -> for _ = 1 to 300 do if write whole then incr taken done) in
+  Xen_os.Memory.refuse := (fun _ -> false);
+  check (Printf.sprintf "frontend: 300 frames without a buffer: %d refused, %d taken, %d of %d pages left, %d handed up, %d log lines"
+           !refused !taken (N.test_rx_pages cl) pages0 !delivered (List.length said))
+    (!refused = 300 && !taken = 300 && N.test_rx_pages cl = pages0 && !delivered = 0 && List.length said = 3);
+  let ok = write whole in
+  check (Printf.sprintf "frontend: with memory again: %d handed up" !delivered)
+    (ok && !delivered = 1 && N.test_rx_pages cl = pages0);
   let c = client () in
   failing := true;
   let said = logged (fun () -> for _ = 1 to 300 do ignore (send c [ Request { page = 0; offset = 0; size = 100; flags = 0 } ]) done) in
