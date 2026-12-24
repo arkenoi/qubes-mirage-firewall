@@ -19,7 +19,7 @@ type t = {
   nameserver : io_addr;
   stack : stack;
   timeout_ns : int64;
-  mutable requests : string Lwt_condition.t IM.t;
+  mutable requests : string Lwt_condition.t IM.t; (* by [key] *)
 }
 
 type context = t
@@ -28,11 +28,15 @@ let nameservers { protocol; nameserver; _ } = (protocol, [ nameserver ])
 let rng = Mirage_crypto_rng.generate ?g:None
 let clock = Mirage_mtime.elapsed_ns
 
+(* A query is known by the port it left from and its id together: what comes
+   to another query's port with this id is not its answer. *)
+let key ~port message = (port lsl 16) lor String.get_uint16_be message 0
+
 let rec read t =
   let _, _, answer = t.stack in
-  Lwt_mvar.take answer >>= fun (_, data) ->
+  Lwt_mvar.take answer >>= fun (header, data) ->
   (if String.length data > 2 then
-     match IM.find_opt (String.get_uint16_be data 0) t.requests with
+     match IM.find_opt (key ~port:header.Udp_packet.dst_port data) t.requests with
      | Some cond -> Lwt_condition.broadcast cond data
      | None -> ());
   read t
@@ -63,18 +67,22 @@ let send_recv (ctx : context) buf : (string, [> `Msg of string ]) result Lwt.t =
   let src_port, evict =
     My_nat.free_udp_port router.nat ~src:router.config.our_ip ~dst ~dst_port:53
   in
-  let id = String.get_uint16_be buf 0 in
-  with_timeout ctx.timeout_ns
-    (let cond = Lwt_condition.create () in
-     ctx.requests <- IM.add id cond ctx.requests;
-     send_udp ~src_port ~dst ~dst_port buf >|= Rresult.R.open_error_msg
-     >>= function
-     | Ok () -> Lwt_condition.wait cond >|= fun dns_response -> Ok dns_response
-     | Error _ as e -> Lwt.return e)
-  >|= fun result ->
-  ctx.requests <- IM.remove id ctx.requests;
-  evict ();
-  result
+  let key = key ~port:src_port buf in
+  (* The port and the entry are given back whatever becomes of the query: it is
+     cancelled when the client whose packet waits for the name goes away. *)
+  Lwt.finalize
+    (fun () ->
+      with_timeout ctx.timeout_ns
+        (let cond = Lwt_condition.create () in
+         ctx.requests <- IM.add key cond ctx.requests;
+         send_udp ~src_port ~dst ~dst_port buf >|= Rresult.R.open_error_msg
+         >>= function
+         | Ok () -> Lwt_condition.wait cond >|= fun dns_response -> Ok dns_response
+         | Error _ as e -> Lwt.return e))
+    (fun () ->
+      ctx.requests <- IM.remove key ctx.requests;
+      evict ();
+      Lwt.return_unit)
 
 let close _ = Lwt.return_unit
 let bind = Lwt.bind

@@ -43,6 +43,10 @@
   on which the same resolver answers a client, and only what comes from the resolver, from
   port 53, is taken for the answer. Everything sent to that port was, so a client's UDP
   connection that had the same port got nothing while the query was out.
+* DNS queries of the firewall's own, again: one that is given up because the client whose packet
+  waits for it goes away gives its port and its entry back. Both stayed for ever. An answer
+  counts for the query whose port it comes to, not for any query with its id: two queries with
+  the same id disturbed each other, and the first ended with the answer to the second.
 * NAT: a frame with a TTL of 0, of a connection that has its entry, is dropped. It was taken
   for a new connection's first: the rules were asked, and the connection was given another
   port, drawn until it was one in use for the same server, the answers to which then went to

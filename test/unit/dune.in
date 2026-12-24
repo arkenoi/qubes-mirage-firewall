@@ -104,6 +104,16 @@
  (modules vif_test uplink_test clients_test)
  (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes))
 
+; the firewall's own queries, by its transport and the DNS client of duniverse/
+(copy_files# ../my_dns.ml)
+
+(executable
+ (name dns_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules dns_test my_dns)
+ (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes
+   dns dns-client domain-name rresult mirage-crypto-rng))
+
 ; the xenstore client, as patched in duniverse/
 (executable
  (name xs_test)
@@ -187,6 +197,7 @@
    (run ./memory_test.exe)
    (run ./fragments_test.exe)
    (run ./clients_test.exe)
+   (run ./dns_test.exe)
    (run ./log_test.exe)
    (run ./pipeline.exe -test)
    (run ./pipeline.exe -test -gso)

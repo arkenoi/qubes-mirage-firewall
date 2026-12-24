@@ -140,9 +140,10 @@ let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false)
   refill p;
   { p; ip; mac; reading = true }
 
-(* The netvm's answer to a request for its address *)
+(* The netvm's answer to a request for an address: Qubes has it answer for every
+   one but the firewall's own (proxy_arp) *)
 let arp_reply d =
-  if be16 d 20 <> 1 || String.sub d 38 4 <> Ipaddr.V4.to_octets netvm_ip then None
+  if be16 d 20 <> 1 || String.sub d 38 4 = Ipaddr.V4.to_octets fw_ip then None
   else
     let b = Bytes.of_string (String.sub d 0 42) in
     let mac_nvb = Macaddr.to_octets mac_nvb in
