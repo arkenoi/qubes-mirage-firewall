@@ -316,8 +316,9 @@ let after_each_request () =
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception in a thread of its own: " ^ Printexc.to_string ex) false);
   Nat_table.seed_hash 0x2545f491;
-  Qubes.DB.set [ ("/qubes-gateway", Ipaddr.V4.to_string netvm_ip) ];
-  Dao.network_config := Some config;
+  Qubes.DB.set (List.map (fun (key, ip) -> (key, Ipaddr.V4.to_string ip))
+                  [ ("/qubes-ip", fw_ip); ("/qubes-gateway", netvm_ip);
+                    ("/qubes-primary-dns", config.dns); ("/qubes-secondary-dns", config.dns2) ]);
   scenarios "xenstored answers at once";
   Xs.answer := Lwt.pause;
   scenarios "xenstored takes its time";

@@ -985,7 +985,15 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
 (** Watch XenStore for notifications of new clients. *)
 let wait_clients get_ts dns_client dns_servers qubesDB router =
   let clients : (Cleanup.t * Ipaddr.V4.t) Dao.VifMap.t ref = ref Dao.VifMap.empty in
-  Dao.watch_clients @@ fun new_set ->
+  let rec watch update =
+    Lwt.catch
+      (fun () -> Dao.watch_clients update)
+      (fun e ->
+        (* never into the main loop: an exception there ends the firewall *)
+        Log.err (fun f -> f "client watch failed: %s" (Printexc.to_string e));
+        Mirage_sleep.ns (Duration.of_sec 5) >>= fun () -> watch update)
+  in
+  watch @@ fun new_set ->
   (* Check for removed clients *)
   let clean_up_clients key (cleanup, ip) =
     if not (Dao.VifMap.mem key new_set) then (

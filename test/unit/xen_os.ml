@@ -367,8 +367,11 @@ module Xs = struct
           (fun x -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup wakener x; Lwt.return_unit)
           (fun ex -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup_exn wakener ex; Lwt.return_unit));
     result
-  (* the names of the nodes under [path] *)
+  (* the names of the nodes under [path]; a test can have something happen
+     just before one is looked at *)
+  let on_directory = ref (fun (_ : string) -> ())
   let directory () path =
+    !on_directory path;
     let under = path ^ "/" in
     let name key _ l =
       if String.starts_with ~prefix:under key then

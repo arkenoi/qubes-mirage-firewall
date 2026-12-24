@@ -419,17 +419,16 @@ let gone () =
       let start f = Linux_netfront.set_dom dom_fw; Lwt.async f in
       start (fun () -> Dispatcher.wait_clients Mtime_clock.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] () w.router);
       let addr = ip "10.137.0.22" in
-      let vifs = ref Dao.VifMap.empty in
-      let changed m = vifs := m; !Dao.vifs_changed m in
       let b = w.b in
+      (* the address is what wait_clients takes a client up for *)
       let arrives dom =
         w.b <- client_arrives w.router ~dom ~ip:addr ~mac:(mac "00:16:3e:5e:6c:16") ~gso:true
-            ~serve:(fun vif ip -> changed (Dao.VifMap.add vif ip !vifs)) [];
+            ~serve:(fun _ ip -> xs_write_key (client_back dom ^ "/ip") (Ipaddr.V4.to_string ip); Lwt.return_unit) [];
         turn w; forget w;
         w.b in
       let leaves c =
         client_leaves w c;
-        start (fun () -> changed (Dao.VifMap.remove { Dao.ClientVif.domid = c.p.dom; device_id = 0 } !vifs));
+        start (fun () -> Xen_os.Xs.rm () (client_back c.p.dom));
         turn w in
       let flows c = List.map (fun p -> (p, opens w c p 40000)) protocols in
       let a's = flows w.a in

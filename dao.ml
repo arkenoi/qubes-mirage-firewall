@@ -27,10 +27,15 @@ module VifMap = struct
   let find key t = try Some (find key t) with Not_found -> None
 end
 
+(* Nothing is in a directory that is not there. The toolstack removes a client's
+   while we look: it can be gone although the listing above it had it. *)
 let directory ~handle dir =
-  Xen_os.Xs.directory handle dir >|= function
-  | [ "" ] -> [] (* XenStore client bug *)
-  | items -> items
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.directory handle dir >|= function
+      | [ "" ] -> [] (* XenStore client bug *)
+      | items -> items)
+    (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
 
 let db_root client_ip = "/qubes-firewall/" ^ Ipaddr.V4.to_string client_ip
 
@@ -191,12 +196,19 @@ let watch_clients fn =
   Log.info (fun f -> f "Watching %s" backend_vifs);
   Xen_os.Xs.wait xs (fun handle ->
       Lwt.catch
-        (fun () -> directory ~handle backend_vifs)
-        (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
-      >>= fun items ->
-      Xen_os.Xs.make () >>= fun xs ->
-      Lwt_list.map_p (vifs xs) items >>= fun items ->
-      fn (List.concat items |> VifMap.of_list) >>= fun () ->
+        (fun () ->
+          directory ~handle backend_vifs >>= fun items ->
+          Xen_os.Xs.make () >>= fun xs ->
+          Lwt_list.map_p (vifs xs) items >>= fun items ->
+          fn (List.concat items |> VifMap.of_list))
+        (fun ex ->
+          (* Any exception but Eagain ends the wait. The clients stay as they
+             are until the next change. *)
+          Log.err (fun f ->
+              f "Cannot tell which clients there are: %s"
+                (Printexc.to_string ex));
+          Lwt.return_unit)
+      >>= fun () ->
       (* Wait for further updates *)
       Lwt.fail Xs_protocol.Eagain)
 
