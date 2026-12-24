@@ -56,7 +56,7 @@
      request spent. The bytes go into the request's page at the
      response's offset. Pushed and notified once, when the frame is whole;
      false, writing nothing, if fewer requests are posted than [slots]. *)
-  let test_rx_write_raw nf (slots : (string * string) list) =
+  let test_rx_write_raw ?(stray = false) nf (slots : (string * string) list) =
     match nf.t.ending with
     | Front _ -> invalid_arg "test_rx_write_raw: a backend"
     | Back { rx_grants ; rx_ring ; _ } ->
@@ -70,7 +70,7 @@
             Cstruct.blit_from_string raw 0 slot 0 8;
             if extras then u16 raw 0 land 0x100 <> 0 (* type, then flags: MORE *)
             else begin
-              Cstruct.LE.set_uint16 slot 0 req.RX.Request.id;
+              Cstruct.LE.set_uint16 slot 0 (if stray then req.RX.Request.id lxor 0x8000 else req.RX.Request.id);
               (match Xen_os.Xen.table.(Int32.to_int req.RX.Request.gref) with
                | Some page ->
                  if data <> "" then
