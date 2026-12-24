@@ -1,0 +1,26 @@
+diff -ruN a/client_lwt/xs_client_lwt.ml b/client_lwt/xs_client_lwt.ml
+--- a/client_lwt/xs_client_lwt.ml
++++ b/client_lwt/xs_client_lwt.ml
+@@ -176,6 +176,12 @@
+           return ())
+       >>= fun () -> Lwt.fail e
+ 
++    (* PATCH (qubes-mirage-firewall): the watch event's branch went on into
++       [dispatcher] itself, and the bind after it did so again, so every event
++       left one more pending bind behind the loop that nothing ever resolved:
++       232 bytes for as long as the firewall runs. A client can write its own
++       frontend's state, which we watch, as often as it likes. The branch now
++       returns, and only the bind after it goes on. *)
+     let rec dispatcher t =
+       Lwt.catch (fun () -> recv_one t) (handle_exn t) >>= fun pkt ->
+       match get_ty pkt with
+@@ -186,8 +192,7 @@
+               (* We may get old watches: silently drop these *)
+               if Hashtbl.mem t.watchevents token then
+                 Watcher.put (Hashtbl.find t.watchevents token) path
+-                >>= fun () -> dispatcher t
+-              else dispatcher t
++              else return ()
+           | _ -> handle_exn t Malformed_watch_event)
+           >>= fun () -> dispatcher t
+       | _ -> (
