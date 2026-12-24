@@ -162,6 +162,8 @@
 * Timers: a sleep started while the main loop always has something to do ends in time, not at the
   first moment of rest (ARP's retries, DNS timeouts, the waits of a change of netvm), and a
   timeout that is cancelled is dropped soon, not at its deadline.
+* Grants: taking a page back that the netvm begins to use at that very moment is tried again
+  later. The firewall stood still until the netvm was done with the page.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
