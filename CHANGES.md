@@ -283,7 +283,7 @@
 * Support clients that close and reconnect their vif (#230). A connection and a vif no longer
   share a lifetime: per-connection state is released on close, the IP frees immediately, and the
   vif is served again. A Windows guest closes its device at PnP start and on every driver restart.
-* Contain client failures: an exception escaping Lwt.async takes down the whole unikernel rather
+* Contain client failures: an exception escaping Lwt.async took down the whole unikernel rather
   than one client, and reconnection makes three such paths routine (two of them pre-existing).
 * client_eth: remove only our own IP entry. An HVM's two vifs share one IP, so cleanup for a
   client that was never admitted could evict the live one.
