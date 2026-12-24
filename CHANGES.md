@@ -11,7 +11,8 @@
   a wrong checksum, the frame is dropped. Without the option nothing changes.
 * The Salt file installs the release named in it, and only if the image has the sha256 written
   beside it, compared in dom0. It took the name of the latest release from a disposable qube
-  into commands dom0 runs as root, and checked the image only in the qube that downloaded it.
+  into commands dom0 runs as root, and checked the image only in the qube that downloaded it. An
+  image that is there under that release's name with another hash is replaced.
   test/salt/run.py tests it.
 * Library patches are carried in patches/ and applied to the fetched sources by
   scripts/patch-libs.sh (make unikernel runs it), exactly (no fuzz). A patched library is known by
