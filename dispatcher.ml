@@ -555,7 +555,7 @@ let icmp_error_drops = limited ()
    another client's. The error leaves with our address, like all that is
    translated. [None]: the packet is none, or one for another client, about
    whose packets the NAT table knows nothing; or the netvm's, connected to us
-   as a client is. *)
+   as a client is. One for such a netvm is for the outside. *)
 let icmp_error_from_client ~gso_size t packet =
   match packet with
   | `IPv4 (ip, `ICMP (icmp, quoted))
@@ -569,7 +569,8 @@ let icmp_error_from_client ~gso_size t packet =
       match if was_sent_to_it then translate t ~from:Client packet else Error `Untranslated with
       | Ok (`IPv4 (ip, transport)) ->
           Some (forward_ipv4 ~gso_size t (`IPv4 ({ ip with src = t.config.our_ip }, transport)))
-      | Error _ when was_sent_to_it && Option.is_some (target_client t ip.dst) -> None
+      | Error _ when was_sent_to_it && Option.is_some (target_client t ip.dst)
+                     && Ipaddr.V4.compare ip.dst t.config.netvm_ip <> 0 -> None
       | Error _ ->
           limited_log icmp_error_drops ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
               Log.warn (fun f ->

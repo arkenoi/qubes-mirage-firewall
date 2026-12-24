@@ -285,6 +285,16 @@ let netvm_as_client () =
               is_error e (one w (`Client w.a) "its error about A's %s to %s" p.name what)
                 ~from:netvm_ip ~to_:w.a.ip ~src:w.a.ip ~dst:to_ ~at:p.port_out 40000)
             [ ("a server", server); ("the netvm", netvm_ip) ]) protocols;
+      (* about what never came from it: one line in the log for all, at most *)
+      logged := 0;
+      for k = 1 to 100 do
+        let p = List.nth protocols (k mod 3) in
+        from_client w w.a ~dst:netvm_ip ~proto:1
+          (error (List.nth errors (k mod 6))
+             (packet (frame ~macs:(mac_a, mac_a) ~src:netvm_ip ~dst:w.a.ip ~proto:p.proto (p.back ~src:netvm_ip ~dst:w.a.ip k))));
+        nothing w "A's error about no %s of the netvm's" p.name
+      done;
+      if !logged > 1 then bad "%d messages in the log about 100 errors" !logged;
       let ports () = List.map (fun p ->
           from_client w w.a ~dst:netvm_ip ~proto:p.proto (p.out ~src:w.a.ip ~dst:netvm_ip 40000);
           be16 (one w (`Client w.b) "A's %s to the netvm" p.name) (34 + p.port_out)) protocols in
