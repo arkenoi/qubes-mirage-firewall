@@ -1284,8 +1284,9 @@ let connect ~client_gso ~devid ~backend config =
    backend whose domain is gone reads as EACCES, not ENOENT: xenstored checks
    the nearest node that still exists, the dead domain's, which we may not
    read (seen on Xen: it escaped as an exception and ended the firewall).
-   Any other error is logged and waited out: a spurious replacement would
-   wait for a fresh device that never comes. *)
+   Any other error says nothing about the uplink: a spurious replacement would
+   wait for a fresh device that never comes. The caller has to look again: the
+   change we failed to read may have been the last one. *)
 let uplink_backend_gone uplink =
   Xen_os.Xs.make () >>= fun xs ->
   Xen_os.Xs.wait xs (fun h ->
@@ -1310,10 +1311,7 @@ let uplink_backend_gone uplink =
               Lwt.return
                 ("the backend of " ^ uplink.vif
                ^ " cannot be read: its domain is gone")
-          | e ->
-              Log.warn (fun f ->
-                  f "uplink watch: %s; watching on" (Printexc.to_string e));
-              Lwt.fail Xs_protocol.Eagain))
+          | e -> Lwt.fail e))
 
 (* Waits for a network device whose backend is new and waits for a frontend
    (InitWait): the restarted or new netvm's. While it is Initialising, as
@@ -1324,8 +1322,10 @@ let uplink_backend_gone uplink =
    Its device id is read, not assumed.
 
    [any] is for the device we were started with, or the first we are given:
-   its netvm may be in any state but Initialising. *)
-let wait_fresh_vif ?(any = false) () =
+   its netvm may be in any state but Initialising. So may that of the device
+   we have [tried] already, but for Connected: that would be to our rings of
+   then (see start_over). *)
+let wait_fresh_vif ?(any = false) ?tried () =
   Xen_os.Xs.make () >>= fun xs ->
   Xen_os.Xs.wait xs (fun h ->
       Lwt.catch
@@ -1341,16 +1341,68 @@ let wait_fresh_vif ?(any = false) () =
             match Xen_os.Device_state.of_string st with
             | Xen_os.Device_state.InitWait -> Some (id, be)
             | Xen_os.Device_state.Initialising -> None
-            | _ -> if any then Some (id, be) else None)
+            | st ->
+                let again = tried = Some (id, be) in
+                if any || (again && st <> Xen_os.Device_state.Connected) then
+                  Some (id, be)
+                else None)
           (function
-            | Xs_protocol.Enoent _ | Xs_protocol.Error _ ->
-                (* gone, or a dead domain's (EACCES): not this one *)
+            | Xs_protocol.Enoent _ | Xs_protocol.Error "EACCES" ->
+                (* gone, or a dead domain's: not this one. After any other
+                   error it may well be this one, and nothing need change
+                   any more: whoever waits here has to look again. *)
                 Lwt.return_none
             | e -> Lwt.fail e)
       in
       Lwt_list.filter_map_s fresh ids >>= function
       | found :: _ -> Lwt.return found
       | [] -> Lwt.fail Xs_protocol.Eagain)
+
+(* For the device of an attempt that failed after we had told the netvm that
+   we were connected. Its backend is Connected to the rings of that attempt,
+   which are gone, and would neither take others nor wait for a frontend
+   again. So the device is closed and started again, as by a driver that is
+   loaded anew. Nothing is done to a device that dom0 has made since. *)
+let start_over (devid, backend) =
+  let ours = Fmt.str "device/vif/%d" devid in
+  Xen_os.Xs.make () >>= fun xs ->
+  let from before after =
+    Xen_os.Xs.transaction xs (fun h ->
+        (* never raises: that would leave the transaction open *)
+        Lwt.catch
+          (fun () ->
+            Xen_os.Xs.read h (ours ^ "/backend") >>= fun be ->
+            Xen_os.Xs.read h (ours ^ "/state") >>= fun st ->
+            if be = backend && Xen_os.Device_state.of_string st = before then
+              Xen_os.Xs.write h (ours ^ "/state")
+                (Xen_os.Device_state.to_string after)
+              >|= fun () -> Ok true
+            else Lwt.return (Ok false))
+          (function
+            | Xs_protocol.Enoent _ -> Lwt.return (Ok false)
+            | e -> Lwt.return (Error e)))
+    >>= function
+    | Ok changed -> Lwt.return changed
+    | Error e -> Lwt.fail e
+  in
+  let has_let_go () =
+    Lwt.catch
+      (fun () ->
+        Xen_os.Xs.wait xs (fun h ->
+            Xen_os.Xs.read h (backend ^ "/state") >>= fun st ->
+            match Xen_os.Device_state.of_string st with
+            | Xen_os.Device_state.Connected -> Lwt.fail Xs_protocol.Eagain
+            | _ -> Lwt.return_unit))
+      (function
+        | Xs_protocol.Enoent _ | Xs_protocol.Error "EACCES" -> Lwt.return_unit
+        | e -> Lwt.fail e)
+  in
+  from Connected Closed >>= fun closed ->
+  (if closed then
+     Lwt.pick [ has_let_go (); Mirage_sleep.ns (Duration.of_sec 5) ]
+   else Lwt.return_unit)
+  >>= fun () ->
+  from Closed Initialising >|= ignore
 
 (* Connects to our netvm, however long it takes until there is one. A netvm
    that goes away meanwhile ends the attempt and not the firewall, which would
@@ -1364,15 +1416,19 @@ let connect_uplink ?(first = false) qubesDB router =
         f "still no uplink: our netvm has no network device for us");
     remind (Duration.of_hour 1)
   in
-  let rec again n =
+  let rec again ?tried n =
+    let last = ref tried in
     Lwt.catch
       (fun () ->
+        (match tried with Some vif -> start_over vif | None -> Lwt.return_unit)
+        >>= fun () ->
         Lwt.pick
           [
-            wait_fresh_vif ~any:(first && n = 1) ();
+            wait_fresh_vif ~any:(first && tried = None) ?tried ();
             remind (Duration.of_sec 10);
           ]
         >>= fun (devid, backend) ->
+        last := Some (devid, backend);
         Log.info (fun f ->
             f "new network device %d (backend %s)" devid backend);
         Dao.read_network_config qubesDB >>= fun config ->
@@ -1381,7 +1437,7 @@ let connect_uplink ?(first = false) qubesDB router =
       (fun e ->
         Log.warn (fun f -> f "uplink: %s; trying again" (Printexc.to_string e));
         Mirage_sleep.ns (Duration.of_sec (min 60 (5 * n))) >>= fun () ->
-        again (n + 1))
+        again ?tried:!last (n + 1))
   in
   again 1 >>= fun (config, uplink) ->
   Dao.print_network_config config;

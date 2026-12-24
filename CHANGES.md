@@ -191,6 +191,14 @@
   good connection to the new one was taken down as if it were the old one's: either way there
   was no uplink until the netvm was restarted once more. A transaction with xenstore in which a
   write is refused is ended now; it stayed open, and a domain may have ten.
+* xenstored may refuse a request of the firewall's while it connects to its netvm. A refused read of
+  a device was taken for "this is not ours", and nobody looked again until something changed in
+  xenstore. An attempt that failed after the firewall had written that it is connected left the
+  netvm's side connected to rings that were gone: every later attempt waited for a netvm that was
+  waiting for nothing. There was no uplink in either case until the netvm or the firewall was
+  started again. The device is now closed and started anew before the next attempt, as when a
+  driver is loaded again. The same for the watch on the uplink: a read that was refused as the netvm
+  closed our device was logged and forgotten, and the dead uplink kept.
 * qrexec: commands are taken only from dom0 (patches/mirage-qubes/02). For a call that dom0 let
   another qube make, the firewall mapped the pages that qube shared and read its messages before
   it looked at the command, which it does not know anyway. A ring order above 20 in a vchan's

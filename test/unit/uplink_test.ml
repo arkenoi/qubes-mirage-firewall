@@ -24,7 +24,13 @@ let () =
 
 (* ---- the netvm and dom0 ---- *)
 
-type netvm = { dom : int; id : int (* our device's *); mutable alive : bool; mutable connects : bool }
+type netvm = {
+  dom : int;
+  id : int; (* our device's *)
+  mutable alive : bool;
+  mutable connects : bool;
+  mutable rings : string option list; (* those its netback has taken *)
+}
 
 let dead = Hashtbl.create 16
 let current : netvm option ref = ref None
@@ -37,10 +43,22 @@ let get path = Hashtbl.find_opt Xs.store path
 let writes dir l = List.iter (fun (k, v) -> Xs.writes (dir ^ "/" ^ k) v) l
 let removes path = Linux_netfront.now (Xs.rm None path)
 
-(* Its netback answers a frontend that is Connected. *)
+(* the rings our frontend offers *)
+let offered n = List.map (fun key -> get (front n ^ "/" ^ key)) [ "tx-ring-ref"; "rx-ring-ref"; "event-channel" ]
+
+(* Its netback, as Linux's (set_backend_state): it takes the rings of a
+   frontend that says Connected as it becomes Connected itself, and never looks
+   at them again until the frontend has closed or is Initialising. *)
 let netback n =
-  if n.alive && n.connects && get (back n ^ "/state") = Some "2" && get (front n ^ "/state") = Some "4" then
-    writes (back n) [ ("state", "4") ]
+  let goes_to states = List.iter (fun state -> writes (back n) [ ("state", state) ]) states in
+  if n.alive && n.connects then
+    match (get (back n ^ "/state"), get (front n ^ "/state")) with
+    | Some "2", Some "4" -> n.rings <- offered n; goes_to [ "4" ]
+    | Some ("5" | "6"), Some "4" -> n.rings <- offered n; goes_to [ "2"; "4" ]
+    | Some "4", Some "5" -> goes_to [ "5" ]
+    | Some ("4" | "5"), Some "6" -> goes_to [ "5"; "6" ]
+    | Some ("4" | "5" | "6"), Some "1" -> goes_to [ "5"; "6"; "2" ]
+    | _ -> ()
 
 let () =
   Xs.denied := (fun path ->
@@ -55,7 +73,7 @@ let next_dom = ref 100
    is the netvm that runs already as that domain. *)
 let starts ?(connects = true) ?dom ~id () =
   let dom = match dom with Some dom -> dom | None -> incr next_dom; !next_dom in
-  let n = { dom; id; alive = true; connects } in
+  let n = { dom; id; alive = true; connects; rings = [] } in
   ( n,
     [ (fun () ->
           removes "device/vif";
@@ -108,7 +126,7 @@ let firewall_starts () =
 
 let connected (router : Dispatcher.t) =
   match (router.uplink, !current) with
-  | Some u, Some n -> n.alive && u.backend = back n && not router.uplink_lost
+  | Some u, Some n -> n.alive && u.backend = back n && n.rings = offered n && not router.uplink_lost
   | _ -> false
 
 (* time goes by until the firewall has its netvm, at most [most] seconds *)
@@ -371,25 +389,54 @@ let twice () =
       ("one netvm dies, and then the next one's device 1 goes", dies, `Another, 1, detached);
       ("one netvm's device 0 goes, and then the next netvm dies", detached, `Another, 0, dies) ]
 
-(* xenstored refuses one write, the kth of the first connection. *)
-let one_refused () =
+(* xenstored refuses a request, the kth of its kind of the first connection,
+   and with [again] the one after it as well. Some of the reads come when we
+   have told the netvm that we are connected: its netback has our rings by
+   then, and those of the next attempt are others. *)
+let one_refused (what, hook, again) =
   Xs.answer := Lwt.pause;
-  let bad = ref [] and refused = ref 0 and open_before = !Xs.left_open in
-  for k = 1 to 20 do
+  let bad = ref [] and refused = ref 0 and late = ref 0 and open_before = !Xs.left_open in
+  for k = 1 to 60 do
     fresh_xen ();
     let left = ref k in
-    ignore (arrives ~id:0 ());
-    Xs.refuse_write := (fun () -> decr left; !left = 0);
+    let n = arrives ~id:0 () in
+    hook := (fun () ->
+        decr left;
+        if !left = 0 && get (back n ^ "/state") = Some "4" then incr late;
+        !left = 0 || (again && !left = -1));
     let router = firewall_starts () in
     if not (connects_within 60. router) then bad := k :: !bad;
-    Xs.refuse_write := (fun () -> false);
+    hook := (fun () -> false);
     if !left <= 0 then incr refused;
     over router
   done;
-  check (Printf.sprintf "xenstored refuses one of our writes as we connect (%d cases): connected in the end%s" !refused
-           (match List.rev !bad with [] -> "" | l -> ", but not without write " ^ String.concat " " (List.map string_of_int l)))
+  check (Printf.sprintf "xenstored refuses %s as we connect (%d cases, in %d of them the netvm is connected already): connected in the end%s"
+           what !refused !late
+           (match List.rev !bad with [] -> "" | l -> ", but not without number " ^ String.concat " " (List.map string_of_int l)))
     (!bad = [] && !refused >= 5);
   check (Printf.sprintf "and no transaction stays open (%d did)" (!Xs.left_open - open_before)) (!Xs.left_open = open_before)
+
+(* It refuses a read as the netvm says for the last time how our device is. *)
+let last_word_refused (what, goes) =
+  let bad = ref [] and refused = ref 0 in
+  for k = 1 to 10 do
+    fresh_xen ();
+    let n = arrives ~id:0 () in
+    let router = firewall_starts () in
+    let ok = connects_within 60. router in
+    pass 1.;
+    let left = ref k in
+    Xs.refuse_read := (fun () -> decr left; !left = 0);
+    goes n;
+    pass 20.;
+    Xs.refuse_read := (fun () -> false);
+    if !left <= 0 then incr refused;
+    if not (ok && router.uplink_lost) then bad := k :: !bad;
+    over router
+  done;
+  check (Printf.sprintf "%s, and xenstored refuses one of our reads then (%d cases): noticed%s" what !refused
+           (match List.rev !bad with [] -> "" | l -> ", but not without number " ^ String.concat " " (List.map string_of_int l)))
+    (!bad = [] && !refused >= 1)
 
 let settings =
   List.map (fun (key, ip) -> (key, Ipaddr.V4.to_string ip))
@@ -427,7 +474,12 @@ let () =
   Xs.answer := Lwt.pause;
   scenarios "xenstored takes its time";
   settings_come_late ();
-  one_refused ();
+  List.iter one_refused
+    [ ("one of our writes", Xs.refuse_write, false); ("two of our writes", Xs.refuse_write, true);
+      ("one of our reads", Xs.refuse_read, false); ("two of our reads", Xs.refuse_read, true) ];
+  List.iter last_word_refused
+    [ ("the netvm closes our device", (fun n -> writes (back n) [ ("state", "5") ])); ("dom0 takes our device away", detached);
+      ("the netvm dies", dies) ];
   after_each_request ();
   twice ();
   chaos (match Sys.argv with [| _; n |] -> int_of_string n | _ -> 200);

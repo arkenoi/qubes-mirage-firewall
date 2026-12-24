@@ -323,8 +323,10 @@ module Xs = struct
   let answer = ref (fun () -> Lwt.return_unit)
   (* the paths we may not read: a dead domain's, on Xen *)
   let denied = ref (fun (_ : string) -> false)
-  (* a test can have any write refused, as at the end of our quota *)
+  (* a test can have any write refused, as at the end of our quota, and any
+     read, as of an xenstored in trouble *)
   let refuse_write = ref (fun () -> false)
+  let refuse_read = ref (fun () -> false)
   (* told of each write *)
   let on_write = ref (fun (_ : string) (_ : string) -> ())
   (* empty again, and nobody waits for a change of the one there was *)
@@ -344,7 +346,8 @@ module Xs = struct
   let read (h : handle) path =
     answered @@ fun () ->
     !on_read path;
-    if !denied path then Lwt.fail (Xs_protocol.Error "EACCES") else
+    if !denied path then Lwt.fail (Xs_protocol.Error "EACCES")
+    else if !refuse_read () then Lwt.fail (Xs_protocol.Error "EIO") else
     match Hashtbl.find_opt (seen_by h) path with
     | Some v -> Lwt.return v
     | None -> Lwt.fail (Xs_protocol.Enoent path)
