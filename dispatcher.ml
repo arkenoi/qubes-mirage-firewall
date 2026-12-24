@@ -19,7 +19,8 @@ let send_failed failures pp =
 
 (* The same for a packet that is dropped, or an address that is wrong: whoever
    sends it, a client, the LAN or the Internet, can do so all the time. [drops]
-   is that of the client it came from, or [outside_drops]. *)
+   is that of the client it came from, or could not be sent to, or
+   [outside_drops]. *)
 let dropped ?(level = Logs.Warning) drops kind pp =
   limited_log (of_kind drops kind) ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
       Log.msg level (fun f -> f "%t (%d more since the last such message)" pp suppressed))
@@ -167,6 +168,7 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
             ~proto:ethertype ?size ?gso_size fillfn)
         uncaught
 
+    method drops = outside_drops
     method takes_csum_blank = Netif.peer_takes_csum_blank netif
     method takes_gso_blank = true
 
@@ -381,7 +383,7 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
       let fill b =
         match Nat_packet.into_cstruct packet b with
         | Error e ->
-            dropped outside_drops "write" (fun f ->
+            dropped iface#drops "write" (fun f ->
                 Fmt.pf f "Failed to write packet to %a: %a (%a)" Ipaddr.V4.pp
                   iface#other_ip Nat_packet.pp_error e pp_packet packet);
             0
@@ -400,7 +402,7 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
               size))
         !fragments)
     (fun ex ->
-      dropped outside_drops "write failed" (fun f ->
+      dropped iface#drops "write failed" (fun f ->
           Fmt.pf f "Failed to write packet to %a: %s" Ipaddr.V4.pp iface#other_ip
             (Printexc.to_string ex));
       Lwt.return_unit)

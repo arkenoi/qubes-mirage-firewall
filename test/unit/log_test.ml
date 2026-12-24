@@ -108,6 +108,35 @@ let () =
   costs := ("a rule whose name cannot be resolved", rule) :: !costs;
   verdict "a rule that names a host which cannot be resolved: one line";
 
+  (* neighbours to whom nothing can be sent, for what [writev] says *)
+  let broken other writev : Fw_utils.interface = object
+    method my_mac = mac_fcb
+    method max_frame_size = 1514
+    method max_gso_frame = 0
+    method mtu = 1500
+    method my_ip = fw_ip
+    method other_ip = other
+    method writev ?size:_ ?gso_size:_ _ fill = writev fill
+    method write_ipv4 ~csum:_ ~gso_size:_ ~len:_ _ = Lwt.return_unit
+    method takes_csum_blank = false
+    method takes_gso_blank = false
+    val drops = Fw_utils.drops ()
+    method drops = drops
+  end in
+  let no_device _ = Lwt.fail_with "no such device" in
+  let no_room fill = ignore (fill (Cstruct.create 10)); Lwt.return_unit in
+  List.iter (fun (dst, writev, why) ->
+      let iface = broken dst writev in
+      let udp = Udp_packet.{ src_port = 4000; dst_port = 5353 } in
+      let header = Ipv4_packet.{ src = server; dst; id = 1; off = 0x4000; ttl = 64; proto = 17; options = Cstruct.empty } in
+      for _ = 1 to times do
+        Lwt.async (fun () -> Dispatcher.transmit_ipv4 ~gso_size:0 (`IPv4 (header, `UDP (udp, Cstruct.create 100))) iface)
+      done;
+      one_line "a packet that cannot be sent" [ "Failed to write packet to " ^ addr dst; why ])
+    [ (a_ip, no_device, "no such device"); (b_ip, no_device, "no such device");
+      (a_ip, no_room, "would_fragment"); (b_ip, no_room, "would_fragment") ];
+  verdict "packets that cannot be sent: a line for each neighbour";
+
   let outside what frame says =
     costs := (what, flood netvm frame) :: !costs;
     one_line what says in

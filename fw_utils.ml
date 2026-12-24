@@ -3,6 +3,15 @@
 
 (** General utility functions. *)
 
+(** A log line for something that can happen for every packet: at most one
+    a minute, with how many were left out since. *)
+type limited = { mutable next : int64; mutable suppressed : int }
+
+(** The same for all that one neighbour can cause: a line a minute for each
+    [kind], so that what is frequent and harmless does not hide the rest. The
+    kinds are the few that the code names. *)
+type drops = (string, limited) Hashtbl.t
+
 (** An Ethernet interface. *)
 class type interface = object
   method my_mac : Macaddr.t
@@ -40,11 +49,12 @@ class type interface = object
   (* The same of an aggregated TCP packet, whose segments the peer has to
      give their checksums anyway. *)
   method takes_gso_blank : bool
-end
 
-(** A log line for something that can happen for every packet: at most one
-    a minute, with how many were left out since. *)
-type limited = { mutable next : int64; mutable suppressed : int }
+  (* The log lines about what the neighbour sends, or cannot be sent. A
+     client's are of this connection: one that connects its device again has a
+     line of each kind again. *)
+  method drops : drops
+end
 
 let limited () = { next = 0L; suppressed = 0 }
 
@@ -56,11 +66,6 @@ let limited_log t ~now f =
     t.suppressed <- 0;
     t.next <- Int64.add now 60_000_000_000L)
   else t.suppressed <- t.suppressed + 1
-
-(** The same for all that one neighbour can cause: a line a minute for each
-    [kind], so that what is frequent and harmless does not hide the rest. The
-    kinds are the few that the code names. *)
-type drops = (string, limited) Hashtbl.t
 
 let drops () : drops = Hashtbl.create 7
 
@@ -109,7 +114,6 @@ class type client_link = object
   inherit interface
   method other_mac : Macaddr.t
   method log_header : string (* For log messages *)
-  method drops : drops (* The log lines about what it sends *)
   method get_rules : Pf_qubes.Parse_qubes.rule list
   method set_rules : string Qubes.DB.KeyMap.t -> unit
 end
