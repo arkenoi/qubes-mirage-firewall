@@ -1,5 +1,5 @@
 (* A client qube's vif over its life: the client closes it and comes back,
-   breaks its ring, goes away. The firewall's dispatcher and mirage-net-xen's
+   breaks its ring, goes away, is taken away by dom0. The firewall's dispatcher and mirage-net-xen's
    netback over the simulated Xen and xenstore, with minutes of simulated
    time. What a vif that is served anew costs, and what is left of the time
    before. *)
@@ -73,6 +73,20 @@ let gone dom cleanup_tasks =
   now (Xs.rm () (client_back dom));
   Cleanup.cleanup cleanup_tasks;
   idle ()
+
+(* dom0 takes the vif away, as libxl does it: online is 0, a backend that is
+   not Closed is asked to close, and then the backend's directory is waited
+   for, 10 s long. How long it took, a minute at most. *)
+let taken_away ?(meanwhile = ignore) dom =
+  let back = client_back dom and began = time () in
+  St.current := dom_fw;
+  xs_write back [ ("online", "0") ];
+  if state back <> "6" then xs_write back [ ("state", "5") ];
+  idle ();
+  meanwhile ();
+  let rec wait () = if state back <> "-" && time () -. began < 60. then (pass 0.1; wait ()) in
+  wait ();
+  time () -. began
 
 (* what the firewall holds: waits in xenstore, mapped rings, event channels,
    timers *)
@@ -158,10 +172,39 @@ let run name =
   pass 0.2;
   check (Printf.sprintf "%s: nothing is left of it (%s)" name (show (holds ()))) (holds () = nothing)
 
+let removals name =
+  let nothing = holds () in
+  let broken state () = connects ~broken:true ~state 7 in
+  let closes () = set_state 7 "5"; set_state 7 "6" in
+  List.iter (fun (what, after, start, meanwhile) ->
+      let c = attached 7 in
+      start ();
+      pass after;
+      let n = List.length (times 7) in
+      let took = taken_away ~meanwhile 7 in
+      pass 100.;
+      let again = List.length (times 7) - n in
+      check (Printf.sprintf "%s: dom0 takes the vif away from a client %s: done after %.1f s, and offered %d times more" name what took again)
+        (took < 5. && again = 0);
+      gone 7 c;
+      pass 0.2;
+      check (Printf.sprintf "%s: and nothing is left of it (%s)" name (show (holds ()))) (holds () = nothing))
+    ([ ("that works", 5., (fun () -> connects 7), closes);
+       ("whose device is closed", 5., (fun () -> connects 7; closes ()), ignore);
+       ("that has not started its device", 5., ignore, ignore);
+       ("that is starting its device", 5., (fun () -> connects 7; closes (); pass 1.; set_state 7 "1"), (fun () -> connects ~state:"3" 7));
+       ("that stays Connected on its broken ring", 5., broken "4", ignore);
+       ("that stays Connected on its broken ring and mends it then", 5., broken "4", (fun () -> connects ~state:"3" 7)) ]
+     @ List.map (fun after ->
+         (Printf.sprintf "%g s after it broke its ring for the first time" after, after, broken "3", (fun () -> connects ~state:"3" 7)))
+         [ 0.05; 0.5; 2.; 20.; 40.; 130.; 200. ])
+
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception that would end the firewall: " ^ Printexc.to_string ex) false);
   run "xenstored answers at once";
+  removals "xenstored answers at once";
   (* a request is then on its way while the firewall goes on *)
   Xs.answer := Lwt.pause;
   run "xenstored takes its time";
+  removals "xenstored takes its time";
   exit (if !failures = 0 then 0 else 1)

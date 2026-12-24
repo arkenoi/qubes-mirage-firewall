@@ -194,6 +194,11 @@
   is the rest of its frame. It got no answer, and the client never had the slot back; the frame
   it was part of went on without that piece. What a client writes into its slots is no longer
   worth a log line each time: the first, the tenth, the hundredth frame dropped for it and so on.
+* The toolstack can also take away a vif that has no connection at the time (patch 36): of a
+  client whose device is closed or was never started, or which has broken its ring and waits to
+  be served again. The firewall looked at such a vif's online key only after the client had
+  done something, so libxl gave up after 10 s, and a client could be connected later whose vif
+  was on its way out.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
