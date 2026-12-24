@@ -32,7 +32,9 @@
   The limits are the same (--nat-table-size, two entries for each connection).
 * NAT: new rules for a client end its connections in both directions; what came from outside
   still reached it, for as long as something came. A client's connections are also removed
-  when its last vif has gone; the next client with its address could get their answers.
+  when its last vif has gone; the next client with its address could get their answers. A packet
+  that waits for the address of a rule's dsthost while the rules change is dropped; it opened a
+  connection that the new rules were never asked about.
 * NAT: the ports are drawn from a random seed of each boot. They were the same ones in the same
   order after every start of the firewall.
 * The firewall's own DNS queries (for rules with a dsthost): the port of a query is never one
