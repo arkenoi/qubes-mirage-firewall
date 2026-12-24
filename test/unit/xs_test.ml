@@ -34,11 +34,14 @@ module Xs_io = struct
     cond : unit Lwt_condition.t;
     mutable parser : P.Parser.parse;
     mutable watches : (string * string) list;
+    mutable last : int32;
+    mutable transactions : int32 list; (* the open ones *)
+    mutable ends : bool list; (* the others: carried out, or not *)
   }
 
   let the =
     { inbuf = Buffer.create 4096; inpos = 0; cond = Lwt_condition.create ();
-      parser = P.Parser.start (); watches = [] }
+      parser = P.Parser.start (); watches = []; last = 0l; transactions = []; ends = [] }
 
   let create () = Lwt.return the
   let destroy _ = Lwt.return ()
@@ -70,6 +73,14 @@ module Xs_io = struct
     | Some (P.Request.Unwatch (path, token)) ->
         the.watches <- List.filter (fun w -> w <> (path, token)) the.watches;
         reply P.Response.Unwatch
+    | Some P.Request.Transaction_start ->
+        the.last <- Int32.succ the.last;
+        the.transactions <- the.last :: the.transactions;
+        reply (P.Response.Transaction_start the.last)
+    | Some (P.Request.Transaction_end commit) ->
+        the.transactions <- List.filter (( <> ) tid) the.transactions;
+        the.ends <- commit :: the.ends;
+        reply P.Response.Transaction_end
     | _ -> reply (P.Response.Error "EINVAL")
 
   let write c buf ofs len =
@@ -135,4 +146,20 @@ let () =
   settle ();
   check "xenstore: a wait that is cancelled gives its watch back too"
     (watched = 1 && Xs_io.the.watches = [] && Lwt.state w = Lwt.Fail Lwt.Canceled);
+  (* xenstored keeps a transaction open until it is told of its end, and refuses
+     a domain that has ten of them the next *)
+  let transaction body =
+    Xs_io.the.ends <- [];
+    let t = Lwt.catch (fun () -> Xc.transaction c body) Lwt.fail in
+    settle ();
+    Lwt.cancel t; (* nothing to one that has ended *)
+    settle ();
+    (Lwt.state t, Xs_io.the.ends, List.length Xs_io.the.transactions) in
+  let read h = Xc.read h path in
+  check "xenstore: a transaction is carried out" (transaction read = (Lwt.Return "3", [ true ], 0));
+  check "xenstore: one whose body fails is ended, not carried out"
+    (transaction (fun h -> Lwt.bind (read h) (fun _ -> Lwt.fail Exit)) = (Lwt.Fail Exit, [ false ], 0));
+  check "xenstore: and one whose body raises" (transaction (fun _ -> raise Exit) = (Lwt.Fail Exit, [ false ], 0));
+  check "xenstore: and one that is given up"
+    (transaction (fun h -> Lwt.bind (read h) (fun _ -> fst (Lwt.task ()))) = (Lwt.Fail Lwt.Canceled, [ false ], 0));
   exit (if !failures = 0 then 0 else 1)

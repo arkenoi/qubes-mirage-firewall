@@ -198,7 +198,8 @@
   backend. It could go to the new one, which then left the state the firewall waits for, or the
   good connection to the new one was taken down as if it were the old one's: either way there
   was no uplink until the netvm was restarted once more. A transaction with xenstore in which a
-  write is refused is ended now; it stayed open, and a domain may have ten.
+  write is refused is ended now; it stayed open, and a domain may have ten. So is any other
+  whose body fails, one of ocaml-vchan's say (ocaml-xenstore/02).
 * xenstored may refuse a request of the firewall's while it connects to its netvm. A refused read of
   a device was taken for "this is not ours", and nobody looked again until something changed in
   xenstore. An attempt that failed after the firewall had written that it is connected left the
