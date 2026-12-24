@@ -51,7 +51,9 @@
   connections, with rules that allow it nothing. The error leaves with the firewall's address
   (it left with the client's own). A client's packets match only its own connections, and the
   uplink's only answers to them; a client whose address is that of another client's server is
-  not taken for it any more.
+  not taken for it any more. When a client comes up, the connections that others have opened to
+  its address before are removed, so that their next packets reach it as those between clients
+  do, and its answers them.
 * Forward an established TCP flow's segments without parsing them into packet records and
   marshalling them back: rewritten in place, byte for byte what the slow path sent (TOS/ECN,
   CWR/ECE and the urgent pointer still cleared); anything

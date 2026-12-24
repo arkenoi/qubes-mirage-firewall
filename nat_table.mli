@@ -21,6 +21,10 @@ val of_side : side -> t -> t
     back. [empty]'s is the clients'. [is_port_free] is the same for both: whether
     no connection's answers come on that channel. *)
 
+val remove_connections_to : t -> Ipaddr.V4.t -> unit
+(** [remove_connections_to t ip] removes the connections of all clients whose
+    answers come from [ip]. It looks at every connection. *)
+
 val pp_summary : t Fmt.t
 
 val lookup_tcp :

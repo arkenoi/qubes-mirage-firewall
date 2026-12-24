@@ -30,7 +30,12 @@ val dns_answer : t -> src:Ipaddr.V4.t -> src_port:int -> dst_port:int -> bool
     comes from where the query with the port [dst_port] went. *)
 
 val create : max_entries:int -> t
+
 val remove_connections : t -> Ipaddr.V4.t -> unit
+(** Those of the client with that address. *)
+
+val remove_connections_to : t -> Ipaddr.V4.t -> unit
+(** Those of all clients to that address. *)
 
 val translate :
   t ->

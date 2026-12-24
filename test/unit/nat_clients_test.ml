@@ -230,6 +230,36 @@ let later_a_client p =
       nothing w "its packet to that port");
   verdict "a client with the address of the server of another's %s does not answer it" p.name
 
+(* A's flow to a client goes past NAT, but while there is no client with that
+   address, it is one to the outside: before the client has started, and while
+   it starts again. As soon as it is there the flow is between clients, on the
+   same port, and is answered. *)
+let to_a_client_that_starts p =
+  in_world (fun w ->
+      let addr = ip "10.137.0.22" in
+      let a's what who =
+        from_client w w.a ~dst:addr ~proto:p.proto (p.out ~src:w.a.ip ~dst:addr 40000);
+        one w who "A's %s %s" p.name what in
+      let is_a's d = Ipaddr.V4.compare (src d) w.a.ip = 0 && be16 d (34 + p.port_out) = 40000 in
+      let starts dom =
+        w.b <- client_arrives w.router ~dom ~ip:addr ~mac:(mac "00:16:3e:5e:6c:16") ~gso:true [ "action=accept" ];
+        turn w; forget w;
+        let d = a's "when it is there" (`Client w.b) in
+        if not (is_a's d) then bad "A's %s arrives as %s, port %d" p.name (show d) (be16 d (34 + p.port_out));
+        from_client w w.b ~dst:(src d) ~proto:p.proto (p.back ~src:addr ~dst:(src d) (be16 d (34 + p.port_out)));
+        let d = one w (`Client w.a) "the answer to A's %s" p.name in
+        if Ipaddr.V4.compare (src d) addr <> 0 || be16 d (34 + p.port_back) <> 40000 then
+          bad "the answer to A's %s is %s, port %d" p.name (show d) (be16 d (34 + p.port_back)) in
+      let other = opens w w.a p 40000 in
+      client_leaves w w.b;
+      ignore (a's "before it has started" `Netvm);
+      starts dom_b2;
+      client_leaves w w.b;
+      ignore (a's "while it is away" `Netvm);
+      starts dom_b3;
+      ignore (answered w w.a p 40000 other));
+  verdict "a client's %s to a qube that is just starting is answered once it is there" p.name
+
 (* A netvm that is connected to us as a client is (one that runs a BSD): what
    comes from it comes from the uplink, its own address too. *)
 let netvm_as_client () =
@@ -254,7 +284,15 @@ let netvm_as_client () =
               sent ~src:netvm_ip ~proto:1 (error e (packet out));
               is_error e (one w (`Client w.a) "its error about A's %s to %s" p.name what)
                 ~from:netvm_ip ~to_:w.a.ip ~src:w.a.ip ~dst:to_ ~at:p.port_out 40000)
-            [ ("a server", server); ("the netvm", netvm_ip) ]) protocols);
+            [ ("a server", server); ("the netvm", netvm_ip) ]) protocols;
+      let ports () = List.map (fun p ->
+          from_client w w.a ~dst:netvm_ip ~proto:p.proto (p.out ~src:w.a.ip ~dst:netvm_ip 40000);
+          be16 (one w (`Client w.b) "A's %s to the netvm" p.name) (34 + p.port_out)) protocols in
+      let before = ports () in
+      client_leaves w w.b;
+      w.b <- client_arrives w.router ~dom:dom_b3 ~ip:netvm_ip ~mac:mac_nvb ~gso:true drop_all;
+      turn w; forget w;
+      if ports () <> before then bad "A's connections to the netvm have other ports when it is back");
   verdict "a netvm connected as a client: answers and ICMP errors arrive"
 
 (* ---- a connection's life in the table ---- *)
@@ -446,6 +484,7 @@ let () =
   List.iter from_the_uplink protocols;
   between_clients ();
   List.iter later_a_client protocols;
+  List.iter to_a_client_that_starts protocols;
   netvm_as_client ();
   many_connections ();
   List.iter one_port_each protocols;

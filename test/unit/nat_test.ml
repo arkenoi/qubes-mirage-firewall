@@ -121,7 +121,7 @@ let against_a_model ~tcp ~udp ~icmp steps =
       if !wrong = 0 then first := Printf.sprintf ", first in step %d: %s" !step what;
       incr wrong
     end in
-  let hits = ref 0 and evicted = ref 0 and others = ref 0 and removed = ref 0 and refused = ref 0 in
+  let hits = ref 0 and evicted = ref 0 and others = ref 0 and removed = ref 0 and removed_to = ref 0 and refused = ref 0 in
   let of_ proto = List.filter (fun f -> f.proto = proto) !flows in
   let young f = flows := List.filter (fun g -> g != f) !flows @ [ f ] in
   let has f = not (T.is_port_free t f.proto ~src:f.to_ ~dst:fw ~src_port:(if f.proto = `Icmp then f.port else f.dport') ~dst_port:f.port) in
@@ -192,14 +192,22 @@ let against_a_model ~tcp ~udp ~icmp steps =
        removed := !removed + List.length own;
        flows := rest
      | _ when Random.int 10 = 0 -> T.reset t; flows := []
+     | _ when Random.bool () ->
+       let ip = servers.(Random.int 4) in
+       T.remove_connections_to t ip;
+       let to_it, rest = List.partition (fun f -> same f.to_ ip) !flows in
+       check "a connection to the address is still there" (not (List.exists has to_it));
+       removed_to := !removed_to + List.length to_it;
+       flows := rest
      | _ -> ());
     check "the table is unsound" (T.check t);
     let n proto = 2 * List.length (of_ proto) in
     check "sizes" (T.sizes t = (n `Tcp, n `Udp, n `Icmp));
     check "a connection is lost" (List.for_all has !flows)
   done;
-  check "too little happened" (!hits > steps / 10 && !evicted > steps / 20 && !others > steps / 1000 && !removed > steps / 200 && !refused > steps / 100);
-  Printf.printf "  %d hits, %d evicted, %d of them another client's, %d removed, %d refused\n" !hits !evicted !others !removed !refused;
+  check "too little happened" (!hits > steps / 10 && !evicted > steps / 20 && !others > steps / 1000 && !removed > steps / 200 && !removed_to > steps / 2000 && !refused > steps / 100);
+  Printf.printf "  %d hits, %d evicted, %d of them another client's, %d removed, %d to an address, %d refused\n" !hits !evicted !others !removed
+    !removed_to !refused;
   if !wrong > 0 then Printf.printf "  %d wrong%s\n" !wrong !first;
   !wrong = 0
 
