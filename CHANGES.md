@@ -176,6 +176,13 @@
   33). It says "still no uplink" after 10 s and then once an hour. A try that fails gives back
   its rings and its event channel. A device taken away in the last moment of connecting is
   noticed too: the uplink was then not watched any more, and stayed dead.
+* A device that is replaced by another one with the same id while the firewall connects to it,
+  as when the netvm restarts just then, is told from the new one (patch 38). What the firewall
+  writes for its backend goes to xenstore in one piece, and only while the device still has that
+  backend. It could go to the new one, which then left the state the firewall waits for, or the
+  good connection to the new one was taken down as if it were the old one's: either way there
+  was no uplink until the netvm was restarted once more. A transaction with xenstore in which a
+  write is refused is ended now; it stayed open, and a domain may have ten.
 * qrexec: commands are taken only from dom0 (patches/mirage-qubes/02). For a call that dom0 let
   another qube make, the firewall mapped the pages that qube shared and read its messages before
   it looked at the command, which it does not know anyway. A ring order above 20 in a vchan's

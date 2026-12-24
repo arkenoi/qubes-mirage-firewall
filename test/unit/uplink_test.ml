@@ -33,14 +33,9 @@ let back n = Printf.sprintf "/local/domain/%d/backend/vif/%d/%d" n.dom dom_fw n.
 let front n = Printf.sprintf "device/vif/%d" n.id
 let get path = Hashtbl.find_opt Xs.store path
 
-(* Xen's and the netvm's own requests, whose answers nobody here waits for *)
-let theirs f =
-  let answer = !Xs.answer in
-  Xs.answer := (fun () -> Lwt.return_unit);
-  f ();
-  Xs.answer := answer
-let writes dir l = theirs (fun () -> List.iter (fun (k, v) -> Linux_netfront.now (Xs.write None (dir ^ "/" ^ k) v)) l)
-let removes path = theirs (fun () -> Linux_netfront.now (Xs.rm None path))
+(* dom0's and the netvm's own requests: nobody here waits for their answers *)
+let writes dir l = List.iter (fun (k, v) -> Xs.writes (dir ^ "/" ^ k) v) l
+let removes path = Linux_netfront.now (Xs.rm None path)
 
 (* Its netback answers a frontend that is Connected. *)
 let netback n =
@@ -56,10 +51,11 @@ let () =
 let next_dom = ref 100
 
 (* A netvm starts, step by step: dom0 makes the device (the one before is
-   gone by then), its netback says what it can do and is ready. *)
-let starts ?(connects = true) ~id () =
-  incr next_dom;
-  let n = { dom = !next_dom; id; alive = true; connects } in
+   gone by then), its netback says what it can do and is ready. With [dom] it
+   is the netvm that runs already as that domain. *)
+let starts ?(connects = true) ?dom ~id () =
+  let dom = match dom with Some dom -> dom | None -> incr next_dom; !next_dom in
+  let n = { dom; id; alive = true; connects } in
   ( n,
     [ (fun () ->
           removes "device/vif";
@@ -69,8 +65,8 @@ let starts ?(connects = true) ~id () =
       (fun () -> if n.alive then writes (back n) [ ("feature-rx-copy", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", "1") ]);
       (fun () -> if n.alive then writes (back n) [ ("state", "2") ]) ] )
 
-let arrives ?connects ~id () =
-  let n, steps = starts ?connects ~id () in
+let arrives ?connects ?dom ~id () =
+  let n, steps = starts ?connects ?dom ~id () in
   List.iter (fun step -> step ()) steps;
   n
 
@@ -131,7 +127,7 @@ let show (w, g, o, s) = Printf.sprintf "%d watches, %d granted pages, %d event c
 let fresh_xen () =
   Xs.reset ();
   current := None;
-  theirs (fun () -> Linux_netfront.now (Xs.write None "domid" (string_of_int dom_fw)))
+  Xs.writes "domid" (string_of_int dom_fw)
 
 (* the test is over: nothing of it for the next one, once its timers have run out *)
 let over (router : Dispatcher.t) =
@@ -288,40 +284,152 @@ let chaos seeds =
     (!bad = [])
 
 (* The netvm goes away once, after each number of the firewall's requests to
-   xenstore from its start until it has been connected for a while. *)
+   xenstore from its start until it has been connected for a while. The next
+   device is there 30 s later or at once, before the firewall's next request:
+   the one it has just found is another netvm's then, or a new one of the same
+   netvm. With [later] that happens to its second uplink. *)
 let after_each_request () =
   Xs.answer := Lwt.pause;
-  List.iter (fun (how, gone, id) ->
+  List.iter (fun (how, gone, wait, whose, id, later) ->
       let was = ref [] and bad = ref [] in
       for k = 0 to 60 do
         let step () = St.current := dom_fw; Lwt.wakeup_paused () in
         fresh_xen ();
-        let n = arrives ~id:0 () in
+        let n = ref (arrives ~id:0 ()) in
         let router = firewall_starts () in
-        for _ = 1 to k do step (); netback n done;
+        if later then begin
+          ignore (connects_within 5. router);
+          pass 30.;
+          dies !n;
+          pass 30.;
+          n := arrives ~id:0 ()
+        end;
+        for _ = 1 to k do step (); netback !n done;
         if connected router then was := k :: !was;
-        gone n;
-        for _ = 1 to 200 do step () done;
-        pass 30.;
-        ignore (arrives ~id ());
+        gone !n;
+        if wait > 0. then begin
+          for _ = 1 to 200 do step () done;
+          pass wait
+        end;
+        let dom = match whose with `Same_netvm -> Some !n.dom | `Another -> None in
+        ignore (arrives ?dom ~id ());
         if not (connects_within 200. router) then bad := k :: !bad;
         over router
       done;
       let numbers l = String.concat " " (List.rev_map string_of_int l) in
-      check (Printf.sprintf "the netvm %s after 0 to 60 requests, connected by then in %d cases, and is back with the device %d: connected each time%s"
-               how (List.length !was) id (if !bad = [] then "" else ", but not after " ^ numbers !bad))
+      check (Printf.sprintf "the netvm of the %s uplink %s after 0 to 60 requests (in %d cases it was connected by then), and there is %s device %d %s: connected each time%s"
+               (if later then "second" else "first") how (List.length !was)
+               (match whose with `Same_netvm -> "its new" | `Another -> "another one's") id
+               (if wait > 0. then Printf.sprintf "%.0f s later" wait else "at once")
+               (if !bad = [] then "" else ", but not after " ^ numbers !bad))
         (!bad = [] && !was <> [] && List.length !was < 61))
-    [ ("dies", dies, 0); ("dies", dies, 1); ("loses our device", detached, 0); ("loses our device", detached, 1) ]
+    [ ("dies", dies, 30., `Another, 0, false); ("dies", dies, 30., `Another, 1, false);
+      ("takes our device away", detached, 30., `Another, 0, false);
+      ("takes our device away", detached, 30., `Another, 1, false);
+      ("dies", dies, 0., `Another, 0, false); ("dies", dies, 0., `Another, 1, false);
+      ("takes our device away", detached, 0., `Another, 0, false);
+      ("takes our device away", detached, 0., `Another, 1, false);
+      ("takes our device away", detached, 0., `Same_netvm, 0, false);
+      ("takes our device away", detached, 0., `Same_netvm, 1, false);
+      ("dies", dies, 0., `Another, 0, true);
+      ("takes our device away", detached, 0., `Another, 0, true);
+      ("takes our device away", detached, 0., `Same_netvm, 0, true) ]
+
+(* It goes after the firewall's kth request, and the next one after the jth
+   from then on; a third comes 3 s later and stays. *)
+let twice () =
+  Xs.answer := Lwt.pause;
+  List.iter (fun (what, first, whose, id, second) ->
+      let bad = ref [] and cases = ref 0 in
+      for k' = 0 to 10 do
+        for j' = 0 to 15 do
+          let k = 3 * k' and j = 2 * j' in
+          incr cases;
+          let steps count n =
+            for _ = 1 to count do St.current := dom_fw; Lwt.wakeup_paused (); netback n done in
+          fresh_xen ();
+          let n = arrives ~id:0 () in
+          let router = firewall_starts () in
+          steps k n;
+          first n;
+          let n = arrives ?dom:(match whose with `Same_netvm -> Some n.dom | `Another -> None) ~id () in
+          steps j n;
+          second n;
+          pass 3.;
+          ignore (arrives ~id:0 ());
+          if not (connects_within 200. router) then bad := (k, j) :: !bad;
+          over router
+        done
+      done;
+      check (Printf.sprintf "%s: connected to the third in %d of %d cases%s" what
+               (!cases - List.length !bad) !cases
+               (match List.rev !bad with [] -> "" | (k, j) :: _ -> Printf.sprintf " (first not after %d and %d requests)" k j))
+        (!bad = []))
+    [ ("one netvm's device 0 goes, and then the next one's device 0", detached, `Another, 0, detached);
+      ("one netvm's device 0 goes, and then the next one's device 1", detached, `Another, 1, detached);
+      ("one netvm's device 0 goes, is made again, and goes again", detached, `Same_netvm, 0, detached);
+      ("one netvm dies, and then the next one's device 1 goes", dies, `Another, 1, detached);
+      ("one netvm's device 0 goes, and then the next netvm dies", detached, `Another, 0, dies) ]
+
+(* xenstored refuses one write, the kth of the first connection. *)
+let one_refused () =
+  Xs.answer := Lwt.pause;
+  let bad = ref [] and refused = ref 0 and open_before = !Xs.left_open in
+  for k = 1 to 20 do
+    fresh_xen ();
+    let left = ref k in
+    ignore (arrives ~id:0 ());
+    Xs.refuse_write := (fun () -> decr left; !left = 0);
+    let router = firewall_starts () in
+    if not (connects_within 60. router) then bad := k :: !bad;
+    Xs.refuse_write := (fun () -> false);
+    if !left <= 0 then incr refused;
+    over router
+  done;
+  check (Printf.sprintf "xenstored refuses one of our writes as we connect (%d cases): connected in the end%s" !refused
+           (match List.rev !bad with [] -> "" | l -> ", but not without write " ^ String.concat " " (List.map string_of_int l)))
+    (!bad = [] && !refused >= 5);
+  check (Printf.sprintf "and no transaction stays open (%d did)" (!Xs.left_open - open_before)) (!Xs.left_open = open_before)
+
+let settings =
+  List.map (fun (key, ip) -> (key, Ipaddr.V4.to_string ip))
+    [ ("/qubes-ip", fw_ip); ("/qubes-gateway", netvm_ip);
+      ("/qubes-primary-dns", config.dns); ("/qubes-secondary-dns", config.dns2) ]
+
+(* Our settings are not all in QubesDB when the device is found: it is another
+   one by the time they are. *)
+let settings_come_late () =
+  List.iter (fun (what, gone, whose, id) ->
+      fresh_xen ();
+      Qubes.DB.set (List.remove_assoc "/qubes-primary-dns" settings);
+      let n = arrives ~id:0 () in
+      let router = firewall_starts () in
+      pass 5.;
+      let early = router.uplink <> None || get (front n ^ "/state") = Some "4" in
+      gone n;
+      pass 5.;
+      ignore (arrives ?dom:(match whose with `Same_netvm -> Some n.dom | `Another -> None) ~id ());
+      pass 5.;
+      Qubes.DB.set settings;
+      let ok = connects_within 20. router in
+      check (Printf.sprintf "the netvm %s while its settings are awaited, and there is %s device %d: connected%s" what
+               (match whose with `Same_netvm -> "its new" | `Another -> "another one's") id (fate ()))
+        (ok && not early);
+      over router)
+    [ ("takes our device away", detached, `Another, 0); ("takes our device away", detached, `Another, 1);
+      ("takes our device away", detached, `Same_netvm, 0); ("dies", dies, `Another, 0); ("dies", dies, `Another, 1) ]
 
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception in a thread of its own: " ^ Printexc.to_string ex) false);
   Nat_table.seed_hash 0x2545f491;
-  Qubes.DB.set (List.map (fun (key, ip) -> (key, Ipaddr.V4.to_string ip))
-                  [ ("/qubes-ip", fw_ip); ("/qubes-gateway", netvm_ip);
-                    ("/qubes-primary-dns", config.dns); ("/qubes-secondary-dns", config.dns2) ]);
+  Qubes.DB.set settings;
   scenarios "xenstored answers at once";
   Xs.answer := Lwt.pause;
   scenarios "xenstored takes its time";
+  settings_come_late ();
+  one_refused ();
   after_each_request ();
+  twice ();
   chaos (match Sys.argv with [| _; n |] -> int_of_string n | _ -> 200);
+  check (Printf.sprintf "no transaction with xenstored was left open (%d were)" !Xs.left_open) (!Xs.left_open = 0);
   exit (if !failures = 0 then 0 else 1)

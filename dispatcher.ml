@@ -1226,14 +1226,15 @@ let rec uplink_listen get_ts dns_responses router =
       uplink_listen get_ts dns_responses router
 
 (** Connect to our uplink backend (we must have an uplink here...): the device
-    [devid], whose backend was [backend] when it was found. If it has another by
-    now, uplink_watch_backend sees that. With [client_gso], clients' aggregated
-    frames go to it whole if it takes them. *)
+    [devid], whose backend was [backend] when it was found. Fails if it is
+    another device by now. With [client_gso], clients' aggregated frames go to
+    it whole if it takes them. *)
 let connect ~client_gso ~devid ~backend config =
   let my_ip = config.Dao.our_ip in
   let gateway = config.Dao.netvm_ip in
   let vif = Fmt.str "device/vif/%d" devid in
-  Netif.connect ~send_gso:client_gso (string_of_int devid) >>= fun net ->
+  Netif.connect ~send_gso:client_gso ~backend (string_of_int devid)
+  >>= fun net ->
   Eth.connect net >>= fun eth ->
   Arp.connect eth >>= fun arp ->
   Arp.add_ip arp my_ip >>= fun () ->

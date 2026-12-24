@@ -1,0 +1,302 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1223,9 +1223,9 @@
+       copies_pending = false;
+     }
+ 
+-  let plug_frontend ~send_gso vif_id =
++  let plug_frontend ~send_gso ~backend vif_id =
+     let id = `Client vif_id in
+-    C.read_backend id >>= fun backend_conf ->
++    C.read_backend ?found:backend id >>= fun backend_conf ->
+     let backend_id = backend_conf.S.backend_id in
+     C.read_frontend_mac id >>= fun mac ->
+     C.read_mtu id >>= fun mtu ->
+@@ -1241,8 +1241,7 @@
+     } in
+     Lwt.catch
+       (fun () ->
+-        C.write_frontend_configuration id front_conf >>= fun () ->
+-        C.connect id >>= fun () ->
++        C.connect_frontend id ~backend:backend_conf.S.backend front_conf >>= fun () ->
+         C.wait_until_backend_connected id backend_conf)
+       (fun ex ->
+         (* PATCH (qubes-mirage-firewall): the backend went away while we
+@@ -1282,7 +1281,7 @@
+       get_rx_grants;
+     }
+ 
+-  let connect ?(send_gso = false) id =
++  let connect ?(send_gso = false) ?backend id =
+     (* If [id] is an integer, use it. Otherwise, return an error message
+        which enumerates the available interfaces. *)
+     match int_of_string_opt id with
+@@ -1291,7 +1290,7 @@
+           Lwt.return (Hashtbl.find devices id')
+         else begin
+           Log.info (fun f -> f "connect %d" id');
+-          plug_frontend ~send_gso id' >>= fun dev ->
++          plug_frontend ~send_gso ~backend id' >>= fun dev ->
+           Hashtbl.add devices id' dev;
+           Lwt.return dev
+         end
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -56,12 +56,19 @@
+       It says nothing about receiving. *)
+ 
+   (* For Frontend *)
+-  val connect : ?send_gso:bool -> string -> t Lwt.t
++  val connect : ?send_gso:bool -> ?backend:string -> string -> t Lwt.t
+   (** PATCH (qubes-mirage-firewall): with [send_gso] (off by default) the
+       device can also send GSO frames, by {!write_gso}, if the backend wrote
+       feature-gso-tcpv4 = 1.
+ 
+-      With or without it, a callback of {!listen} may send on this device: the
++      With [backend], a path in xenstore, it fails unless the device's backend
++      is that one and waits for a frontend. Dom0 can take a device away and
++      make another one with the same id at any time: who has seen the backend
++      of the one says so with [backend], and never gets the other. It fails
++      as well if the device goes away, or is made again, before the backend
++      is connected.
++
++      With or without [send_gso], a callback of {!listen} may send on this device: the
+       backend's answers, which make room in a full transmit ring, are taken
+       also while a callback waits. And {!disconnect} ends the wait of whoever
+       has a frame to send, and takes back every page the backend was given,
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -47,12 +47,17 @@
+   (** Waits for the frontend configuration to become available
+       and returns it. *)
+ 
+-  val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
++  val connect_frontend: id -> backend:string -> frontend_configuration -> unit Lwt.t
++  (** PATCH (qubes-mirage-firewall): writes the frontend's configuration and
++      that it is connected, at once. Fails with Xs_protocol.Error and writes
++      nothing if the device is gone, or its backend is not [backend] any
++      more. *)
+ 
+   val enumerate: unit -> string list Lwt.t
+   (** List the names of available devices. *)
+ 
+   val connect: id -> unit Lwt.t
++  (** Set our own state, of either side, to Connected. *)
+ 
+   val disconnect_frontend: id -> unit Lwt.t
+   (** Set the frontend state to Closed. *)
+@@ -63,7 +68,10 @@
+   val wait_until_backend_connected: id -> backend_configuration -> unit Lwt.t
+   (** Fails when the device goes away before, or gets another backend. *)
+ 
+-  val read_backend: id -> backend_configuration Lwt.t
++  val read_backend: ?found:string -> id -> backend_configuration Lwt.t
++  (** PATCH (qubes-mirage-firewall): with [found], a backend's path, fails
++      with Xs_protocol.Error if the device has another backend, or one that
++      has not yet said what it can do. *)
+ 
+   (* Blocks until the frontend is ready, so a reconnect does not announce InitWait
+      into a frontend that is still closing.
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -46,6 +46,24 @@
+ module Make(Xs: Xs_client_lwt.S) = struct
+   open S
+ 
++  (* PATCH (qubes-mirage-firewall): a transaction whose function can fail. The
++     client ends a transaction only after a function that has returned: one
++     that raises would leave it open, and xenstored lets a domain have ten. *)
++  let transaction xsc f =
++    Xs.transaction xsc (fun h ->
++        Lwt.catch
++          (fun () -> f h >>= fun x -> return (Ok x))
++          (fun ex -> return (Error ex)))
++    >>= function
++    | Ok x -> return x
++    | Error ex -> fail ex
++
++  let is_gone id path =
++    Xs_protocol.Error (Printf.sprintf "%s is gone: no %s" (id_to_string id) path)
++
++  let has_another_backend id backend =
++    Xs_protocol.Error (Printf.sprintf "%s has another backend now, %s" (id_to_string id) backend)
++
+   let read_int x =
+     try
+       return (int_of_string x)
+@@ -116,15 +134,11 @@
+           (id_to_string id) s);
+         1500
+ 
+-  let read_features side path =
+-    Xs.make ()
+-    >>= fun xsc ->
+-    Xs.(immediate xsc
+-      (fun h ->
++  let read_features h side path =
+         let read_feature key =
+           Lwt.catch
+             (fun () ->
+-              read h (path / key)
++              Xs.read h (path / key)
+               >>= fun v ->
+               return (v = "1"))
+             (fun _ -> return false) in
+@@ -149,8 +163,6 @@
+         >>= fun ipv6_csum_offload ->
+         return { Features.sg; gso_tcpv4; rx_copy; rx_flip; rx_notify; smart_poll;
+                  no_csum_offload; ipv6_csum_offload }
+-    )
+-  )
+ 
+   let write_features h path side features =
+     let open Features in
+@@ -176,18 +188,32 @@
+        and this end takes blank checksums on either ring (see
+        Netif.listen_csum). *)
+ 
+-  let write_frontend_configuration id (f: frontend_configuration) =
++  (* PATCH (qubes-mirage-firewall): dom0 may have taken the device away since
++     its backend was read, and have made another one with the same id. That one's
++     backend must not be given rings granted to the other, nor find a frontend
++     that is Connected before it has said what it can do: it would never be
++     ready for a frontend again. So the configuration and the state are written
++     together, and only while the backend is the one that was read. *)
++  let connect_frontend id ~backend (f: frontend_configuration) =
+     frontend id
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
+-      let wrfn k v = write h (frontend / k) v in
++    transaction xsc (fun h ->
++      let wrfn k v = Xs.write h (frontend / k) v in
++      Lwt.catch
++        (fun () -> Xs.read h (frontend / "backend"))
++        (function
++          | Xs_protocol.Enoent path -> fail (is_gone id path)
++          | ex -> fail ex) >>= fun now ->
++      if now <> backend then fail (has_another_backend id now)
++      else
+       wrfn "tx-ring-ref" (Int32.to_string f.tx_ring_ref) >>= fun () ->
+       wrfn "rx-ring-ref" (Int32.to_string f.rx_ring_ref) >>= fun () ->
+       wrfn "event-channel" f.event_channel >>= fun () ->
+-      write_features h frontend `Client f.feature_requests
+-    ))
++      write_features h frontend `Client f.feature_requests >>= fun () ->
++      wrfn "state" Xen_os.Device_state.(to_string Connected)
++    )
+ 
+   (* What is waited for under [path] can be cancelled, and nothing is left of
+      it then. A cancel does not stop a request that is on its way; without
+@@ -283,18 +309,20 @@
+         >>= fun rx_ring_ref ->
+         read h (frontend / "event-channel")
+         >>= fun event_channel ->
+-        read_features `Client frontend
++        read_features h `Client frontend
+         >>= fun feature_requests ->
+         return { tx_ring_ref; rx_ring_ref; event_channel; feature_requests }
+       )
+     )
+ 
+   (* PATCH (qubes-mirage-firewall): fails when the device is taken away, or is
+-     another backend's, before the two are connected. The backend's state then
++     another one, before the two are connected. The backend's state then
+      never changes any more, and we waited for it for ever. (Of a backend
+      whose domain has died the state cannot be read, EACCES, which fails as
+-     well.) A backend that is Closing or Closed is waited for: Linux's
+-     netback leaves both for a frontend that is Connected. *)
++     well.) Another one has another backend, or the same netvm's again: then
++     our own state is no longer the one we have written. A backend that is
++     Closing or Closed is waited for: Linux's netback leaves both for a
++     frontend that is Connected. *)
+   let wait_until_backend_connected id conf =
+     frontend id >>= fun frontend ->
+     Xs.make () >>= fun xsc ->
+@@ -302,11 +330,14 @@
+       Lwt.catch
+         (fun () ->
+           Xs.read h (frontend / "backend") >>= fun backend ->
+-          if backend <> conf.backend then
+-            fail (Xs_protocol.Error (Printf.sprintf "%s has another backend now, %s" (id_to_string id) backend))
++          if backend <> conf.backend then fail (has_another_backend id backend)
+           else
+-          Xs.read h (conf.backend / "state") >>= fun state ->
+           let open Xen_os.Device_state in
++          Xs.read h (frontend / "state") >>= fun ours ->
++          if of_string ours <> Connected then
++            fail (Xs_protocol.Error (Printf.sprintf "%s has been made again" (id_to_string id)))
++          else
++          Xs.read h (conf.backend / "state") >>= fun state ->
+           match of_string state with
+           | Connected -> return ()
+           | Initialised
+@@ -319,8 +350,7 @@
+           | Reconfiguring -> fail Xs_protocol.Eagain
+         )
+         (function
+-          | Xs_protocol.Enoent path ->
+-            fail (Xs_protocol.Error (Printf.sprintf "%s is gone: no %s" (id_to_string id) path))
++          | Xs_protocol.Enoent path -> fail (is_gone id path)
+           | ex -> fail ex
+         )
+     )
+@@ -341,11 +371,11 @@
+     >>= fun backend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
++    transaction xsc (fun h ->
+       write_features h backend `Server features
+       >>= fun () ->
+-      write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
+-    ))
++      Xs.write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
++    )
+     >>= fun () ->
+     Xs.(immediate xsc (fun h ->
+       read h (backend / "frontend-id")
+@@ -363,12 +393,13 @@
+     ))
+ 
+ 
+-  let read_backend id =
++  let read_backend ?found id =
+     frontend id
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(immediate xsc (fun h ->
++    transaction xsc (fun h ->
++      let open Xs in
+       (* PATCH (qubes-mirage-firewall): a device that is not there fails here.
+          The wait for one that went away just now was for ever, if the next
+          one has another id: who connects looks for its device first. *)
+@@ -383,10 +414,20 @@
+       >>= fun backend_id ->
+       read h (frontend / "backend")
+       >>= fun backend ->
+-      read_features `Server backend
++      begin match found with
++      | None -> return ()
++      | Some path when path <> backend -> fail (has_another_backend id backend)
++      | Some _ ->
++        read h (backend / "state") >>= fun state ->
++        if Xen_os.Device_state.(of_string state = Initialising) then
++          fail (Xs_protocol.Error (Printf.sprintf "%s has been made again" (id_to_string id)))
++        else return ()
++      end
++      >>= fun () ->
++      read_features h `Server backend
+       >>= fun features_available ->
+       return { frontend_id; backend; backend_id; features_available }
+-   ))
++   )
+ 
+   let enumerate () =
+     Xs.make ()
