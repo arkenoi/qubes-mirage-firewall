@@ -21,9 +21,11 @@ class type interface = object
   (* [size] excludes the ethernet header, and must not exceed
      [max_frame_size]. Above the MTU, only for TCP, the peer segments the
      frame, at the sender's [gso_size] if given, else at what the link
-     carries. *)
+     carries. [csum] (one of Netif.Csum, needs [size]): what the peer is told
+     about the TCP or UDP checksum. *)
   method writev :
-    ?size:int -> ?gso_size:int -> Ethernet.Packet.proto -> (Cstruct.t -> int) -> unit Lwt.t
+    ?size:int -> ?gso_size:int -> ?csum:int -> Ethernet.Packet.proto -> (Cstruct.t -> int) ->
+    unit Lwt.t
 
   (* The largest frame this interface carries in one piece, ethernet header
      included, unlike [mtu] and [writev]'s [size]. *)

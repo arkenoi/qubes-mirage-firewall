@@ -322,6 +322,27 @@ let model () =
       if List.exists W.accepted (W.process o ~mac:mac_b (packet 0 d)) <> whole then bad "%s: a frame without a flag" name) settings;
   verdict "the driver takes an aggregated frame that is flagged, and one that is not only where it leaves it whole"
 
+(* A frame without a flag has its checksum looked at by the driver, over all of
+   its bytes. None is left without: where the netvm had looked at it, and where
+   the firewall has made it. *)
+let summed_once ~gso ~blank =
+  in_world ~gso ~blank ~client_gso:false (fun w ->
+      let all_flagged what =
+        let packets = polled w.b in
+        w.b.p.got <- [];
+        if packets = [] then bad "no %s" what;
+        List.iter (fun (p : W.packet) -> if p.flags = 0 then bad "%s of %d bytes without a flag" what (String.length p.bytes)) packets in
+      List.iteri (fun i (what, said, runs, options) ->
+          let fl = to_server w ~sport:(41000 + i) ~from:(fun w -> w.b) in
+          w.b.p.got <- [];
+          ignore (download w fl ~runs ~said ~options ());
+          all_flagged what)
+        [ ("a segment", Validated, [ 1 ], timestamps); ("a segment with two SACK blocks", Validated, [ 1 ], timestamps ^ sack 2);
+          ("merged segments", Blank, [ 3 ], timestamps); ("merged segments with two SACK blocks", Blank, [ 3 ], timestamps ^ sack 2) ];
+      ignore (udp_answer w 1200);
+      all_flagged "a datagram");
+  verdict "no segment or datagram is left to the driver to sum: to %s" (client ~gso ~blank)
+
 let () =
   let both f = List.iter f [ true; false ] in
   let each f = both (fun gso -> both (fun blank -> f ~gso ~blank)) in
@@ -330,6 +351,7 @@ let () =
   let slow = ("with two SACK blocks", timestamps ^ sack 2, None) in
   let nops = "\001\001\001\001" in
   model ();
+  each summed_once;
   each (fun ~gso ~blank ->
       List.iter (fun way -> each_said (fun said -> downloads ~gso ~blank ~said way)) [ fast; slow; ("with IP options", timestamps, Some nops) ];
       from_a_client ~gso ~blank);

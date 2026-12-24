@@ -159,7 +159,7 @@ let () =
     | _, None -> `Slow
     | None, Some _ -> `Wrong
     | Some s, Some (f, out) ->
-      let want = if csum = c_blank && not blank_ok then c_none else csum in
+      let want = if csum = c_blank && not blank_ok then c_valid else csum in
       if out <> want then `Flag
       else begin
         if out = c_blank then complete f;

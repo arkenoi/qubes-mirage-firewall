@@ -31,11 +31,13 @@ let dropped ?(level = Logs.Warning) drops kind pp =
 let outside_drops = drops ()
 
 (* Ethernet.write refuses any size above the MTU, and an aggregated frame is
-   larger than its link on purpose. For those, put the fourteen header bytes in
-   ourselves and hand the frame to the device. *)
-let write_frame eth netif ~failures ~where ~dst ~proto ?size ?(gso_size = 0) fillfn =
+   larger than its link on purpose; nor does it take a flag for the checksum.
+   For those, put the fourteen header bytes in ourselves and hand the frame to
+   the device. *)
+let write_frame eth netif ~failures ~where ~dst ~proto ?size ?(gso_size = 0)
+    ?(csum = Csum.none) fillfn =
   match size with
-  | Some size when size > Eth.mtu eth -> (
+  | Some size when size > Eth.mtu eth || csum <> Csum.none -> (
       let hdr =
         {
           Ethernet.Packet.source = Eth.mac eth;
@@ -44,7 +46,7 @@ let write_frame eth netif ~failures ~where ~dst ~proto ?size ?(gso_size = 0) fil
         }
       in
       let header_size = Ethernet.Packet.sizeof_ethernet in
-      Netif.write_csum netif ~csum:Csum.none ~gso_size ~size:(header_size + size)
+      Netif.write_csum netif ~csum ~gso_size ~size:(header_size + size)
         (fun frame ->
           match Ethernet.Packet.into_cstruct hdr frame with
           | Error msg ->
@@ -124,11 +126,11 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
     method my_ip = gateway_ip
     method other_ip = client_ip
 
-    method writev ?size ?gso_size proto fillfn =
+    method writev ?size ?gso_size ?csum proto fillfn =
       Lwt.catch
         (fun () ->
           write_frame eth netif ~failures ~where:"error trying to send to client"
-            ~dst:client_mac ~proto ?size ?gso_size fillfn)
+            ~dst:client_mac ~proto ?size ?gso_size ?csum fillfn)
         uncaught
 
     method log_header = log_header
@@ -163,12 +165,12 @@ class netvm_iface eth netif mac ~my_ip ~other_ip : interface =
     method my_ip = my_ip
     method other_ip = other_ip
 
-    method writev ?size ?gso_size ethertype fillfn =
+    method writev ?size ?gso_size ?csum ethertype fillfn =
       Lwt.catch
         (fun () ->
           mac >>= fun dst ->
           write_frame eth netif ~failures ~where:"Write to uplink" ~dst
-            ~proto:ethertype ?size ?gso_size fillfn)
+            ~proto:ethertype ?size ?gso_size ?csum fillfn)
         uncaught
 
     method drops = outside_drops
@@ -411,9 +413,14 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
             fragments := frags;
             n
       in
-      (if gso_size > 0 then iface#writev ~size ~gso_size `IPv4 fill
-       else iface#writev ~size `IPv4 fill)
-      >>= fun () ->
+      (* into_cstruct has made the TCP or UDP checksum: the peer need not
+         look at it. In fragments it is the whole packet's. *)
+      let csum =
+        match transport with
+        | (`TCP _ | `UDP _) when not too_long -> Csum.validated
+        | _ -> Csum.none
+      in
+      iface#writev ~size ~gso_size ~csum `IPv4 fill >>= fun () ->
       Lwt_list.iter_s
         (fun f ->
           let size = Cstruct.length f in
@@ -519,7 +526,8 @@ let send_aggregated (iface : interface) (c : Fast_path.candidate) ip ~gso_size ~
     iface#write_ipv4 ~csum ~gso_size ~len ip
   else begin
     let blank = rewrite ~blank_ok:true in
-    let csum = if iface#takes_csum_blank then blank else Csum.none in
+    (* one that is made here is right *)
+    let csum = if iface#takes_csum_blank then blank else Csum.validated in
     Segment.in_place ip ~len ~mss:gso_size (fun segment ~len ->
         if csum <> blank then Fast_path.complete (Cstruct.shift segment 20) ~len:(len - 20);
         iface#write_ipv4 ~csum ~gso_size:0 ~len segment)

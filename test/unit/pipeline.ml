@@ -19,9 +19,9 @@
        ones (not with -clnoblank, -nvnoblank). A frame received flagged
        blank is completed, then must equal the reference model; it must
        be flagged as its sender flagged it, blank only to a peer that
-       takes that (an aggregated one that is not blank: validated); and
-       a wrong checksum must arrive exactly as wrong, the rest equal to
-       the model.
+       takes that, and validated where the firewall makes the checksum
+       (as an aggregated one that is not blank); and a wrong checksum
+       must arrive exactly as wrong, the rest equal to the model.
    pipeline.exe [-frames N] [-batch B] [-plen P] [-ackevery K] [-gso]
        [-nvcsum none|validated|blank] [-blank] ...
      prints the firewall's cost per frame. *)
@@ -450,10 +450,10 @@ let () =
         | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 -> (c_blank, false)
         | 9 | 10 | 11 | 12 | 13 -> (c_valid, false)
         | _ -> (c_none, false) in
-    (* what the receiver must be told: as the sender said, but a blank
-       checksum only to a peer that takes it, and nothing for what the slow
-       path marshals *)
-    let want_csum ~takes_blank ~fast c = if not fast then c_none else if c = c_blank && not takes_blank then c_none else c in
+    (* what the receiver must be told: as the sender said, but that the
+       checksum is right where the firewall has made it: for a peer that takes
+       no blank one, and on the slow path *)
+    let want_csum ~takes_blank ~fast c = if not fast || (c = c_blank && not takes_blank) then c_valid else c in
     let next () =
       let i = Random.int !arg_flows in
       let r = Random.int 100 in
@@ -625,7 +625,7 @@ let () =
           let got = Buffer.create tot in
           while Buffer.length got < String.length want && not (Queue.is_empty cl_got) do
             let g, c_out = Queue.pop cl_got in
-            if c_out <> c_none then incr bad;
+            if c_out <> c_valid then incr bad;
             incr segs;
             if Cstruct.length g <= 14 then incr short
             else begin

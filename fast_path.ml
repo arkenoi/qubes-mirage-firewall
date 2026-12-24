@@ -189,6 +189,6 @@ let rewrite ip ~len ~src ~dst ~src_port ~dst_port ~csum ~blank_ok =
     if blank_ok then Netif.Csum.blank
     else begin
       complete tcp ~len:(len - 20);
-      Netif.Csum.none
+      Netif.Csum.validated
     end
   end

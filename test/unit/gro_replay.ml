@@ -299,10 +299,10 @@ let () =
       List.iteri (fun i d -> if not (ipv4_ok d && tcp_ok d) then bad "netvm frame %d: a wrong checksum" i) ins;
       let gso_in = List.length (List.filter (fun f -> gso_of f > 0) frames_in) in
       (* the frames the client is to get, each with its checksum flag and
-         its descriptor's segment size: data_validated as the netvm said,
-         where the fast path takes the frame, and with every descriptor;
-         nothing where the slow path marshals it (cuts it, or leaves it its
-         options) *)
+         its descriptor's segment size. All are data_validated: as the netvm
+         said, where the fast path takes the frame, with every descriptor,
+         and where the slow path makes the checksum (it cuts the frame, or
+         leaves it its options) *)
       let want =
         List.concat_map
           (fun f ->
@@ -313,8 +313,8 @@ let () =
             let headers = 14 + mtu - link_mss d and long = String.length d > 14 + mtu in
             if long && gso then [ (e, 1, mss) ]
             else if long || (gso_of f > 0 && String.length d > headers + mss) then
-              List.map (fun x -> (x, 0, 0)) (cut ~mss e)
-            else [ (e, (if slow then 0 else 1), 0) ])
+              List.map (fun x -> (x, 1, 0)) (cut ~mss e)
+            else [ (e, 1, 0) ])
           frames_in
       in
       if List.length outs <> List.length want then bad "%d frames where %d" (List.length outs) (List.length want)
