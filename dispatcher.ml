@@ -253,7 +253,18 @@ let target_ip t dst_ip =
               None)
       | Some uplink -> Some uplink.interface)
 
-let add_client t = Client_eth.add_client t.clients
+(* Once a client has the address, packets for it are not translated any more.
+   A connection made before that, when the address was still taken for one
+   outside (the client starts, or starts again), has its entry in the NAT table
+   and must not keep it: its packets would arrive as ours, and the client's
+   answers to us match no entry. Connections to the netvm stay as they are if it
+   comes as a client: it is outside. *)
+let add_client t iface =
+  Client_eth.add_client t.clients iface >|= fun () ->
+  let ip = iface#other_ip in
+  if Ipaddr.V4.compare ip t.config.netvm_ip <> 0 then
+    My_nat.remove_connections_to t.nat ip
+
 let remove_client t = Client_eth.remove_client t.clients
 
 let classify t ip =

@@ -176,6 +176,16 @@ let remove_client t ip =
     let rec go ports = if o.count = 0 then ports else let c = o.oldest in remove t c; go (port c.back_dst :: ports) in
     go []
 
+(* All whose server has the address [ip], whichever client's they are *)
+let remove_to t ip =
+  let rec go c =
+    if c != t.nil then begin
+      let next = c.younger in
+      if address c.back_src = ip then remove t c;
+      go next
+    end in
+  List.iter (fun o -> go o.oldest) t.clients
+
 let clear t =
   Array.fill t.outs 0 (Array.length t.outs) t.nil;
   Array.fill t.backs 0 (Array.length t.backs) t.nil;
@@ -230,6 +240,12 @@ module Storage = struct
     let icmp = remove_client t.icmp ip in
     Mirage_nat.{ tcp; udp; icmp }
 
+  let remove_connections_to { tables = t; _ } ip =
+    let ip = address (end_of ip 0) in
+    remove_to t.tcp ip;
+    remove_to t.udp ip;
+    remove_to t.icmp ip
+
   (* no connection's answers come this way *)
   let is_port_free { tables = t; _ } protocol ~src ~dst ~src_port ~dst_port =
     let free t src_port dst_port = find t Uplink (end_of src src_port) (end_of dst dst_port) == t.nil in
@@ -244,6 +260,8 @@ include Nat_rewrite.Make (Storage)
 let empty ~tcp_size ~udp_size ~icmp_size =
   if not !seeded then invalid_arg "Nat_table.empty: no seed_hash yet";
   { Storage.tables = { tcp = create tcp_size; udp = create udp_size; icmp = create icmp_size }; side = Client }
+
+let remove_connections_to = Storage.remove_connections_to
 
 let of_side side t = { t with Storage.side }
 

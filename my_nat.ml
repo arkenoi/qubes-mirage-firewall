@@ -86,6 +86,8 @@ let translate t ~from packet =
 
 let remove_connections t ip = ignore (Nat.remove_connections t.table ip)
 
+let remove_connections_to t ip = Nat.remove_connections_to t.table ip
+
 let add_new_flow t ~xl_host action packet =
   let proto =
     match packet with
