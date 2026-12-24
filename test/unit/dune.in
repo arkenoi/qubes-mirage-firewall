@@ -72,10 +72,10 @@
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test log_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test log_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test log_test)
  (ocamlopt_flags (:standard -O3))
  (foreign_stubs
   (language c)
@@ -99,9 +99,9 @@
  (libraries lwt sim_time))
 
 (executables
- (names vif_test uplink_test)
+ (names vif_test uplink_test clients_test)
  (enabled_if (= %{context_name} "default"))
- (modules vif_test uplink_test)
+ (modules vif_test uplink_test clients_test)
  (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes))
 
 ; the xenstore client, as patched in duniverse/

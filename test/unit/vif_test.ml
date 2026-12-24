@@ -14,7 +14,7 @@ let pass = Sim_time.pass ~idle
 (* the tests' own requests to xenstored: waited for *)
 let now p = while Lwt.is_sleeping p do idle () done; Linux_netfront.now p
 let xs_read path = now (Xs.read None path)
-let xs_write dir = List.iter (fun (k, v) -> now (Xs.write None (dir ^ "/" ^ k) v))
+let xs_write dir = List.iter (fun (k, v) -> Xs.writes (dir ^ "/" ^ k) v)
 
 let time () = Int64.to_float !Sim_time.now /. 1e9
 
@@ -30,6 +30,9 @@ let set_state dom s = St.current := dom_fw; xs_write (own dom) [ ("state", s) ];
 
 (* the times at which the firewall offered a client its device (InitWait) *)
 let served = Hashtbl.create 4
+(* whose vif the firewall no longer serves, and whether it said that dom0 had
+   made another in its place *)
+let ended : (int, bool) Hashtbl.t = Hashtbl.create 4
 let times dom = List.rev (Option.value ~default:[] (Hashtbl.find_opt served dom))
 let () =
   Xs.on_write := (fun path v ->
@@ -52,17 +55,17 @@ let connects ?(broken = false) ?(state = "4") dom =
 (* dom0 makes the vif, and the firewall finds it *)
 let attached dom =
   Hashtbl.remove served dom;
+  Hashtbl.remove ended dom;
   St.current := dom_fw;
-  xs_write (client_back dom) [ ("frontend", own dom); ("frontend-id", string_of_int dom); ("online", "1") ];
+  xs_write (client_back dom) [ ("frontend", own dom); ("frontend-id", string_of_int dom); ("online", "1"); ("state", "1") ];
   xs_write (own dom)
     [ ("backend", client_back dom); ("backend-id", string_of_int dom_fw); ("mac", Printf.sprintf "00:16:3e:5e:6c:%02x" dom);
       ("request-rx-copy", "1"); ("feature-rx-notify", "1"); ("feature-sg", "1"); ("state", "1") ];
   let cleanup_tasks = Cleanup.create () in
   Lwt.async (fun () ->
-      Lwt.catch (fun () ->
-          Dispatcher.add_client Mirage_mtime.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] ~router
-            { Dao.ClientVif.domid = dom; device_id = 0 } (Ipaddr.V4.of_int32 (Int32.of_int (0x0a890000 + dom))) () ~cleanup_tasks)
-        (fun _ -> Lwt.return_unit));
+      Lwt.map (Hashtbl.replace ended dom)
+        (Dispatcher.add_client Mirage_mtime.elapsed_ns (fun _ -> Lwt.return (Error (`Msg "no dns"))) [] ~router
+           { Dao.ClientVif.domid = dom; device_id = 0 } (Ipaddr.V4.of_int32 (Int32.of_int (0x0a890000 + dom))) () ~cleanup_tasks));
   idle ();
   cleanup_tasks
 
@@ -74,19 +77,38 @@ let gone dom cleanup_tasks =
   Cleanup.cleanup cleanup_tasks;
   idle ()
 
-(* dom0 takes the vif away, as libxl does it: online is 0, a backend that is
-   not Closed is asked to close, and then the backend's directory is waited
-   for, 10 s long. How long it took, a minute at most. *)
-let taken_away ?(meanwhile = ignore) dom =
+(* dom0 takes the vif away, as libxl_device.c does it: online is 0 and a backend
+   that is not Closed is asked to close, in one step; Closed is waited for, 10 s
+   long, and then the end of the backend's directory, 10 s again. When Closed
+   does not come the client's directory is removed and all of it done once more.
+   It fails if the directory goes before Closed has been seen. [late]: it looks
+   only after the firewall has done something. What came of it, and when. *)
+let taken_away ~late ?(meanwhile = ignore) dom =
   let back = client_back dom and began = time () in
-  St.current := dom_fw;
-  xs_write back [ ("online", "0") ];
-  if state back <> "6" then xs_write back [ ("state", "5") ];
-  idle ();
-  meanwhile ();
-  let rec wait () = if state back <> "-" && time () -. began < 60. then (pass 0.1; wait ()) in
-  wait ();
-  time () -. began
+  let within limit over =
+    let since = time () in
+    let rec wait () = over () || (time () -. since < limit && (pass 0.1; wait ())) in
+    wait () in
+  let rec attempt ~force =
+    if force then now (Xs.rm None (own dom));
+    let was = state back in
+    if was = "-" then "there was none"
+    else begin
+      Hashtbl.replace Xs.store (back ^ "/online") "0";
+      if was <> "6" then Hashtbl.replace Xs.store (back ^ "/state") "5";
+      Xs.something_changed ();
+      if late then idle ();
+      let seen = ref (state back) in
+      idle ();
+      if not force then meanwhile ();
+      if not (within 10. (fun () -> if !seen <> "6" && !seen <> "-" then seen := state back; !seen = "6" || !seen = "-")) then
+        if force then "it does not close" else attempt ~force:true
+      else if !seen = "-" then "the directory went before it was Closed"
+      else if within 10. (fun () -> state back = "-") then if force then "done by force" else "done"
+      else "the directory stays"
+    end in
+  let result = attempt ~force:false in
+  (result, time () -. began)
 
 (* what the firewall holds: waits in xenstore, mapped rings, event channels,
    timers *)
@@ -141,15 +163,24 @@ let run name =
   check (Printf.sprintf "%s: a client that closes its device and comes back is served at once, five times (%s; before %s)"
            name (show (holds ())) (show working))
     (List.for_all Fun.id returns && holds () = working);
+  let until_offered () =
+    let since = time () in
+    let rec wait n = if state (client_back 7) <> "2" && n < 2000 then (pass 0.05; wait (n + 1)) in
+    wait 0;
+    time () -. since in
+  let waits () = set_state 7 "5"; set_state 7 "6"; set_state 7 "1"; let t = until_offered () in connects 7; t in
+  let more = List.init 8 (fun _ -> waits ()) in
+  check (Printf.sprintf "%s: one that goes on like that waits longer each time (%s)" name (secs more))
+    (List.for_all2 near more [ 1.; 2.; 4.; 8.; 16.; 32.; 60.; 60. ] && connected 7);
+  pass 61.;
+  let after = waits () in
+  check (Printf.sprintf "%s: and after a minute of work it is served at once again (%.1f)" name after) (near after 0.1 && connected 7);
+  check (Printf.sprintf "%s: and that leaves nothing behind (%s)" name (show (holds ()))) (holds () = working);
+  pass 61.;
   (* It breaks its ring while connected, and resets as it is told to *)
   let breaks_and_resets () =
     ignore (closes_and_returns 7 ~broken:true);
-    let broke = time () in
-    set_state 7 "5"; set_state 7 "6"; set_state 7 "1";
-    let rec until_offered n = if state (client_back 7) <> "2" && n < 2000 then (pass 0.05; until_offered (n + 1)) in
-    until_offered 0;
-    connects 7;
-    time () -. broke in
+    waits () in
   let first = breaks_and_resets () in
   let second = breaks_and_resets () in
   let third = breaks_and_resets () in
@@ -176,35 +207,146 @@ let removals name =
   let nothing = holds () in
   let broken state () = connects ~broken:true ~state 7 in
   let closes () = set_state 7 "5"; set_state 7 "6" in
+  let worked_and_closed () = connects 7; pass 5.; closes () in
+  (* ring references that are none *)
+  let says_nonsense () = xs_write (own 7) [ ("tx-ring-ref", "x"); ("rx-ring-ref", "y"); ("event-channel", "77"); ("state", "3") ]; idle () in
+  let rec times_over n f = if n > 0 then (f (); times_over (n - 1) f) in
+  let try_to_connect () = connects ~state:"3" 7 in
   List.iter (fun (what, after, start, meanwhile) ->
-      let c = attached 7 in
-      start ();
-      pass after;
-      let n = List.length (times 7) in
-      let took = taken_away ~meanwhile 7 in
-      pass 100.;
-      let again = List.length (times 7) - n in
-      check (Printf.sprintf "%s: dom0 takes the vif away from a client %s: done after %.1f s, and offered %d times more" name what took again)
-        (took < 5. && again = 0);
-      gone 7 c;
-      pass 0.2;
-      check (Printf.sprintf "%s: and nothing is left of it (%s)" name (show (holds ()))) (holds () = nothing))
+      let one ~late =
+        let c = attached 7 in
+        start ();
+        pass after;
+        let n = List.length (times 7) in
+        let result, took = taken_away ~late ~meanwhile 7 in
+        (* and it tries to get in *)
+        try_to_connect ();
+        pass 100.;
+        let again = List.length (times 7) - n and ended = Hashtbl.find_opt ended 7 and there = state (client_back 7) in
+        gone 7 c;
+        pass 0.2;
+        let left = holds () in
+        (Printf.sprintf "%s after %.1f s%s%s%s%s" result took
+           (if again > 0 then Printf.sprintf ", offered %d times more" again else "")
+           (if ended <> Some false then ", still served" else "")
+           (if there <> "-" then ", and there it is again" else "")
+           (if left <> nothing then ", left: " ^ show left else ""),
+         result = "done" && took < 8. && again = 0 && ended = Some false && there = "-" && left = nothing) in
+      let early = one ~late:false in
+      let late = one ~late:true in
+      check (Printf.sprintf "%s: dom0 takes the vif away from a client %s: %s; %s" name what (fst early) (fst late)) (snd early && snd late))
     ([ ("that works", 5., (fun () -> connects 7), closes);
-       ("whose device is closed", 5., (fun () -> connects 7; closes ()), ignore);
+       ("that works and does not close its device", 5., (fun () -> connects 7), ignore);
+       ("whose device is closed", 5., worked_and_closed, ignore);
+       ("that has closed its device for the tenth time", 5., (fun () -> times_over 10 (fun () -> connects 7; closes (); set_state 7 "1"; pass 100.; worked_and_closed ())), ignore);
        ("that has not started its device", 5., ignore, ignore);
-       ("that is starting its device", 5., (fun () -> connects 7; closes (); pass 1.; set_state 7 "1"), (fun () -> connects ~state:"3" 7));
+       ("that is starting its device", 5., (fun () -> worked_and_closed (); pass 1.; set_state 7 "1"), try_to_connect);
        ("that stays Connected on its broken ring", 5., broken "4", ignore);
-       ("that stays Connected on its broken ring and mends it then", 5., broken "4", (fun () -> connects ~state:"3" 7)) ]
+       ("that stays Connected on its broken ring and mends it then", 5., broken "4", try_to_connect);
+       ("that says it has rings and names none", 30., says_nonsense, ignore);
+       ("that comes back and names no rings", 3., (fun () -> worked_and_closed (); pass 1.; says_nonsense ()), ignore);
+       ("that came back a minute ago and names no rings", 60., (fun () -> worked_and_closed (); pass 1.; says_nonsense ()), ignore);
+       ("that has removed its own state", 5., (fun () -> worked_and_closed (); pass 5.; now (Xs.rm None (own 7 ^ "/state"))), ignore);
+       ("that has removed its own directory", 5., (fun () -> connects 7; pass 5.; now (Xs.rm None (own 7))), ignore) ]
+     @ List.concat_map (fun s ->
+         [ ("whose frontend starts at " ^ s, 5., (fun () -> set_state 7 s), ignore);
+           ("whose device is closed and says " ^ s, 5., (fun () -> worked_and_closed (); pass 5.; set_state 7 s), ignore);
+           ("that waits for having broken its ring and says " ^ s, 0.05, (fun () -> broken "3" (); pass 30.; set_state 7 s), ignore);
+           ("that has waited for having broken its ring and says " ^ s, 100., (fun () -> broken "3" (); pass 2.; set_state 7 s), ignore) ])
+         [ "5"; "2"; "7"; "junk" ]
      @ List.map (fun after ->
-         (Printf.sprintf "%g s after it broke its ring for the first time" after, after, broken "3", (fun () -> connects ~state:"3" 7)))
+         (Printf.sprintf "%g s after it broke its ring for the first time" after, after, broken "3", try_to_connect))
          [ 0.05; 0.5; 2.; 20.; 40.; 130.; 200. ])
+
+(* What a client does at its start, and what goes wrong there *)
+let starts name =
+  let nothing = holds () in
+  let offered () = state (client_back 7) = "2" and connected () = state (client_back 7) = "4" in
+  let cycle () = set_state 7 "5"; set_state 7 "6"; set_state 7 "1" in
+  let c = attached 7 in
+  (* Windows' closes its device before it connects, once or twice *)
+  let at_once = List.init 5 (fun _ -> cycle (); offered ()) in
+  connects 7;
+  check (name ^ ": a client that closes its device five times before it connects is offered it again at once") (List.for_all Fun.id at_once && connected ());
+  gone 7 c;
+  pass 0.2;
+  let c = attached 7 in
+  let rec nothing_else n = if n > 0 then (if offered () then cycle (); pass 0.05; nothing_else (n - 1)) in
+  nothing_else 2400;
+  let n = List.length (times 7) in
+  pass 61.;
+  connects 7;
+  check (Printf.sprintf "%s: one that does nothing else is held up (offered %d times in two minutes), and served when it goes on" name n) (n <= 60 && connected ());
+  (* It has been reset, and starts without having closed anything *)
+  pass 5.;
+  set_state 7 "1";
+  pass 0.15;
+  let again = offered () in
+  connects 7;
+  check (name ^ ": one that starts anew without closing its device first is served again") (again && connected ());
+  (* It is at Initialising again when we come to answer its close: a Closed
+     now, and it would close its device for good *)
+  let said = ref [] and reads = ref 0 in
+  let on_write = !Xs.on_write in
+  Xs.on_write := (fun path v -> if path = client_back 7 ^ "/state" then said := v :: !said; on_write path v);
+  Xs.on_read := (fun path ->
+      if path = own 7 ^ "/state" && Hashtbl.find_opt Xs.store path = Some "6" then begin
+        incr reads;
+        if !reads = 2 then (Hashtbl.replace Xs.store path "1"; Xs.something_changed ())
+      end);
+  set_state 7 "6";
+  pass 0.15;
+  Xs.on_read := ignore;
+  Xs.on_write := on_write;
+  connects 7;
+  check (Printf.sprintf "%s: one that has started again before we answered its close hears of no Closed any more (%s)" name (String.concat " " (List.rev !said)))
+    (!reads = 2 && !said = [ "2" ] && connected ());
+  gone 7 c;
+  pass 0.2;
+  check (Printf.sprintf "%s: nothing is left of it (%s)" name (show (holds ()))) (holds () = nothing);
+  (* xenstored refuses what we write, as at the end of our quota *)
+  let refused_until t = Xs.refuse_write := (fun () -> time () < t) in
+  refused_until (time () +. 10.);
+  let c = attached 7 in
+  let began = time () in
+  pass 20.;
+  let first = List.map (fun t -> t -. began) (times 7) in
+  connects 7;
+  check (Printf.sprintf "%s: a client that xenstored would not have served for 10 s is served after that (%s s)" name (secs first))
+    (match first with [ t ] -> near t 15. && connected () | _ -> false);
+  pass 61.;
+  refused_until (time () +. 10.);
+  cycle ();
+  pass 20.;
+  Xs.refuse_write := (fun () -> false);
+  let again = offered () in
+  connects 7;
+  check (name ^ ": and so is one that closed its device and came back in such a time") (again && connected ());
+  (* dom0 has given up on a removal, or makes the next vif in no time: it is
+     there before the last one's directory has gone *)
+  xs_write (client_back 7) [ ("online", "0"); ("state", "5") ];
+  idle ();
+  set_state 7 "5"; set_state 7 "6";
+  let closed = state (client_back 7) = "6" in
+  pass 0.5;
+  xs_write (client_back 7) [ ("online", "1"); ("state", "1") ];
+  set_state 7 "1";
+  pass 10.;
+  check (name ^ ": a vif that dom0 makes again before the last one's directory has gone stays, and the caller is told")
+    (closed && state (client_back 7) = "1" && Hashtbl.find_opt ended 7 = Some true);
+  gone 7 c;
+  pass 0.2;
+  check (Printf.sprintf "%s: nothing is left of that (%s)" name (show (holds ()))) (holds () = nothing)
 
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception that would end the firewall: " ^ Printexc.to_string ex) false);
   run "xenstored answers at once";
+  starts "xenstored answers at once";
   removals "xenstored answers at once";
   (* a request is then on its way while the firewall goes on *)
   Xs.answer := Lwt.pause;
   run "xenstored takes its time";
+  starts "xenstored takes its time";
   removals "xenstored takes its time";
+  check (Printf.sprintf "no transaction was left open (%d)" !Xs.left_open) (!Xs.left_open = 0);
   exit (if !failures = 0 then 0 else 1)

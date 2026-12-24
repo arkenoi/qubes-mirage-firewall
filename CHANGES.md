@@ -163,7 +163,9 @@
 * A client that breaks the ring protocol again as soon as it is served was served again ten
   times a second, and each time left a watch in xenstore behind. Its vif is now served again
   after 1 s, then 2 s, 4 s and so on up to a minute; after a minute without a break it starts at
-  1 s again. A client that closes its device and comes back is served at once, as before.
+  1 s again. A client that closes its device and comes back is served at once, as before, but
+  only five times in a row: one that goes on like that, a minute after connecting at the latest,
+  waits in the same way.
 * A frame that the netvm answers with an error is lost, as on a wire, and the log says so of the
   first, the tenth, the hundredth and so on (patch 32). It ended the firewall, whether the netvm
   was short of memory or wrote a status there is not. An exception that nobody was there to
@@ -204,11 +206,17 @@
   is the rest of its frame. It got no answer, and the client never had the slot back; the frame
   it was part of went on without that piece. What a client writes into its slots is no longer
   worth a log line each time: the first, the tenth, the hundredth frame dropped for it and so on.
-* The toolstack can also take away a vif that has no connection at the time (patch 36): of a
-  client whose device is closed or was never started, or which has broken its ring and waits to
-  be served again. The firewall looked at such a vif's online key only after the client had
-  done something, so libxl gave up after 10 s, and a client could be connected later whose vif
-  was on its way out.
+* The toolstack can take a vif away whatever its client does (patches 36 and 39): one whose
+  device is closed or was never started, one that has broken its ring and waits to be served
+  again, one that does not close its device when it is asked to (it has five seconds for that),
+  one that writes nonsense into its keys or removes them. The firewall looked at the vif's online
+  key only after the client had done something, or not at all, so libxl gave up after 10 s, and a
+  client could be connected later whose vif was on its way out.
+* A client that cannot be served, for what it has written or because xenstored refuses something,
+  is tried again after 1 s, 2 s, 4 s and so on up to a minute. It ended the firewall. A vif that
+  dom0 makes again before the firewall has seen the end of the last one is served like any other,
+  and so is a client whose device starts anew without having closed: neither had a network until
+  the qube was restarted.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
@@ -324,7 +332,7 @@
 * Clients: a qube that is destroyed while the firewall reads which clients there are ended the
   firewall (its directory in xenstore was listed and then not there any more). It is gone now,
   and the others stay. Any other error of xenstore there is logged, and the firewall looks
-  again at the next change instead of ending.
+  again after 1 s, 2 s, 4 s and so on up to half a minute instead of ending.
 * Log: a packet that is dropped, or an address that is wrong, made a line for each packet, some
   with a hex dump of it, which took as long as forwarding 30 packets. There is one line a minute
   now for each kind and client, without the dump: who sent it, to whom, what and why, and how

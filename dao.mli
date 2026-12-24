@@ -23,16 +23,22 @@ val vif_detaching : ClientVif.t -> bool Lwt.t
     its backend's [online] key is 0, or its backend directory is gone. A guest
     that closes and reopens its device leaves [online] at 1. *)
 
-val finish_vif_removal : ClientVif.t -> unit Lwt.t
-(** [finish_vif_removal vif] completes the toolstack's removal of [vif] after
-    its frontend has closed: it sets the backend's state to Closed and, a
-    second later, removes the backend directory, which libxl waits for. A
-    directory that is already gone is left alone. Errors are logged, not
-    raised. *)
+val wait_vif_removed : ClientVif.t -> unit Lwt.t
+(** Returns once {!vif_detaching} is true. A client can neither bring this
+    about nor hold it up. Does not return when xenstore does not answer. *)
+
+val finish_vif_removal : gone:(unit -> bool) -> ClientVif.t -> bool Lwt.t
+(** [finish_vif_removal ~gone vif] completes the toolstack's removal of [vif]
+    after its frontend has closed: it sets the backend's state to Closed and, a
+    second later, removes the backend directory, which libxl waits for. True if
+    the toolstack has made another vif in its place meanwhile, which is left
+    alone. Once [gone ()], the vif was seen to have gone, and nothing there is
+    its own any more. Errors are logged, not raised. *)
 
 val watch_clients : (Ipaddr.V4.t VifMap.t -> unit Lwt.t) -> 'a Lwt.t
 (** [watch_clients fn] calls [fn clients] with the list of backend clients in
-    XenStore, and again each time XenStore updates. *)
+    XenStore, and again each time XenStore updates. After an error, one of [fn]
+    as well, it looks again after 1 s, 2 s and so on up to 30 s. *)
 
 type network_config = {
   from_cmdline : bool;

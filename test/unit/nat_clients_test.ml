@@ -423,7 +423,7 @@ let gone () =
       (* the address is what wait_clients takes a client up for *)
       let arrives dom =
         w.b <- client_arrives w.router ~dom ~ip:addr ~mac:(mac "00:16:3e:5e:6c:16") ~gso:true
-            ~serve:(fun _ ip -> xs_write_key (client_back dom ^ "/ip") (Ipaddr.V4.to_string ip); Lwt.return_unit) [];
+            ~serve:(fun _ ip -> xs_write_key (client_back dom ^ "/ip") (Ipaddr.V4.to_string ip); Lwt.return_false) [];
         turn w; forget w;
         w.b in
       let leaves c =

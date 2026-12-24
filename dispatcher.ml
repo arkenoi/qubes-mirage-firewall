@@ -1,6 +1,9 @@
 open Lwt.Infix
 open Fw_utils
 module Csum = Netif.Csum
+
+exception Vif_removed = Netif.Vif_removed
+
 module Netif = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module Eth = Ethernet.Make (Netif)
 
@@ -855,223 +858,224 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
             Lwt.return_unit));
   Lwt.return_unit
 
+(* What passes between two connections of a client. A guest closes its device
+   when its driver is loaded again, and Windows' once or twice before it
+   connects: such a client is served again at once. One that is back within a
+   minute of connecting, for the sixth time in a row, or that no connection
+   can be made with, waits [first_pause], and twice as long each time, up to
+   [longest_pause]: each round costs us two mapped rings, an event channel and
+   a dozen requests to xenstored, and the client nothing. *)
+let closes_at_once = 5
+let first_pause = Duration.of_sec 1
+let longest_pause = Duration.of_sec 60
+let lasted = Duration.of_sec 60
+
 (** A new client VM has been found in XenStore. Find its interface and connect
-    to it. *)
+    to it, one connection after another until the vif goes: until
+    [cleanup_tasks] run, or until its removal, which the toolstack has asked
+    for, is done. True if the toolstack has made another in its place by then.
+    Does not fail: a vif that nobody serves any more has no network until its
+    qube is started again. *)
 let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
     ~cleanup_tasks =
   let open Lwt.Syntax in
   let { Dao.ClientVif.domid; device_id } = vif in
+  (* Lwt.wait, not Lwt.task: Lwt.pick must not cancel it *)
+  let gone, has_gone = Lwt.wait () in
+  let is_gone () = not (Lwt.is_sleeping gone) in
   (* A connection and a vif have different lifetimes: the vif lives until detach,
      a connection over it can close and reopen many times. Per-connection state
      lives in [conn_tasks], released on close so the IP frees; [cleanup_tasks]
      keeps the vif's real lifetime and stops the loop. *)
-  let stop = ref false in
   let current = ref (Cleanup.create ()) in
   Cleanup.on_cleanup cleanup_tasks (fun () ->
-      stop := true;
+      if not (is_gone ()) then Lwt.wakeup_later has_gone ();
       Cleanup.cleanup !current);
-  (* Once the vif has no connection: finishes the toolstack's removal of it, if
-     that is under way, and says so. Only the toolstack writes the backend's
-     online key, and it sets it to 0 before it asks the frontend to close, so a
-     guest's own cycles are still served again. libxl waits for the driver
-     domain to remove the backend directory, as xl devd does for a Linux
+  (* While the vif has no connection: finishes the toolstack's removal of it if
+     that is under way, and goes on otherwise. Only the toolstack writes the
+     backend's online key, and it sets it to 0 before it asks the frontend to
+     close, so a guest's own cycles are still served again. libxl waits for the
+     driver domain to remove the backend directory, as xl devd does for a Linux
      backend, and fails the removal after 10 s otherwise. Served again, the vif
      kept its directory and the guest was left without network. *)
-  let finish_removal () =
-    let* detaching = Dao.vif_detaching vif in
-    if not detaching then Lwt.return_false
+  let unless_removed go_on =
+    let* detaching =
+      if is_gone () then Lwt.return_false else Dao.vif_detaching vif
+    in
+    if is_gone () then Lwt.return_false
+    else if not detaching then go_on ()
     else begin
       Log.info (fun f ->
           f "client %a: the toolstack is removing its vif; not serving it again"
             Dao.ClientVif.pp vif);
-      stop := true;
-      Cleanup.cleanup !current;
-      let* () = Dao.finish_vif_removal vif in
-      Lwt.return_true
+      Dao.finish_vif_removal ~gone:is_gone vif
     end
   in
-  let rec serve () =
-    if !stop then Lwt.return_unit
-    else begin
-      let* vtype = Dao.vif_type vif in
-      Log.info (fun f ->
-          f "add client vif %a type=%s with IP %a" Dao.ClientVif.pp vif vtype
-            Ipaddr.V4.pp client_ip);
-      let conn_tasks = Cleanup.create () in
-      current := conn_tasks;
-      let closed, notify = Lwt.wait () in
-      let* backend =
-        Lwt.catch
-          (Netif.make_backend ~accept_gso:router.client_gso
-             ~on_closed:(fun () ->
-                 if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
-                 Lwt.return_unit)
-             ~domid ~device_id)
-          (fun ex ->
-            (* It waits for the client here, a minute if that broke its ring and
-               for ever if its device stays closed, and fails when the vif is
-               taken away meanwhile. *)
-            let* _ = finish_removal () in
-            Lwt.fail ex)
-      in
-      let* eth = Eth.connect backend in
-      let client_mac = Netif.frontend_mac backend in
-      let client_eth = router.clients in
-      let gateway_ip = Client_eth.client_gw client_eth in
-      let iface =
-        new client_iface eth backend ~domid ~gateway_ip ~client_ip client_mac
-      in
-
-      Cleanup.on_cleanup conn_tasks (fun () -> remove_client router iface);
-      (* Admission parks while another client holds this IP, so it must be
-         cancellable: a stale waiter would otherwise register a dead interface
-         once the IP frees. Handlers run last-registered-first, so this cancel
-         precedes remove_client. *)
-      let admission =
-        Lwt.catch
-          (fun () -> add_client router iface)
-          (function
-            | Lwt.Canceled -> Lwt.return_unit
-            | ex ->
+  (* Offers the vif to its client, and serves the connection made over it until
+     that is closed. Gives how long it has been there; fails if there was none. *)
+  let connection () =
+    let* vtype = Dao.vif_type vif in
+    Log.info (fun f ->
+        f "add client vif %a type=%s with IP %a" Dao.ClientVif.pp vif vtype
+          Ipaddr.V4.pp client_ip);
+    let conn_tasks = Cleanup.create () in
+    current := conn_tasks;
+    let closed, notify = Lwt.wait () in
+    Lwt.finalize
+      (fun () ->
+        (* It waits for the client here, a minute if that broke its ring and
+           for ever if its device stays closed, and fails when the vif is taken
+           away meanwhile. *)
+        let* backend =
+          Netif.make_backend ~accept_gso:router.client_gso
+            ~on_closed:(fun () ->
+                if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
+                Lwt.return_unit)
+            ~domid ~device_id ()
+        in
+        let since = Mirage_mtime.elapsed_ns () in
+        let* eth = Eth.connect backend in
+        let client_mac = Netif.frontend_mac backend in
+        let client_eth = router.clients in
+        let gateway_ip = Client_eth.client_gw client_eth in
+        let iface =
+          new client_iface eth backend ~domid ~gateway_ip ~client_ip client_mac
+        in
+        Cleanup.on_cleanup conn_tasks (fun () -> remove_client router iface);
+        (* Admission parks while another client holds this IP, so it must be
+           cancellable: a stale waiter would otherwise register a dead interface
+           once the IP frees. Handlers run last-registered-first, so this cancel
+           precedes remove_client. *)
+        let admission =
+          Lwt.catch
+            (fun () -> add_client router iface)
+            (function
+              | Lwt.Canceled -> Lwt.return_unit
+              | ex ->
+                Log.warn (fun f ->
+                    f "Error with client %a: %s" Dao.ClientVif.pp vif
+                      (Printexc.to_string ex));
+                Lwt.return_unit)
+        in
+        Cleanup.on_cleanup conn_tasks (fun () -> Lwt.cancel admission);
+        Lwt.async (fun () -> admission);
+        let* () =
+          Lwt.catch
+            (conf_vif get_ts vif backend client_eth dns_client dns_servers
+               ~client_ip ~iface ~router ~cleanup_tasks:conn_tasks qubesDB)
+            (fun exn ->
               Log.warn (fun f ->
                   f "Error with client %a: %s" Dao.ClientVif.pp vif
-                    (Printexc.to_string ex));
+                    (Printexc.to_string exn));
               Lwt.return_unit)
-      in
-      Cleanup.on_cleanup conn_tasks (fun () -> Lwt.cancel admission);
-      Lwt.async (fun () -> admission);
-
-      (* Re-serve on closure. make_backend then blocks in the handshake until
-         the frontend re-initialises, and the IP is free the whole time.
-
-         EVERYTHING in here must be caught. This runs under Lwt.async: an
-         exception that escapes is only logged, and nobody serves the vif
-         again. The normal case is not even exceptional: when the guest shuts
-         down, its frontend directory disappears and the next handshake raises
-         Xs_protocol.Error. *)
-      (* Retry anything that is not "the vif is gone": a guest resetting mid-handshake
-         leaves a revoked grant, a stale event-channel port or half-torn-down ring
-         keys, none of which are Xs_protocol.Error, and wait_clients only re-adds a
-         vif whose directory is ABSENT - so treating those as terminal abandoned a
-         live vif. Both spellings of gone are terminal: Error for a vanished
-         frontend, raw Enoent for a backend directory removed first. The delay
-         damps a client that cycles connect/close. *)
-      let rec reserve attempt =
-        Lwt.catch
-          (fun () ->
-            Cleanup.cleanup conn_tasks;
-            Mirage_sleep.ns (Duration.of_ms 100) >>= fun () ->
-            if !stop then Lwt.return_unit else serve ())
-          (function
-            | Xs_protocol.Error _ | Xs_protocol.Enoent _ ->
-              Log.info (fun f ->
-                  f "client %a has gone; stopped serving its vif"
-                    Dao.ClientVif.pp vif);
-              Lwt.return_unit
-            | ex when attempt < 10 ->
-              Log.warn (fun f ->
-                  f "client %a: connection attempt %d failed (%s); retrying"
-                    Dao.ClientVif.pp vif attempt (Printexc.to_string ex));
-              Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
-              if !stop then Lwt.return_unit else reserve (attempt + 1)
-            | ex ->
-              Log.warn (fun f ->
-                  f "client %a: giving up on its vif after %d attempts: %s"
-                    Dao.ClientVif.pp vif attempt (Printexc.to_string ex));
-              Lwt.return_unit)
-      in
-      (* A close is either the guest cycling its device (a Windows driver
-         restart, PnP start) or the toolstack removing it (a netvm change, a
-         detach, a shutdown). *)
-      Lwt.async (fun () ->
-          let* () = closed in
-          Lwt.catch
-            (fun () ->
-              let* removed = finish_removal () in
-              if removed then Lwt.return_unit
-              else (
-                Log.info (fun f ->
-                    f "client %a type=%s closed its connection; serving the \
-                       vif again"
-                      Dao.ClientVif.pp vif vtype);
-                reserve 1))
-            (fun ex ->
-              Log.warn (fun f ->
-                  f "client %a: handling its close failed: %s"
-                    Dao.ClientVif.pp vif (Printexc.to_string ex));
-              Lwt.return_unit));
-
-      let* () =
-        Lwt.catch
-          (conf_vif get_ts vif backend client_eth dns_client dns_servers
-             ~client_ip ~iface ~router ~cleanup_tasks:conn_tasks qubesDB)
-        @@ fun exn ->
-        Log.warn (fun f ->
-            f "Error with client %a: %s" Dao.ClientVif.pp vif
-              (Printexc.to_string exn));
-        Lwt.return_unit
-      in
-      Lwt.return_unit
-    end
+        in
+        let* () = closed in
+        Lwt.return (Int64.sub (Mirage_mtime.elapsed_ns ()) since))
+      (fun () ->
+        Cleanup.cleanup conn_tasks;
+        Lwt.return_unit)
   in
-  serve ()
+  (* A close is either the guest cycling its device (a Windows driver restart,
+     PnP start) or the toolstack removing it (a netvm change, a detach, a
+     shutdown). A failure is one of the client's (it has reset in the middle of
+     the handshake and left a revoked grant, a stale event-channel port or
+     half-torn-down ring keys, or it has taken its own keys away) or one of
+     xenstore's. None of them ends the service: wait_clients adds a vif only if
+     its directory has not been there before. *)
+  let rec serve ~closes ~pause =
+    unless_removed @@ fun () ->
+    let* ended =
+      Lwt.catch
+        (fun () -> connection () >|= fun time -> Ok time)
+        (fun ex -> Lwt.return (Error ex))
+    in
+    unless_removed @@ fun () ->
+    let closes, pause =
+      match ended with
+      | Ok time when time >= lasted -> (0, first_pause)
+      | _ -> (closes, pause)
+    in
+    match ended with
+    | Ok _ when closes < closes_at_once ->
+        Log.info (fun f ->
+            f "client %a closed its connection; serving the vif again"
+              Dao.ClientVif.pp vif);
+        let* () = Mirage_sleep.ns (Duration.of_ms 100) in
+        serve ~closes:(closes + 1) ~pause
+    | _ ->
+        (match ended with
+         | Ok _ ->
+             Log.info (fun f ->
+                 f "client %a closed its connection soon, again; serving the vif again in %a"
+                   Dao.ClientVif.pp vif Duration.pp pause)
+         | Error Vif_removed ->
+             Log.info (fun f ->
+                 f "client %a: its device has gone and its vif has not; serving that again in %a"
+                   Dao.ClientVif.pp vif Duration.pp pause)
+         | Error ex ->
+             Log.warn (fun f ->
+                 f "client %a: no connection (%s); serving the vif again in %a"
+                   Dao.ClientVif.pp vif (Printexc.to_string ex) Duration.pp pause));
+        (* The toolstack's removal does not wait for the end of a pause *)
+        let* () =
+          Lwt.pick [ Mirage_sleep.ns pause; gone; Dao.wait_vif_removed vif ]
+        in
+        serve ~closes ~pause:(min longest_pause (Int64.mul 2L pause))
+  in
+  Lwt.catch
+    (fun () -> serve ~closes:0 ~pause:first_pause)
+    (fun ex ->
+      Log.err (fun f ->
+          f "client %a: its vif is no longer served: %s" Dao.ClientVif.pp vif
+            (Printexc.to_string ex));
+      Lwt.return_false)
 
 (** Watch XenStore for notifications of new clients. *)
 let wait_clients get_ts dns_client dns_servers qubesDB router =
   let clients : (Cleanup.t * Ipaddr.V4.t) Dao.VifMap.t ref = ref Dao.VifMap.empty in
-  let rec watch update =
-    Lwt.catch
-      (fun () -> Dao.watch_clients update)
-      (fun e ->
-        (* never into the main loop: an exception there ends the firewall *)
-        Log.err (fun f -> f "client watch failed: %s" (Printexc.to_string e));
-        Mirage_sleep.ns (Duration.of_sec 5) >>= fun () -> watch update)
+  let last_set = ref Dao.VifMap.empty in
+  let forget key (cleanup_tasks, ip) =
+    clients := Dao.VifMap.remove key !clients;
+    Log.info (fun f -> f "client %a has gone" Dao.ClientVif.pp key);
+    Cleanup.cleanup cleanup_tasks;
+    (* Its connections go too, or the next client with its address gets their
+       answers. Not if another vif with that address is there: an HVM has
+       two, and a qube's next one can come before its last is gone. That
+       one's connections stay; those it found, conf_vif has removed. *)
+    if not
+        (Dao.VifMap.exists
+           (fun other ip' -> other <> key && Ipaddr.V4.compare ip ip' = 0)
+           !last_set)
+    then My_nat.remove_connections router.nat ip
   in
-  watch @@ fun new_set ->
-  (* Check for removed clients *)
-  let clean_up_clients key (cleanup, ip) =
-    if not (Dao.VifMap.mem key new_set) then (
-      clients := !clients |> Dao.VifMap.remove key;
-      Log.info (fun f -> f "client %a has gone" Dao.ClientVif.pp key);
-      Cleanup.cleanup cleanup;
-      (* Its connections go too, or the next client with its address gets their
-         answers. Not if another vif with that address is there: an HVM has
-         two, and a qube's next one can come before its last is gone. That
-         one's connections stay; those it found, conf_vif has removed. *)
-      if not (Dao.VifMap.exists (fun _ ip' -> Ipaddr.V4.compare ip ip' = 0) new_set)
-      then My_nat.remove_connections router.nat ip)
+  let rec serve key ip =
+    let cleanup_tasks = Cleanup.create () in
+    let client = (cleanup_tasks, ip) in
+    clients := Dao.VifMap.add key client !clients;
+    Log.debug (fun f -> f "client %a arrived" Dao.ClientVif.pp key);
+    Lwt.async (fun () ->
+        add_client get_ts dns_client dns_servers ~router key ip qubesDB
+          ~cleanup_tasks
+        >|= fun made_again ->
+        (* It has ended by itself: what comes there next is new. The toolstack
+           can make the vif again before we have seen that it was gone; no
+           change of the set tells us of it then. *)
+        match Dao.VifMap.find key !clients with
+        | Some current when current == client ->
+            forget key client;
+            if made_again then
+              Option.iter (serve key) (Dao.VifMap.find key !last_set)
+        | _ -> ())
   in
-  Dao.VifMap.iter clean_up_clients !clients;
-  (* Check for added clients *)
-  let rec go seq =
-    match Seq.uncons seq with
-    | None -> Lwt.return_unit
-    | Some ((key, ipaddr), seq) when not (Dao.VifMap.mem key !clients) ->
-        let cleanup_tasks = Cleanup.create () in
-        Lwt.async (fun () ->
-            Lwt.catch
-              (fun () ->
-                add_client get_ts dns_client dns_servers ~router key ipaddr
-                  qubesDB ~cleanup_tasks)
-              (function
-                | Xs_protocol.Error _ ->
-                    Log.warn (fun f ->
-                        f "Client %a has not terminated its vif initialisation"
-                          Dao.ClientVif.pp key);
-                    Lwt.return_unit
-                | e ->
-                    (* Not passed on: under Lwt.async nobody is there to
-                       catch it, and the log would not name the client. *)
-                    Log.warn (fun f ->
-                        f "Client %a failed: %s" Dao.ClientVif.pp key
-                          (Printexc.to_string e));
-                    Lwt.return_unit));
-        Log.debug (fun f -> f "client %a arrived" Dao.ClientVif.pp key);
-        clients := Dao.VifMap.add key (cleanup_tasks, ipaddr) !clients;
-        go seq
-    | Some (_, seq) -> go seq
-  in
-  go (Dao.VifMap.to_seq new_set)
+  Dao.watch_clients @@ fun new_set ->
+  last_set := new_set;
+  Dao.VifMap.iter
+    (fun key client -> if not (Dao.VifMap.mem key new_set) then forget key client)
+    !clients;
+  Dao.VifMap.iter
+    (fun key ip -> if not (Dao.VifMap.mem key !clients) then serve key ip)
+    new_set;
+  Lwt.return_unit
 
 let send_dns_client_query t ~src_port ~dst ~dst_port buf =
   match t.uplink with

@@ -166,65 +166,108 @@ let vif_detaching ({ ClientVif.domid; device_id } as vif) =
                 (Printexc.to_string ex));
           Lwt.return_false)
 
+(* Not the client's own keys: one that takes them away would end a pause that
+   it has earned. *)
+let wait_vif_removed { ClientVif.domid; device_id } =
+  let online = Fmt.str "backend/vif/%d/%d/online" domid device_id in
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.make () >>= fun xs ->
+      Xen_os.Xs.wait xs (fun h ->
+          Lwt.catch
+            (fun () ->
+              Xen_os.Xs.read h online >|= fun online -> String.trim online = "0")
+            (function
+              | Xs_protocol.Enoent _ -> Lwt.return_true
+              | ex -> Lwt.fail ex)
+          >>= fun removed ->
+          if removed then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain))
+    (function
+      | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+      | _ -> fst (Lwt.task ()) (* xenstore does not say: that ends nothing *))
+
 (* The driver domain's part of a removal, once the frontend has closed: the
    backend's state goes to Closed, then its directory goes. libxl waits for
    Closed, then up to 10 s for the directory to disappear, and fails the
    removal if the directory is already gone when it reads the state - so the
    directory stays a moment after Closed, as it does while xl devd runs the
-   hotplug scripts for a Linux backend. The state is written in a transaction
-   that reads it first, so a directory removed meanwhile is not recreated.
-   The transaction's body never raises: Xs.transaction ends a transaction only
+   hotplug scripts for a Linux backend. Each step looks at the state and
+   changes it in one transaction, so a directory removed meanwhile is not
+   recreated, and one that the toolstack has made again since (it is at
+   Initialising, which we never write, and online) is left to that vif. The
+   transaction's body never raises: Xs.transaction ends a transaction only
    when its body returns, so an exception would leave it open in xenstored,
    against this domain's transaction quota. *)
-let finish_vif_removal { ClientVif.domid; device_id } =
+let finish_vif_removal ~gone { ClientVif.domid; device_id } =
   let path = Fmt.str "backend/vif/%d/%d" domid device_id in
-  let state = path ^ "/state" in
-  Xen_os.Xs.make () >>= fun xs ->
-  Lwt.catch
-    (fun () ->
-      Xen_os.Xs.transaction xs (fun h ->
-          Lwt.catch
-            (fun () ->
-              Xen_os.Xs.read h state >>= fun _ ->
-              Xen_os.Xs.write h state Xen_os.Device_state.(to_string Closed)
-              >|= fun () -> Ok true)
-            (function
-              | Xs_protocol.Enoent _ -> Lwt.return (Ok false)
-              | ex -> Lwt.return (Error ex)))
-      >>= function
-      | Error ex -> Lwt.fail ex
-      | Ok false -> Lwt.return_unit (* the toolstack has removed it already *)
-      | Ok true ->
-          Mirage_sleep.ns (Duration.of_sec 1) >>= fun () ->
-          Xen_os.Xs.immediate xs (fun h -> Xen_os.Xs.rm h path))
-    (function
-      | Xs_protocol.Enoent _ -> Lwt.return_unit
-      | ex ->
-          Log.warn (fun f ->
-              f "Cannot remove %s: %s" path (Printexc.to_string ex));
-          Lwt.return_unit)
+  let failed ex =
+    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
+    Lwt.return `Gone
+  in
+  let step ~last =
+    Xen_os.Xs.make () >>= fun xs ->
+    Xen_os.Xs.transaction xs (fun h ->
+        Lwt.catch
+          (fun () ->
+            let read key = Xen_os.Xs.read h (path ^ "/" ^ key) in
+            read "online" >>= fun online ->
+            read "state" >>= fun state ->
+            match Xen_os.Device_state.of_string state with
+            | _ when gone () -> Lwt.return `Gone
+            | Initialising when String.trim online <> "0" ->
+                Lwt.return `Made_again
+            | Closed when last -> Xen_os.Xs.rm h path >|= fun () -> `Gone
+            | Closed -> Lwt.return `Closed
+            | _ ->
+                Xen_os.Xs.write h (path ^ "/state")
+                  Xen_os.Device_state.(to_string Closed)
+                >|= fun () -> `Closed)
+          (function
+            | Xs_protocol.Enoent _ -> Lwt.return `Gone (* by the toolstack *)
+            | ex -> failed ex))
+  in
+  let rec go ~last =
+    Lwt.catch (fun () -> step ~last) failed >>= function
+    | `Gone -> Lwt.return_false
+    | `Made_again -> Lwt.return_true
+    | `Closed ->
+        Mirage_sleep.ns (Duration.of_sec 1) >>= fun () -> go ~last:true
+  in
+  go ~last:false
 
 let watch_clients fn =
-  Xen_os.Xs.make () >>= fun xs ->
   let backend_vifs = "backend/vif" in
-  Log.info (fun f -> f "Watching %s" backend_vifs);
-  Xen_os.Xs.wait xs (fun handle ->
-      Lwt.catch
-        (fun () ->
-          directory ~handle backend_vifs >>= fun items ->
-          Xen_os.Xs.make () >>= fun xs ->
-          Lwt_list.map_p (vifs xs) items >>= fun items ->
-          fn (List.concat items |> VifMap.of_list))
-        (fun ex ->
-          (* Any exception but Eagain ends the wait. The clients stay as they
-             are until the next change. *)
-          Log.err (fun f ->
-              f "Cannot tell which clients there are: %s"
-                (Printexc.to_string ex));
-          Lwt.return_unit)
-      >>= fun () ->
-      (* Wait for further updates *)
-      Lwt.fail Xs_protocol.Eagain)
+  let pause = ref 1 in
+  let look xs ~watched handle =
+    directory ~handle backend_vifs >>= fun items ->
+    Lwt_list.map_p (vifs xs) items >>= fun items ->
+    fn (List.concat items |> VifMap.of_list) >>= fun () ->
+    (* The first look asks for the watch, which can still be refused; the
+       second one follows at once. *)
+    if !watched then pause := 1;
+    watched := true;
+    (* Wait for further updates *)
+    Lwt.fail Xs_protocol.Eagain
+  in
+  let rec watch () =
+    Log.info (fun f -> f "Watching %s" backend_vifs);
+    Lwt.catch
+      (fun () ->
+        Xen_os.Xs.make () >>= fun xs ->
+        Xen_os.Xs.wait xs (look xs ~watched:(ref false)))
+      (function
+        | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+        | ex ->
+            (* The clients stay as they are meanwhile. The next change may be
+               hours away, and one that we have missed is not told again. *)
+            let wait = !pause in
+            pause := min 30 (2 * wait);
+            Log.err (fun f ->
+                f "Cannot tell which clients there are: %s; looking again in %d s"
+                  (Printexc.to_string ex) wait);
+            Mirage_sleep.ns (Duration.of_sec wait) >>= watch)
+  in
+  watch ()
 
 type network_config = {
   from_cmdline : bool;
