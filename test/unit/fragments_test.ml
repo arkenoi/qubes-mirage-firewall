@@ -265,6 +265,9 @@ let short w =
   if Fragment_cache.total () > 0 || left > 65536 then bad "%d KB wait on" (kb left);
   send w w.a [ raw (fragment ~macs:(macs_of w.a) ~src:a_ip ~dst:server ~id:1 ~at:0 k1) ];
   if Fragment_cache.total () > 0 then bad "a fragment is kept while memory is short";
+  Nv.send w.nv (fragment ~macs:macs_nv ~src:server ~dst:fw_ip ~id:1 ~at:0 k1);
+  turn w;
+  if Fragment_cache.total () > 0 then bad "one of the netvm's is kept while memory is short";
   Xen_os.Memory.now := plenty;
   let data = some 4000 in
   let frames = cut ~size:1480 ~macs:(macs_of w.a) ~src:a_ip ~dst:server ~id:2 (Wire.udp ~src:a_ip ~dst:server ~sport:902 ~dport:9999 data) in
