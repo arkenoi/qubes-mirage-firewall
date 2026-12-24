@@ -40,7 +40,8 @@
  (flags (:standard -w -a))
  (modules xen_os s stats flags rX tX features extra shared_page_pool assemble xenstore netif net_xenstore)
  (libraries cstruct io-page lwt lwt-dllist logs fmt macaddr mirage-net
-   shared-memory-ring shared-memory-ring-lwt xenstore xenstore.client))
+   shared-memory-ring shared-memory-ring-lwt xenstore xenstore.client
+   mirage-mtime mirage-sleep))
 
 ; the firewall's own modules
 (copy_files# ../{cleanup,client_eth,dispatcher,fast_path,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
@@ -66,14 +67,45 @@
    tcpip.checksum arp.mirage ethernet lwt logs fmt ipaddr macaddr cstruct duration domain-name
    mirage-mtime mirage-sleep xenstore))
 
+; the firewall's neighbours, as the tests play them
+(library
+ (name test_peers)
+ (enabled_if (= %{context_name} "default"))
+ (wrapped false)
+ (modules world wire linux_netfront linux_netback windows_rx domains)
+ (ocamlopt_flags (:standard -O3))
+ (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
+
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
    upload_replay neighbours_test windows_test waiting_test nat_clients_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test world wire linux_netfront linux_netback windows_rx domains)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test)
  (ocamlopt_flags (:standard -O3))
- (libraries firewall_sim netif_sim pf-qubes mtime.clock.os logs.fmt ohex))
+ (libraries firewall_sim netif_sim test_peers pf-qubes mtime.clock.os logs.fmt ohex))
+
+; the programs in which the test makes the time pass
+(library
+ (name sim_time)
+ (enabled_if (= %{context_name} "default"))
+ (modules sim_time)
+ (libraries lwt mirage-mtime.set))
+
+(copy_files# stubs/mirage_sleep.ml)
+
+(library
+ (name sim_sleep)
+ (enabled_if (= %{context_name} "default"))
+ (implements mirage-sleep)
+ (modules mirage_sleep)
+ (libraries lwt sim_time))
+
+(executable
+ (name vif_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules vif_test)
+ (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes))
 
 ; the xenstore client, as patched in duniverse/
 (executable
@@ -105,6 +137,7 @@
    (run ./ring_test.exe)
    (run ./gnttab_stub_test.exe)
    (run ./xs_test.exe)
+   (run ./vif_test.exe)
    (run ./netif_test.exe)
    (run ./netif_gso_test.exe)
    (run ./waiting_test.exe)

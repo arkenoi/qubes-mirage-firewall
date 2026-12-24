@@ -496,6 +496,15 @@ let broken w =
   turn w;
   if waiting () <> 0 then bad "%d bytes are held for a client whose device is closed" (waiting ());
   goes_on w fl;
+  (* A tenth of a second later the firewall comes back to the vif, which it
+     serves again only after a wait. The qube is killed, and the wait ends: or
+     client B of the next case would have to wait. *)
+  Unix.sleepf 0.11;
+  set_dom dom_fw;
+  Lwt_engine.iter false;
+  Domains.run_until_idle ();
+  now (Xen_os.Xs.rm () (Printf.sprintf "/local/domain/%d/device/vif/0" w.b.p.dom));
+  Domains.run_until_idle ();
   "a client breaks the ring protocol while frames wait for it"
 
 (* The netvm is replaced before it has said its address: it takes the request

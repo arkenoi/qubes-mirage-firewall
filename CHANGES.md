@@ -161,6 +161,10 @@
 * A client can no longer fill the firewall's memory by writing its own frontend's state
   (patches/ocaml-xenstore/01). The firewall watches that key for as long as the client is there,
   and every write left 232 bytes behind for good.
+* A client that breaks the ring protocol again as soon as it is served was served again ten
+  times a second, and each time left a watch in xenstore behind. Its vif is now served again
+  after 1 s, then 2 s, 4 s and so on up to a minute; after a minute without a break it starts at
+  1 s again. A client that closes its device and comes back is served at once, as before.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

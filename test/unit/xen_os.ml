@@ -34,6 +34,10 @@ module Stats = struct
   (* what whoever wants a free grant reference waits for, as when all are in
      use *)
   let free_gate = ref Lwt.return_unit
+  (* what is held of the hypervisor in all: pages of others mapped, and
+     event channels bound to another domain's *)
+  let mapped = ref 0
+  let bound = ref 0
 end
 
 module Device_state = struct
@@ -65,9 +69,10 @@ module Eventchn = struct
   let bind_unbound_port () _remote = fresh ()
   let bind_interdomain () _domid remote =
     let p = fresh () in
+    incr Stats.bound;
     Hashtbl.replace peer p remote; Hashtbl.replace peer remote p; p
   let bind_dom_exc_virq () = fresh ()
-  let unbind () _ = ()
+  let unbind () _ = decr Stats.bound
   let unmask () _ = ()
   let is_valid _ = true
   (* set by Activations *)
@@ -141,11 +146,11 @@ module Xen = struct
     module Local_mapping = struct
       type t = Io_page.t
       let to_buf x = x
-      let unmap_exn _ = ()
-      let unmap _ = Ok ()
+      let unmap_exn _ = decr Stats.mapped
+      let unmap m = unmap_exn m; Ok ()
     end
     let map_exn g ~writable:_ =
-      match granted g.ref with Some p -> p | None -> failwith "fake map: no grant"
+      match granted g.ref with Some p -> incr Stats.mapped; p | None -> failwith "fake map: no grant"
     let map g ~writable = try Ok (map_exn g ~writable) with Failure m -> Error (`Msg m)
     let mapv_exn _ ~writable:_ = failwith "mapv not faked"
     let mapv _ ~writable:_ = Error (`Msg "mapv not faked")
@@ -291,36 +296,68 @@ module Memory = struct
 end
 
 (* Xenstore: one table for every domain, each path as its reader spells it
-   (a client's own directory is relative, "device/vif/0"). No permissions,
-   no watches: [wait] looks again after every write. *)
+   (a client's own directory is relative, "device/vif/0"). No permissions;
+   [wait] looks again after every write, whatever was written. *)
 module Xs = struct
   type client = unit
   type handle = unit
   let store : (string, string) Hashtbl.t = Hashtbl.create 16
   let changed : unit Lwt_condition.t ref = ref (Lwt_condition.create ())
+  (* the waits that go on: each has a watch of its own in xenstored *)
+  let waits = ref 0
+  (* what an answer from xenstored waits for *)
+  let answer = ref (fun () -> Lwt.return_unit)
+  (* told of each write *)
+  let on_write = ref (fun (_ : string) (_ : string) -> ())
   (* empty again, and nobody waits for a change of the one there was *)
-  let reset () = Hashtbl.reset store; changed := Lwt_condition.create ()
+  let reset () = Hashtbl.reset store; changed := Lwt_condition.create (); waits := 0
   let make () = Lwt.return_unit
   let immediate () f = f ()
   let transaction = immediate
+  (* a request that is out is answered, whoever lost interest *)
+  let answered f =
+    match !answer () with
+    | p when Lwt.state p = Lwt.Return () -> f ()
+    | p -> Lwt.bind (Lwt.no_cancel p) f
   let read () path =
+    answered @@ fun () ->
     match Hashtbl.find_opt store path with
     | Some v -> Lwt.return v
     | None -> Lwt.fail (Xs_protocol.Enoent path)
   let write () path v =
+    answered @@ fun () ->
     Hashtbl.replace store path v;
+    !on_write path v;
     Lwt_condition.broadcast !changed ();
     Lwt.return_unit
+  (* with what is under it *)
   let rm () path =
-    Hashtbl.remove store path;
+    let under = path ^ "/" in
+    Hashtbl.filter_map_inplace (fun k v ->
+        if k = path || String.starts_with ~prefix:under k then None else Some v) store;
     Lwt_condition.broadcast !changed ();
     Lwt.return_unit
-  let rec wait () f =
+  (* as Xs_client_lwt's: whoever cancels it is told at once, and the watch
+     goes once the function that is running has ended *)
+  let wait () f =
     let open Lwt.Infix in
-    Lwt.catch (fun () -> f () >|= Option.some)
-      (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
-    | Some x -> Lwt.return x
-    | None -> Lwt_condition.wait !changed >>= fun () -> wait () f
+    let result, wakener = Lwt.task () in
+    let off = ref false in
+    Lwt.on_cancel result (fun () -> off := true; Lwt.async (fun () -> Lwt.pause () >|= Lwt_condition.broadcast !changed));
+    let rec loop () =
+      Lwt.catch (fun () -> f () >|= Option.some)
+        (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
+      | Some x -> Lwt.return x
+      | None when !off -> Lwt.fail Lwt.Canceled
+      | None ->
+        Lwt_condition.wait !changed >>= fun () ->
+        if !off then Lwt.fail Lwt.Canceled else loop () in
+    incr waits;
+    Lwt.async (fun () ->
+        Lwt.try_bind loop
+          (fun x -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup wakener x; Lwt.return_unit)
+          (fun ex -> decr waits; if Lwt.is_sleeping result then Lwt.wakeup_exn wakener ex; Lwt.return_unit));
+    result
   (* the names of the nodes under [path] *)
   let directory () path =
     let under = path ^ "/" in
