@@ -39,13 +39,19 @@ module Memory = struct
 
   let unshare s = Hashtbl.remove shared (List.hd s.grants); Lwt.return_unit
 
-  type mapping = Io_page.t
+  type mapping = { buf : Io_page.t; first : bool (* the vchan's own page, not its rings *) }
 
-  let buf_of_mapping m = m
+  let buf_of_mapping m = m.buf
   let mapped = ref 0
-  let map ~domid:_ ~grant ~rw:_ = incr mapped; Hashtbl.find shared grant
-  let mapv ~grants ~rw:_ = incr mapped; Hashtbl.find shared (snd (List.hd grants))
-  let unmap _ = decr mapped
+  let map ~domid:_ ~grant ~rw:_ = incr mapped; { buf = Hashtbl.find shared grant; first = true }
+  let mapv ~grants ~rw:_ = incr mapped; { buf = Hashtbl.find shared (snd (List.hd grants)); first = false }
+
+  (* On Xen the client faults if it touches a page once it is unmapped. Here
+     its two indices, bytes 4 to 11, tell if it did. *)
+  let indices m = Cstruct.to_string (Io_page.to_cstruct m.buf) ~off:4 ~len:8
+  let unmapped = ref []
+  let unmap m = decr mapped; if m.first then unmapped := (m, indices m) :: !unmapped
+  let touched () = List.exists (fun (m, was) -> indices m <> was) !unmapped
 end
 
 include Vchan.Endpoint.Make (Vchan.In_memory_events) (Memory) (Config)

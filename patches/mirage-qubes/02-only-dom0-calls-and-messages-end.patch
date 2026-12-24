@@ -1,0 +1,93 @@
+diff -ruN a/lib/formats.ml b/lib/formats.ml
+--- a/lib/formats.ml
++++ b/lib/formats.ml
+@@ -18,6 +18,10 @@
+ module type FRAMING = sig
+   val header_size : int
+   val body_size_from_header : string -> int
++
++  val max_body_size : int
++  (** PATCH (qubes-mirage-firewall): no message of the protocol has a longer
++      body *)
+ end
+ 
+ module Qrexec = struct
+@@ -157,6 +161,9 @@
+   module Framing = struct
+     let header_size = sizeof_msg_header
+     let body_size_from_header h = get_msg_header_len h |> Int32.to_int
++    (* MAX_DATA_CHUNK of version 3 is 64 KB; a command line, of at most
++       65535 bytes, comes after its exec_params *)
++    let max_body_size = 65536 + sizeof_exec_params
+   end
+ end
+ 
+@@ -799,6 +806,9 @@
+     let header_size = sizeof_msg_header
+     let body_size_from_header _h =
+       get_msg_header_untrusted_len _h |> Int32.to_int
++    (* the firewall has no GUI agent: a wide bound, the longest message is
++       the clipboard *)
++    let max_body_size = 1 lsl 20
+   end
+ end
+ 
+@@ -897,6 +907,8 @@
+   module Framing = struct
+     let header_size = sizeof_msg_header
+     let body_size_from_header h = get_msg_header_data_len h |> Int32.to_int
++    (* QDB_MAX_DATA *)
++    let max_body_size = 3072
+   end
+ end
+ 
+diff -ruN a/lib/msg_chan.ml b/lib/msg_chan.ml
+--- a/lib/msg_chan.ml
++++ b/lib/msg_chan.ml
+@@ -3,6 +3,9 @@
+ 
+ open Lwt
+ 
++let src = Logs.Src.create "qubes.msg_chan" ~doc:"Messages over a vchan"
++module Log = (val Logs.src_log src : Logs.LOG)
++
+ let unwrap_read = function
+   | Error e -> `Error (Format.asprintf "%a" Vchan_xen.pp_error e)
+   | Ok `Eof -> `Eof
+@@ -40,7 +43,17 @@
+   let recv t =
+     Lwt_mutex.with_lock t.read_lock (fun () ->
+       read_exactly t F.header_size >>!= fun hdr ->
+-      read_exactly t (F.body_size_from_header hdr) >>!= fun body ->
++      let size = F.body_size_from_header hdr in
++      (* PATCH (qubes-mirage-firewall): the length is the peer's word, and
++         whatever came was kept until it was that much, up to 2 GB. One that
++         the protocol does not have ends this vchan. *)
++      if size < 0 || size > F.max_body_size then begin
++        Log.err (fun f -> f "a message of %d bytes from domain %d, more than the %d of the protocol: closing the vchan"
++          size t.domid F.max_body_size);
++        t.buffer <- "";
++        Vchan_xen.close t.vchan >>= fun () -> return `Eof
++      end else
++      read_exactly t size >>!= fun body ->
+       return (`Ok (hdr, body))
+     )
+ 
+diff -ruN a/lib/rExec.ml b/lib/rExec.ml
+--- a/lib/rExec.ml
++++ b/lib/rExec.ml
+@@ -298,6 +298,14 @@
+     Log.debug (fun f -> f "Execute %S" cmdline);
+     Lwt.finalize
+       (fun () ->
++        (* PATCH (qubes-mirage-firewall): all our commands are dom0's. For
++           another qube's call we would map the pages it shares and read its
++           messages before the command is even looked at. dom0 is told that
++           the call has ended, as after any other. *)
++        if domid <> 0 then begin
++          Log.warn (fun f -> f "refused a call from domain %d: only dom0 may call this qube" domid);
++          Lwt.return_unit
++        end else
+         with_flow ~ty ~domid ~port (fun flow ->
+           parse_cmdline cmdline >>= fun (user, cmd) ->
+           handler ~user cmd flow >>= fun return_code ->
