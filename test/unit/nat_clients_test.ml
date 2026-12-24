@@ -174,6 +174,10 @@ let about_own p =
       List.iter (fun ((name, _, _, _) as e) ->
           from_client w c ~dst:server ~proto:1 (error e (packet got));
           is_error e (one w `Netvm "the client's %s" name) ~from:fw_ip ~to_:server ~src:server ~dst:fw_ip ~at:p.port_back nat;
+          List.iter (fun to_ ->
+              from_client w c ~dst:to_ ~proto:1 (error e (packet got));
+              nothing w "the client's %s to %s, not where the packet came from" name (Ipaddr.V4.to_string to_))
+            [ router; w.a.ip; fw_ip; netvm_ip ];
           List.iter (fun from ->
               from_uplink w ~src:from ~proto:1
                 (error e (packet (frame ~macs:(mac_a, mac_a) ~src:fw_ip ~dst:server ~proto:p.proto (p.out ~src:fw_ip ~dst:server nat))));
@@ -280,6 +284,9 @@ let netvm_as_client () =
               let d = one w (`Client w.a) "the answer to A's %s from %s" p.name what in
               if Ipaddr.V4.compare (dst d) w.a.ip <> 0 || be16 d (34 + p.port_back) <> 40000 then
                 bad "the answer to A's %s from %s is %s" p.name what (show d);
+              (* only A may complain of that packet: nobody outside has seen it *)
+              sent ~src:server ~proto:1 (error (List.hd errors) (packet d));
+              nothing w "the server's error about the answer to A's %s from %s" p.name what;
               let e = List.nth errors 1 in
               sent ~src:netvm_ip ~proto:1 (error e (packet out));
               is_error e (one w (`Client w.a) "its error about A's %s to %s" p.name what)
@@ -521,20 +528,29 @@ let own_queries () =
 (* So many queries are out that no free port is found: those after them share
    one, which no connection ever has. *)
 let last_resort () =
+  let state = Random.get_state () in
   in_world (fun w ->
+      (* the first port drawn in this world is the one. No query has needed it
+         yet, and the port that is drawn next is the same again. *)
+      Random.set_state state;
+      let udp = List.hd protocols in
+      let last = 1024 + Random.int (0xffff - 1024) in
+      Random.set_state state;
+      if opens w w.a udp 40000 = last then bad "a client's UDP leaves from the port before a query does";
       let out = Hashtbl.create 50000 in
       let rec go () =
         let port, give_back = query w in
         if Hashtbl.mem out port then port
         else begin Hashtbl.add out port give_back; go () end in
       let port = go () in
+      if port <> last then bad "the port is %d, not %d" port last;
       if Hashtbl.length out < 10000 then bad "no free port after %d queries" (Hashtbl.length out);
       let again, give_back = query w in
       Hashtbl.iter (fun p back -> if p <> port then back ()) out;
       if again = port then give_back ();
       only_answers w port;
       for k = 1 to 3000 do
-        if opens w w.b (List.hd protocols) (1024 + k) = port then bad "a client's UDP leaves from the port"
+        if opens w w.b udp (1024 + k) = port then bad "a client's UDP leaves from the port"
       done);
   verdict "queries for which there is no free port still get their answers"
 
