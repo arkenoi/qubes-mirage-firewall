@@ -25,9 +25,19 @@
 {% if not Release is match('^v[0-9]+([.][0-9]+){1,3}$') %}{{ raise("Release is not a version like v0.9.5: nothing installed") }}{% endif %}
 {% if not Sha256 is match('^[0-9a-f]{64}$') %}{{ raise("Sha256 is not the sha256 of the release's qubes-firewall.xen: nothing installed") }}{% endif %}
 
-# nothing to do when this release, or a newer one, is there already
+# Nothing to do when this release is there already, that is, its image: version.txt alone does not say
+# that the hash was ever compared. A newer release is left alone.
 {% set Newest = salt['cmd.shell']("{ echo '" ~ Release ~ "'; cat '" ~ MirageInstallDir ~ "/version.txt'; } 2>/dev/null | sort -V | tail -n 1") %}
-{% if Newest == Release and Release != salt['cmd.shell']("cat '" ~ MirageInstallDir ~ "/version.txt' 2>/dev/null || true") %}
+{% set Installed = salt['cmd.shell']("cat '" ~ MirageInstallDir ~ "/version.txt' 2>/dev/null || true") %}
+{% set Image = salt['cmd.shell']("cat '" ~ MirageInstallDir ~ "/vmlinuz' 2>/dev/null | sha256sum | head -c 64") %}
+{% if Newest != Release %}
+
+# (what version.txt says is not repeated here: it may have come from a qube)
+newer-release-left-alone:
+  test.show_notification:
+    - text: "{{ MirageInstallDir }}/version.txt names a release newer than {{ Release }}, or none: nothing was installed, and the image there was not checked. To install {{ Release }}, remove that file."
+
+{% elif Installed != Release or Image != Sha256 %}
 
 create-downloader-VM:
   qvm.vm:

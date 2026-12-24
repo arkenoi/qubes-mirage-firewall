@@ -115,6 +115,11 @@ ok(pinned.get("create-sys-mirage-fw", {}).get("qvm.vm", [{}])[0].get("name") == 
    "the firewall qube is made")
 ok(render(d, pin(src, b"the release"))[0] == {}, "applied again: nothing to do")
 
+d = world("unchecked", installed=b"another image", version=b"v0.9.5\n")
+failed, said = apply(d, render(d, pin(src, b"the release"))[0])
+ok(failed is None and read(d, "k/vmlinuz") == b"the release",
+   "the release by its version.txt, with an image of another hash: installed again")
+
 d = world("other", installed=b"old kernel", version=b"v0.9.4\n", image=b"not the release")
 failed, said = apply(d, render(d, src)[0])
 ok(failed == "copy-mirage-kernel-to-dom0" and "not installed" in said and read(d, "k/vmlinuz") == b"old kernel"
@@ -132,7 +137,13 @@ else:
     ok(False, "an image without an end: cut off, refused, removed (no limit on the copy)")
 
 d = world("newer", installed=b"newer kernel", version=b"v0.10.0\n")
-ok(render(d, src)[0] == {}, "a newer release is there: left alone")
+states = render(d, src)[0]
+ok(not list(commands(states)) and "qvm.vm" not in str(states), "a newer release is there: left alone")
+ok("test.show_notification" in str(states), "and the output says so")
+d = world("unknown", installed=b"some kernel", version=b"x\"\nevil:\n  cmd.run:\n    - name: true\n")
+states = render(d, src)[0]
+ok(len(states) == 1 and "test.show_notification" in str(states),
+   "a version.txt with something else in it: the same, and none of it in the states")
 
 HOSTILE = "v0.9.5;echo${IFS}x>$T/ran;#"
 d = world("hostile", version=b"v0.9.4\n")
