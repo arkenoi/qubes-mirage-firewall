@@ -433,22 +433,37 @@ let sender () =
   answer nv (List.map (fun id -> (id, okay)) (u16 p.(0) 8 :: u16 p.(1) 8 :: busy));
   (* Frames the netvm refuses, in any of their slots or all of them, are
      lost, as on a wire. *)
-  let frame = ref 0 and said = ref [] in
-  Logs.set_level (Some Logs.Warning);
-  Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> said := !frame :: !said; over (); msgf (fun ?header:_ ?tags:_ fmt ->
-      Format.ikfprintf (fun _ -> k ()) Format.str_formatter fmt)) };
-  for i = 1 to 100 do
-    frame := i;
-    ignore (gso nv.up (ip ~salt:i (4200 + 3000 * (i mod 20))));
-    let slots = take nv in
-    answer nv (answers slots ~stale:i ~status:(fun k ->
-        if i mod 3 = 0 then error else if k = Array.length slots - 1 then error else if i mod 3 = 1 then okay else 0xfffe))
-  done;
-  Logs.set_level None;
-  let said = List.rev !said in
-  check (Printf.sprintf "frontend: 100 frames refused, said of the frames %s, nothing raised"
-           (String.concat ", " (List.map string_of_int said)))
+  let hundred each =
+    let frame = ref 0 and said = ref [] in
+    Logs.set_level (Some Logs.Warning);
+    Logs.set_reporter { Logs.report = (fun _ _ ~over k msgf -> said := !frame :: !said; over (); msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.ikfprintf (fun _ -> k ()) Format.str_formatter fmt)) };
+    for i = 1 to 100 do frame := i; each i done;
+    Logs.set_level None;
+    List.rev !said in
+  let show said = String.concat ", " (List.map string_of_int said) in
+  let said = hundred (fun i ->
+      ignore (gso nv.up (ip ~salt:i (4200 + 3000 * (i mod 20))));
+      let slots = take nv in
+      answer nv (answers slots ~stale:i ~status:(fun k ->
+          if i mod 3 = 0 then error else if k = Array.length slots - 1 then error else if i mod 3 = 1 then okay else 0xfffe))) in
+  check (Printf.sprintf "frontend: 100 frames refused, said of the frames %s, nothing raised" (show said))
     (said = [ 1; 10; 100 ] && !raised = 0);
+  (* The same of ordinary ones, in one slot or two, whatever is said that is
+     not OKAY (0): ERROR, DROPPED, NULL and what xen/io/netif.h does not
+     have. Slots and pages are free again after each. *)
+  let peer = netvm (front ~dom:dom_fw ~backend:dom_nv ()) in
+  let bad = [| error; 0xfffe; null; 2; 5; 0x7fff; 0x8000 |] in
+  let taken = ref 0 in
+  let said = hundred (fun i ->
+      let sent = plain peer.up (if i mod 2 = 0 then 60 else 3000) in
+      let slots = take peer in
+      if ok sent then taken := !taken + Array.length slots;
+      answer peer (answers slots ~stale:0 ~status:(fun k -> if k = 0 || i mod 3 = 0 then bad.(i mod 7) else okay))) in
+  let after = List.init 256 (fun _ -> plain peer.up 60) in
+  check (Printf.sprintf "frontend: 100 ordinary frames refused (%d slots), said of the frames %s, %d raised, %d of 256 go out after them"
+           !taken (show said) !raised (Array.length (take peer)))
+    (!taken = 150 && said = [ 1; 10; 100 ] && !raised = 0 && List.for_all ok after);
   (* What cannot be sent so. *)
   let refuses f = match f () with exception Invalid_argument _ -> true | _ -> false in
   check "frontend: 65,536 bytes, or a segment size of 0, are a mistake"

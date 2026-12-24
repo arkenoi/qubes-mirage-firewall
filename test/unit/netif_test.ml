@@ -368,7 +368,7 @@ let () =
   List.iter (fun c -> ignore (N.write cl ~size:60 (fun b -> Cstruct.memset b (Char.code c); 60))) [ 'u'; 'v'; 'w' ];
   St.fail_gref := Int32.to_int (Cstruct.LE.get_uint32 tx (64 + 12 * ((req_prod0 + 2) land 255)));
   let c0 = calls () in
-  (* the client's frontend raises the error response from Lwt.on_failure *)
+  (* the client's frontend loses that frame, as on a wire, and raises nothing *)
   let hook = !Lwt.async_exception_hook in
   let raised = ref 0 in
   Lwt.async_exception_hook := (fun _ -> incr raised);
@@ -380,7 +380,7 @@ let () =
     (calls () - c0 = 1);
   check (Printf.sprintf "batch: the failed copy's frame alone is answered with an error (%d %d %d)"
            (tx_status 0) (tx_status 1) (tx_status 2))
-    (tx_status 0 = 0 && tx_status 1 = 0 && tx_status 2 = 0xffff && !raised = 1);
+    (tx_status 0 = 0 && tx_status 1 = 0 && tx_status 2 = 0xffff && !raised = 0);
   check (Printf.sprintf "batch: the other two are delivered (%s)" (String.concat "" (List.rev_map (fun s -> String.sub s 0 1) !rx)))
     (List.rev_map (fun s -> String.sub s 0 1) !rx = [ "u"; "v" ]);
   ignore cl;

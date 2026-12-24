@@ -526,13 +526,13 @@ let unknown w =
   "the netvm is replaced before it has said its address, with a client's frame waiting for that"
 
 (* The netvm breaks the rings' protocol, while a frame of client A's waits for
-   room in the uplink's: it has answered more than there was, or with a status
-   there is not. That closes the uplink, and what waited for it is lost, but
-   client A goes on: with client B at once, and with the next netvm. With
+   room in the uplink's: it has answered more than there was. That closes the
+   uplink, and what waited for it is lost, but client A goes on: with client B
+   at once, and with the next netvm. With
    [pages] it is an aggregated frame that waits, for the pages of those before
    it, which it gets when the uplink is closed already; the ring is full too,
    and a frame of client B's waits behind that one. *)
-let breaks ?(pages = false) how w =
+let breaks ~pages w =
   let fl = to_server w ~sport:37300 and fl_b = to_server w ~sport:37301 ~from:(fun w -> w.b) in
   let to_b = flow w.a b_ip ~sport:7000 ~dport:80 and to_a = flow w.b a_ip ~sport:7001 ~dport:80 in
   w.answering <- false;
@@ -547,9 +547,8 @@ let breaks ?(pages = false) how w =
       send w w.b [ one_slot (data fl_b 1448) ];
       130
     end in
-  (match how with
-   | `Index -> Cstruct.LE.set_uint32 w.nv.ring 8 (Int32.of_int (w.nv.answered + 1000)); Nv.event w.nv
-   | `Status -> Nv.answer w.nv [ (0, 2) ]);
+  Cstruct.LE.set_uint32 w.nv.ring 8 (Int32.of_int (w.nv.answered + 1000));
+  Nv.event w.nv;
   turn w;
   List.iter (fun (from, to_, fl) ->
       to_.p.got <- [];
@@ -560,9 +559,33 @@ let breaks ?(pages = false) how w =
   next_netvm ~closed:true w;
   goes_on w fl;
   goes_on w fl_b;
-  Printf.sprintf "the netvm %s, with the uplink's ring full (%d frames sent)%s: the clients go on"
-    (match how with `Index -> "answers more than there was" | `Status -> "answers with a status there is not") n
+  Printf.sprintf "the netvm answers more than there was, with the uplink's ring full (%d frames sent)%s: the clients go on" n
     (if pages then " and an aggregated frame waiting for pages" else "")
+
+(* The netvm refuses all it has been sent, with every status there is for that
+   (NULL only if it was offered no aggregated frames, or it says nothing of a
+   request) and with some there are not, while a frame of client A's waits for
+   room in the uplink's ring. Those frames are lost, as on a wire, and nothing
+   else is: the one that waited has room now. *)
+let refuses w =
+  let fl = to_server w ~sport:37350 and fl_b = to_server w ~sport:37351 ~from:(fun w -> w.b) in
+  let raised = ref [] in
+  let hook = !Lwt.async_exception_hook in
+  Lwt.async_exception_hook := (fun ex -> raised := Printexc.to_string ex :: !raised);
+  w.answering <- false;
+  let n = fill w fl (fun () -> one_slot (data fl 1448)) in
+  let said = [| 0xffff; 0xfffe; 2; 5; 0x7fff; if w.router.client_gso then 0x8000 else 1 |] in
+  let slots = w.unanswered in
+  w.unanswered <- [||];
+  Nv.answer w.nv (List.mapi (fun k (id, _) -> (id, said.(k mod Array.length said))) (Nv.answers slots));
+  w.answering <- true;
+  turn w;
+  Lwt.async_exception_hook := hook;
+  if !raised <> [] then bad "%d exceptions in detached threads, the last: %s" (List.length !raised) (List.hd !raised);
+  if N.test_closed (Option.get w.router.uplink).net then bad "the uplink is closed";
+  goes_on w fl;
+  goes_on w fl_b;
+  Printf.sprintf "the netvm refuses the %d frames in its ring of %d sent: those are lost, and all goes on" (Array.length slots) n
 
 (* Every grant is in use when a frame of client A's needs one more page for
    the uplink, and by the time there is one again the netvm has left: it does
@@ -668,7 +691,7 @@ let cases =
     ("room", room, both); ("fewer", fewer, both); ("broken", broken, both);
     ("answers", answers `Client, both); ("answers-netvm", answers `Netvm, both);
     ("arp", arp `Reads, both); ("arp-gone", arp `Leaves, both); ("unknown", unknown, both);
-    ("index", breaks `Index, both); ("status", breaks `Status, both); ("pages", breaks ~pages:true `Index, [ true ]);
+    ("index", breaks ~pages:false, both); ("pages", breaks ~pages:true, [ true ]); ("refuses", refuses, both);
     ("grant", grant, both);
     ("gone", gone `Netvm, both); ("gone-client", gone `Client, both); ("changes", changes, both); ("waits", waits, both) ]
 

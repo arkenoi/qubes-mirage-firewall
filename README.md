@@ -158,7 +158,7 @@ Restart the firewall; a client finds out what it may send when its network devic
 
 - In a Linux client, `ethtool -k eth0` should show `tcp-segmentation-offload: on`.
 - During an upload, the `[net]` line the firewall logs once a minute should show an average frame well over 1514 bytes for `client-rx`, and for `uplink-tx` too if the netvm takes such frames.
-- A malformed frame is dropped, and the log says so now and then (`refused ... aggregated frame(s)`, `dropped an aggregated frame from ...`). There should be none.
+- A malformed frame is dropped, and the log says so now and then (`refused ... frame(s)`, `dropped an aggregated frame from ...`). There should be none.
 
 If uploads stall with it and not without it, turn it off, and please report it with the firewall's log.
 
