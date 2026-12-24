@@ -6,6 +6,9 @@
 
 module T = Nat_table
 
+(* what Random is in a unikernel that has just started: always the same *)
+let at_boot = Random.get_state ()
+
 let failures = ref 0
 let check name ok =
   Printf.printf "%s %s\n%!" (if ok then "PASS" else "FAIL") name;
@@ -256,4 +259,16 @@ let () =
   check (Printf.sprintf "my_nat: a flow added again 500 times: ports it had %d; of 499 others still have theirs %d"
            (List.length (List.sort_uniq compare (ports.(0) :: again))) others)
     (List.for_all (( = ) ports.(0)) again && ports.(0) <> 0 && answered 0 && others = 499);
+  (* the first ports after a boot with the seed [s] *)
+  let first_ports s =
+    Random.set_state at_boot;
+    My_nat.seed s;
+    let nat = My_nat.create ~max_entries:5000 in
+    List.init 4 (fun _ -> fst (My_nat.free_udp_port nat ~src:fw ~dst:servers.(0) ~dst_port:53)) in
+  let s = String.init 40 (fun i -> Char.chr (5 * i)) in
+  (* the seed with a bit of one of its bytes for the ports turned over *)
+  let others = List.init 32 (fun k -> String.mapi (fun i c -> if i = 8 + k then Char.chr (Char.code c lxor 1) else c) s) in
+  let distinct = List.length (List.sort_uniq compare (List.map first_ports (s :: others))) in
+  check (Printf.sprintf "my_nat: the ports are other ones after each boot (%d of 33 seeds)" distinct)
+    (distinct = 33 && first_ports s = first_ports s);
   exit (if !failures = 0 then 0 else 1)

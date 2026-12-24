@@ -24,6 +24,10 @@ type t = {
   last_resort_port : int;
 }
 
+let seed s =
+  Nat_table.seed_hash (Int64.to_int (String.get_int64_le s 0));
+  Random.full_init (Array.init (String.length s - 8) (fun i -> Char.code s.[8 + i]))
+
 let pick_port () = 1024 + Random.int (0xffff - 1024)
 
 let create ~max_entries =
