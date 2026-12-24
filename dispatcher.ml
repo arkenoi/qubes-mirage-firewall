@@ -705,9 +705,8 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
   Cleanup.on_cleanup cleanup_tasks (fun () -> Lwt.cancel listener);
   (* NOTE(dinosaure): [qubes_updater] and [listener] can be forgotten, our [cleanup_task]
        will cancel them if the client is disconnected. *)
-  (* Guarded: an escape from Lwt.async kills the unikernel, not just this client,
-     and the listener re-raises anything that is not Lwt.Canceled - which a close
-     now makes routine. *)
+  (* Caught here, so that the log names the client: the listener re-raises
+     anything that is not Lwt.Canceled, and a close makes that routine. *)
   Lwt.async (fun () ->
       Lwt.catch
         (fun () -> Lwt.pick [ qubesdb_updater; listener ])
@@ -809,14 +808,11 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
       (* Re-serve on closure. make_backend then blocks in the handshake until
          the frontend re-initialises, and the IP is free the whole time.
 
-         EVERYTHING in here must be caught. This runs under Lwt.async, where an
-         escaping exception reaches Lwt's async_exception_hook and takes the
-         whole unikernel down with it - it is not confined to this client. The
-         normal case is not even exceptional: when the guest shuts down, its
-         frontend directory disappears and the next handshake raises
-         Xs_protocol.Error, so an unguarded re-serve turns every ordinary guest
-         reboot into a firewall crash. wait_clients has always caught exactly
-         this around the first attempt; the loop needs the same guard. *)
+         EVERYTHING in here must be caught. This runs under Lwt.async: an
+         exception that escapes is only logged, and nobody serves the vif
+         again. The normal case is not even exceptional: when the guest shuts
+         down, its frontend directory disappears and the next handshake raises
+         Xs_protocol.Error. *)
       (* Retry anything that is not "the vif is gone": a guest resetting mid-handshake
          leaves a revoked grant, a stale event-channel port or half-torn-down ring
          keys, none of which are Xs_protocol.Error, and wait_clients only re-adds a
@@ -914,8 +910,8 @@ let wait_clients get_ts dns_client dns_servers qubesDB router =
                           Dao.ClientVif.pp key);
                     Lwt.return_unit
                 | e ->
-                    (* Never Lwt.fail inside Lwt.async: it would take down the
-                       firewall over one client. *)
+                    (* Not passed on: under Lwt.async nobody is there to
+                       catch it, and the log would not name the client. *)
                     Log.warn (fun f ->
                         f "Client %a failed: %s" Dao.ClientVif.pp key
                           (Printexc.to_string e));

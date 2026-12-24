@@ -95,7 +95,30 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -1785,11 +1802,22 @@
+@@ -1343,8 +1360,8 @@
+      on_closed, so that whoever made the device can serve the vif again or
+      forget it. Merely closing the device left the rings mapped and the
+      caller unaware until the frontend closed. The fibre that found the
+-     breakage does not wait for it (it goes through xenstore); guarded,
+-     since an escape from Lwt.async ends the unikernel. *)
++     breakage does not wait for it (it goes through xenstore), and nobody
++     else does: what goes wrong is logged here, with the vif's name. *)
+   let tear_down_when_broken transport switch =
+     transport.on_broken <- (fun () ->
+       broke_its_ring (transport.peer_domid, transport.vif_id);
+@@ -1405,9 +1422,8 @@
+     (* Cancelled however the connection ends, or the watch stays with a frontend that
+        does not close, one more each time the vif is served again. *)
+     Cleanup.push cleanup (fun () -> Lwt.cancel closing; Lwt.return_unit);
+-    (* Guarded: an escape here reaches async_exception_hook and exits the unikernel.
+-       Turn the switch off anyway, or the rings stay mapped and on_closed never
+-       fires. *)
++    (* Guarded: whatever ends the watch, the switch is turned off, or the rings
++       stay mapped and on_closed never fires. *)
+     Lwt.async (fun () ->
+       Lwt.catch
+         (fun () ->
+@@ -1785,11 +1801,22 @@
          else bad := true;
          next := !next + frag.size)
      ) >>= fun () ->
@@ -119,7 +142,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    (* PATCH (qubes-mirage-firewall): a backend's packets, their fragments
       copied out of the peer's pages in batches (see Copies), a chunk of at
       most Copies.capacity fragments at a time: each fragment answered with
-@@ -1898,10 +1926,7 @@
+@@ -1898,10 +1925,7 @@
                  (fun () -> Copies.around (callback data ~csum ~gso_size))
                  (function
                    | Netback_shutdown as e -> Lwt.fail e
@@ -131,7 +154,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          in
          (* The answers go out at the end of the drain, but before a wait,
             which may be long: until the frontend has them, it can send no
-@@ -1924,7 +1949,7 @@
+@@ -1924,7 +1948,7 @@
        let id = frag.Assemble.id in
        match Hashtbl.find_opt rx_map id with
        | None ->
@@ -140,7 +163,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          Lwt.return_unit
        | Some (gref, page) ->
          Hashtbl.remove rx_map id;
-@@ -1934,7 +1959,7 @@
+@@ -1934,7 +1958,7 @@
          Xen_os.Xen.Export.end_access ~release_ref:true gref >>= fun () ->
          if frag.Assemble.offset + frag.Assemble.size > Io_page.page_size then begin
            Unified_RX_Ops.return_page nf page;
@@ -149,7 +172,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Lwt.return_unit
          end else begin
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
-@@ -1946,9 +1971,7 @@
+@@ -1946,9 +1970,7 @@
                    ~csum:(Csum.of_flags ~back:false packet.Assemble.flags) ~gso_size:packet.Assemble.gso_size)
                (function
                  | Netback_shutdown as e -> Lwt.fail e
@@ -160,7 +183,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            in
            if Lwt.is_sleeping p then
              Lwt.finalize (fun () -> p) (fun () ->
-@@ -2002,14 +2025,13 @@
+@@ -2002,14 +2024,13 @@
          check_open nf.t;
          in_place nf packet frag callback
        | Error { Assemble.dropped_fragments = frags; dropped_extra_ids; why } ->
@@ -177,7 +200,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          discard nf packet.Assemble.fragments packet.Assemble.extra_ids
        | Ok packet ->
          Copies.around @@ Lwt.catch (fun () ->
-@@ -2026,10 +2048,8 @@
+@@ -2026,10 +2047,8 @@
          ) (function
            (* Teardown raced this frame; listen's outer catch makes it a clean stop. *)
            | Netback_shutdown as e -> Lwt.fail e
@@ -190,3 +213,16 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    (* PATCH (qubes-mirage-firewall): see netif.mli. *)
    let listen_csum ?(in_place = false) nf callback =
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -458,7 +458,8 @@
+     Lwt.catch
+       (fun () ->
+     (* Inside the guard: this read is Enoent exactly when the toolstack has
+-       removed the directory, and an escape here kills the unikernel. *)
++       removed the directory, and what the caller does after this (it tells
++       that the connection is over, see create_backend_device) must be done. *)
+     frontend id
+     >>= fun front ->
+     let write_state s =
