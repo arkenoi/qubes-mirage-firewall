@@ -305,7 +305,12 @@ module Xs = struct
   let make () = Lwt.return_unit
   let immediate () f = f ()
   let transaction = immediate
+  (* a test can have something happen just before a node is read, or the names
+     under one are *)
+  let on_read = ref (fun (_ : string) -> ())
+  let on_directory = ref (fun (_ : string) -> ())
   let read () path =
+    !on_read path;
     match Hashtbl.find_opt store path with
     | Some v -> Lwt.return v
     | None -> Lwt.fail (Xs_protocol.Enoent path)
@@ -323,9 +328,7 @@ module Xs = struct
       (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
     | Some x -> Lwt.return x
     | None -> Lwt_condition.wait !changed >>= fun () -> wait () f
-  (* the names of the nodes under [path]; a test can have something happen
-     just before one is looked at *)
-  let on_directory = ref (fun (_ : string) -> ())
+  (* the names of the nodes under [path] *)
   let directory () path =
     !on_directory path;
     let under = path ^ "/" in
