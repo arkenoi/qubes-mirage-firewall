@@ -322,6 +322,9 @@
   with a hex dump of it, which took as long as forwarding 30 packets. There is one line a minute
   now for each kind and client, without the dump: who sent it, to whom, what and why, and how
   many more there were since the last line. The same for ARP at the level info.
+* Rules: `specialtarget=dns` together with `proto=` matched every destination of that protocol.
+  It matches the DNS servers at port 53 now, UDP and TCP or the one `proto=` names, as in
+  Qubes' own firewall.
 
 ### 0.9.5 (2025-10-29)
 
