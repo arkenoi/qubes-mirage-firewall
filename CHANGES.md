@@ -244,6 +244,10 @@
   than Connected, or the device gone); then the uplink is taken down, and rebuilt on the next
   device whose backend is still in its handshake. Changes noticed through QubesDB (another IP)
   and through xenstore go through one replacement, one at a time, at most one per 10 s.
+* Clients: a qube that is destroyed while the firewall reads which clients there are ended the
+  firewall (its directory in xenstore was listed and then not there any more). It is gone now,
+  and the others stay. Any other error of xenstore there is logged, and the firewall looks
+  again at the next change instead of ending.
 
 ### 0.9.5 (2025-10-29)
 

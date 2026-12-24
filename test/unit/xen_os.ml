@@ -323,8 +323,11 @@ module Xs = struct
       (function Xs_protocol.Eagain -> Lwt.return_none | ex -> Lwt.fail ex) >>= function
     | Some x -> Lwt.return x
     | None -> Lwt_condition.wait !changed >>= fun () -> wait () f
-  (* the names of the nodes under [path] *)
+  (* the names of the nodes under [path]; a test can have something happen
+     just before one is looked at *)
+  let on_directory = ref (fun (_ : string) -> ())
   let directory () path =
+    !on_directory path;
     let under = path ^ "/" in
     let name key _ l =
       if String.starts_with ~prefix:under key then

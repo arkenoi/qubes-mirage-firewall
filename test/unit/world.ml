@@ -120,7 +120,7 @@ let netvm_arrives ~gso ~blank ~dom config (router : Dispatcher.t) =
 let client_arrives router ~dom ~ip ~mac ~gso ?(blank = false) rules =
   let p = Linux_netfront.create ~dom ~level:256 in
   let own = Printf.sprintf "/local/domain/%d/device/vif/0" dom and back = client_back dom in
-  xs_write back [ ("frontend", own); ("frontend-id", string_of_int dom) ];
+  xs_write back [ ("frontend", own); ("frontend-id", string_of_int dom); ("online", "1") ];
   xs_write own
     ((if blank then [ ("feature-no-csum-offload", "0"); ("feature-ipv6-csum-offload", "1") ] else [])
      @ [ ("backend", back); ("backend-id", string_of_int dom_fw); ("mac", Macaddr.to_string mac); ("request-rx-copy", "1");

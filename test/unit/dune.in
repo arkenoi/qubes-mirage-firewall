@@ -46,18 +46,9 @@
 (copy_files stubs/malloc_live.c)
 
 ; the firewall's own modules
-(copy_files# ../{cleanup,client_eth,dispatcher,fast_path,fragment_cache,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
-(copy_files# ../{cleanup,client_eth,fragment_cache,memory_pressure,my_nat,nat_table,netstat,packet}.mli)
+(copy_files# ../{cleanup,client_eth,dao,dispatcher,fast_path,fragment_cache,fw_utils,memory_pressure,my_nat,nat_table,netstat,packet,rules,segment}.ml)
+(copy_files# ../{cleanup,client_eth,dao,fragment_cache,memory_pressure,my_nat,nat_table,netstat,packet}.mli)
 (copy_files# stubs/qubes.ml)
-
-(rule
- (target dao.ml)
- (deps stubs/dao_head.ml ../dao.ml)
- (action
-  (with-stdout-to %{target}
-   (progn
-    (cat stubs/dao_head.ml)
-    (run sed -n "/^let db_root/p;/^let read_rules/,/^let vifs/{/^let vifs/!p}" ../dao.ml)))))
 
 (library
  (name firewall_sim)
@@ -71,10 +62,10 @@
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test fragments_test)
+   upload_replay neighbours_test windows_test waiting_test fragments_test clients_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test fragments_test world wire linux_netfront linux_netback windows_rx domains)
+   upload_replay neighbours_test windows_test waiting_test fragments_test clients_test world wire linux_netfront linux_netback windows_rx domains)
  (ocamlopt_flags (:standard -O3))
  (foreign_stubs
   (language c)
@@ -112,6 +103,7 @@
    (run ./rules_test.exe)
    (run ./memory_test.exe)
    (run ./fragments_test.exe)
+   (run ./clients_test.exe)
    (run ./pipeline.exe -test)
    (run ./pipeline.exe -test -gso)
    (run ./pipeline.exe -test -gso -clnogso)
