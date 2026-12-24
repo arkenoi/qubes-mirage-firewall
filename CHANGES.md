@@ -143,6 +143,12 @@
   was short of memory or wrote a status there is not. An exception that nobody was there to
   catch ended the firewall too: it is logged now, at most one a minute, and only what met it
   ends. Without QubesDB, or without memory, the firewall still ends.
+* A netvm that goes away while the firewall connects to it for the first time is waited for, as
+  one that goes away later is, however long it takes, and the next one's device may have another
+  id. The firewall ended when the netvm's domain died in those moments and had to be started by
+  hand, and when only the device was taken away it waited for ever for one that was gone (patch
+  33). It says "still no uplink" after 10 s and then once an hour. A try that fails gives back
+  its rings and its event channel.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

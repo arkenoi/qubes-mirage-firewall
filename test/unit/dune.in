@@ -101,10 +101,10 @@
  (modules mirage_sleep)
  (libraries lwt sim_time))
 
-(executable
- (name vif_test)
+(executables
+ (names vif_test uplink_test)
  (enabled_if (= %{context_name} "default"))
- (modules vif_test)
+ (modules vif_test uplink_test)
  (libraries firewall_sim netif_sim test_peers sim_time sim_sleep mirage-mtime.mock pf-qubes))
 
 ; the xenstore client, as patched in duniverse/
@@ -157,6 +157,7 @@
    (run ./xs_test.exe)
    (run ./agents_test.exe)
    (run ./vif_test.exe)
+   (run ./uplink_test.exe)
    (run ./netif_test.exe)
    (run ./netif_gso_test.exe)
    (run ./waiting_test.exe)

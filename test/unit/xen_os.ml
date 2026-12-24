@@ -38,6 +38,8 @@ module Stats = struct
      event channels bound to another domain's *)
   let mapped = ref 0
   let bound = ref 0
+  (* and event channels offered to another domain *)
+  let offered = ref 0
 end
 
 module Device_state = struct
@@ -66,13 +68,15 @@ module Eventchn = struct
   let owner : (int, int) Hashtbl.t = Hashtbl.create 16
   let next = ref 1
   let fresh () = let p = !next in incr next; Hashtbl.replace owner p !Stats.current; p
-  let bind_unbound_port () _remote = fresh ()
+  let unbound : (int, unit) Hashtbl.t = Hashtbl.create 16
+  let bind_unbound_port () _remote = let p = fresh () in incr Stats.offered; Hashtbl.replace unbound p (); p
   let bind_interdomain () _domid remote =
     let p = fresh () in
     incr Stats.bound;
     Hashtbl.replace peer p remote; Hashtbl.replace peer remote p; p
   let bind_dom_exc_virq () = fresh ()
-  let unbind () _ = decr Stats.bound
+  let unbind () p =
+    if Hashtbl.mem unbound p then (Hashtbl.remove unbound p; decr Stats.offered) else decr Stats.bound
   let unmask () _ = ()
   let is_valid _ = true
   (* set by Activations *)
@@ -307,6 +311,8 @@ module Xs = struct
   let waits = ref 0
   (* what an answer from xenstored waits for *)
   let answer = ref (fun () -> Lwt.return_unit)
+  (* the paths we may not read: a dead domain's, on Xen *)
+  let denied = ref (fun (_ : string) -> false)
   (* told of each write *)
   let on_write = ref (fun (_ : string) (_ : string) -> ())
   (* empty again, and nobody waits for a change of the one there was *)
@@ -321,6 +327,7 @@ module Xs = struct
     | p -> Lwt.bind (Lwt.no_cancel p) f
   let read () path =
     answered @@ fun () ->
+    if !denied path then Lwt.fail (Xs_protocol.Error "EACCES") else
     match Hashtbl.find_opt store path with
     | Some v -> Lwt.return v
     | None -> Lwt.fail (Xs_protocol.Enoent path)

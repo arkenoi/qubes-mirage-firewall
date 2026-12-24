@@ -27,7 +27,9 @@ let vif_type _ = Lwt.return "vif"
 let vif_detaching _ = Lwt.return false
 let finish_vif_removal _ = Lwt.return_unit
 let watch_clients _ = never ()
-let read_network_config _ = never ()
+(* what a test says QubesDB has about our netvm *)
+let network_config : network_config option ref = ref None
+let read_network_config _ = match !network_config with Some c -> Lwt.return c | None -> never ()
 let print_network_config _ = ()
 let set_iptables_error _ _ = Lwt.return_unit
 
