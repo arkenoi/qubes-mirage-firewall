@@ -10,6 +10,11 @@ type side = Nat_table.side = Client | Uplink
 
 type action = [ `NAT | `Redirect of Mirage_nat.endpoint ]
 
+val seed : string -> unit
+(** [seed s], once at boot and before [create], with 40 random bytes that
+    nobody else knows: 8 for the table's hash and the rest for the ports, which
+    were the same ones in the same order after every boot otherwise. *)
+
 val free_udp_port :
   t ->
   src:Ipaddr.V4.t ->
