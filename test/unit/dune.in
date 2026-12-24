@@ -55,7 +55,7 @@
   (with-stdout-to %{target}
    (progn
     (cat stubs/dao_head.ml)
-    (run sed -n "/^let db_root/p;/^let read_rules/,/^let vifs/{/^let vifs/!p}" ../dao.ml)))))
+    (run sed -n "/^let db_root/p;/^let read_rules/,/^let vifs/{/^let vifs/!p};/^let vif_detaching/,/^let watch_clients/{/^let watch_clients/!p}" ../dao.ml)))))
 
 (library
  (name firewall_sim)

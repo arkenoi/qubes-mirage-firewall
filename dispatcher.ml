@@ -735,6 +735,26 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
   Cleanup.on_cleanup cleanup_tasks (fun () ->
       stop := true;
       Cleanup.cleanup !current);
+  (* Once the vif has no connection: finishes the toolstack's removal of it, if
+     that is under way, and says so. Only the toolstack writes the backend's
+     online key, and it sets it to 0 before it asks the frontend to close, so a
+     guest's own cycles are still served again. libxl waits for the driver
+     domain to remove the backend directory, as xl devd does for a Linux
+     backend, and fails the removal after 10 s otherwise. Served again, the vif
+     kept its directory and the guest was left without network. *)
+  let finish_removal () =
+    let* detaching = Dao.vif_detaching vif in
+    if not detaching then Lwt.return_false
+    else begin
+      Log.info (fun f ->
+          f "client %a: the toolstack is removing its vif; not serving it again"
+            Dao.ClientVif.pp vif);
+      stop := true;
+      Cleanup.cleanup !current;
+      let* () = Dao.finish_vif_removal vif in
+      Lwt.return_true
+    end
+  in
   let rec serve () =
     if !stop then Lwt.return_unit
     else begin
@@ -746,11 +766,18 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
       current := conn_tasks;
       let closed, notify = Lwt.wait () in
       let* backend =
-        Netif.make_backend ~accept_gso:router.client_gso
-          ~on_closed:(fun () ->
-              if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
-              Lwt.return_unit)
-          ~domid ~device_id ()
+        Lwt.catch
+          (Netif.make_backend ~accept_gso:router.client_gso
+             ~on_closed:(fun () ->
+                 if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
+                 Lwt.return_unit)
+             ~domid ~device_id)
+          (fun ex ->
+            (* It waits for the client here, a minute if that broke its ring and
+               for ever if its device stays closed, and fails when the vif is
+               taken away meanwhile. *)
+            let* _ = finish_removal () in
+            Lwt.fail ex)
       in
       let* eth = Eth.connect backend in
       let client_mac = Netif.frontend_mac backend in
@@ -823,26 +850,13 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
       in
       (* A close is either the guest cycling its device (a Windows driver
          restart, PnP start) or the toolstack removing it (a netvm change, a
-         detach, a shutdown). Only the toolstack writes the backend's online
-         key, and it sets it to 0 before it asks the frontend to close, so a
-         guest's own cycles are still served again. A removal is finished here
-         instead: libxl waits for the driver domain to remove the backend
-         directory, as xl devd does for a Linux backend, and fails the removal
-         after 10 s otherwise. Served again, the vif kept its directory and the
-         guest was left without network. *)
+         detach, a shutdown). *)
       Lwt.async (fun () ->
           let* () = closed in
           Lwt.catch
             (fun () ->
-              let* detaching = Dao.vif_detaching vif in
-              if detaching then (
-                Log.info (fun f ->
-                    f "client %a type=%s: the toolstack is removing its vif; \
-                       not serving it again"
-                      Dao.ClientVif.pp vif vtype);
-                stop := true;
-                Cleanup.cleanup conn_tasks;
-                Dao.finish_vif_removal vif)
+              let* removed = finish_removal () in
+              if removed then Lwt.return_unit
               else (
                 Log.info (fun f ->
                     f "client %a type=%s closed its connection; serving the \

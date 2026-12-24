@@ -1,0 +1,186 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1332,7 +1332,7 @@
+       let left = Int64.sub b.until (Mirage_mtime.elapsed_ns ()) in
+       Lwt.catch
+         (fun () ->
+-          (if left > 0L then Lwt.pick [ Mirage_sleep.ns left; C.wait_frontend_vanished id ]
++          (if left > 0L then Lwt.pick [ Mirage_sleep.ns left; C.wait_vif_gone id ]
+            else Lwt.return_unit) >>= fun () ->
+           C.wait_frontend_not_connected id)
+         (fun ex -> Hashtbl.remove broken_vifs vif; Lwt.fail ex) >|= fun () ->
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -66,19 +66,21 @@
+   val read_backend: id -> backend_configuration Lwt.t
+ 
+   (* Blocks until the frontend is ready, so a reconnect does not announce InitWait
+-     into a frontend that is still closing. *)
++     into a frontend that is still closing.
++     PATCH (qubes-mirage-firewall): this, the two after it and
++     read_frontend_configuration fail with Xs_protocol.Error when the
++     frontend's directory is gone, and when the toolstack takes the vif away
++     (the backend's online key is 0) and waits for the backend to let go. *)
+   val wait_frontend_ready: id -> unit Lwt.t
+ 
+   (* PATCH (qubes-mirage-firewall): blocks until the frontend is in any
+-     state but Connected; fails with Xs_protocol.Error if its directory is
+-     gone. Before serving again a vif whose frontend broke the ring
+-     protocol, which a frontend still Connected has not yet reset. *)
++     state but Connected. Before serving again a vif whose frontend broke the
++     ring protocol, which a frontend still Connected has not yet reset. *)
+   val wait_frontend_not_connected: id -> unit Lwt.t
+ 
+-  (* PATCH (qubes-mirage-firewall): only ever fails, with Xs_protocol.Error
+-     when the frontend's directory is gone; for a wait that ends then. Can be
+-     cancelled, as wait_for_frontend_closing. *)
+-  val wait_frontend_vanished: id -> unit Lwt.t
++  (* PATCH (qubes-mirage-firewall): only ever fails; for a wait that ends when
++     the vif goes. Can be cancelled, as wait_for_frontend_closing. *)
++  val wait_vif_gone: id -> unit Lwt.t
+ 
+   val init_backend: id -> Features.t -> backend_configuration Lwt.t
+   (** Initialise the configuration for a new backend. *)
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -189,6 +189,37 @@
+       write_features h frontend `Client f.feature_requests
+     ))
+ 
++  (* What is waited for under [path] can be cancelled, and nothing is left of
++     it then. A cancel does not stop a request that is on its way; without
++     [protected] it would be lost there, and the wait would follow. *)
++  let wait_under path f =
++    Lwt.protected (path >>= fun path -> Xs.make () >|= fun xsc -> (path, xsc))
++    >>= fun (path, xsc) ->
++    Xs.wait xsc (fun h -> f h path)
++
++  (* PATCH (qubes-mirage-firewall): waits until [reached] is true of the state
++     of a vif's frontend, and gives that state. It fails with Xs_protocol.Error
++     when the frontend's directory is gone (the domain died), and when the
++     toolstack takes the vif away: that sets the backend's online key to 0, and
++     then waits for the backend, whatever the frontend does. Looked at first, so
++     that a vif on its way out is not served once more. *)
++  let wait_frontend_state id reached =
++    wait_under (frontend id >>= fun frontend -> backend id >|= fun backend -> (frontend, backend))
++      (fun h (frontend, backend) ->
++        Lwt.catch
++          (fun () ->
++             Xs.read h (backend / "online") >>= fun online ->
++             if String.trim online = "0" then
++               fail (Xs_protocol.Error (Printf.sprintf "%s is being taken away" (id_to_string id)))
++             else
++             Xs.read h (frontend / "state") >>= fun state ->
++             let state = Xen_os.Device_state.of_string state in
++             if reached state then return state else fail Xs_protocol.Eagain)
++          (function
++            | Xs_protocol.Enoent path ->
++              fail (Xs_protocol.Error (Printf.sprintf "%s is gone: no %s" (id_to_string id) path))
++            | e -> fail e))
++
+   let read_frontend_configuration id =
+     frontend id
+     >>= fun frontend ->
+@@ -199,21 +230,7 @@
+     let write_backend_state s =
+       Xs.(immediate xsc (fun h ->
+         write h (backend / "state") (Xen_os.Device_state.to_string s))) in
+-    (* Wait for the frontend to reach one of [wanted]; a vanished directory means
+-       the device is gone for good, so fail rather than wait for ever. *)
+-    let wait_frontend wanted =
+-      Xs.wait xsc (fun h ->
+-        Lwt.catch
+-          (fun () ->
+-            Xs.read h (frontend / "state")
+-            >>= fun state ->
+-            let s = Xen_os.Device_state.of_string state in
+-            if List.mem s wanted then return s else fail Xs_protocol.Eagain)
+-          (function
+-            | Xs_protocol.Enoent _ ->
+-              fail (Xs_protocol.Error
+-                      (Printf.sprintf "frontend %s has vanished" frontend))
+-            | e -> fail e)) in
++    let wait_frontend wanted = wait_frontend_state id (fun s -> List.mem s wanted) in
+     (* Backend half of the vif state machine, mirroring xen-netback's
+        frontend_changed(). Waiting only for Initialised|Connected cannot bring up
+        a Windows frontend: xenvif normalises through a CLOSE CYCLE first and spins
+@@ -385,14 +402,6 @@
+ 
+   let description = "Configuration information will be shared via Xenstore keys"
+ 
+-  (* What is waited for under [path] can be cancelled, and nothing is left of
+-     it then. A cancel does not stop a request that is on its way; without
+-     [protected] it would be lost there, and the wait would follow. *)
+-  let wait_under path f =
+-    Lwt.protected (path >>= fun path -> Xs.make () >|= fun xsc -> (path, xsc))
+-    >>= fun (path, xsc) ->
+-    Xs.wait xsc (fun h -> f h path)
+-
+   let closing path =
+     wait_under path (fun h path ->
+         Lwt.try_bind
+@@ -414,55 +423,16 @@
+      a frontend still closing answers InitWait by writing Closing again. Wait for
+      it to be ready, as xen-netback does. *)
+   let wait_frontend_ready id =
+-    frontend id
+-    >>= fun frontend ->
+-    Xs.make ()
+-    >>= fun xsc ->
+-    Xs.wait xsc (fun h ->
+-        Lwt.catch
+-          (fun () ->
+-             Xs.read h (frontend / "state")
+-             >>= fun state ->
+-             let open Xen_os.Device_state in
+-             match of_string state with
+-             | Initialising | Initialised | Connected -> return ()
+-             | Unknown | InitWait | Closing | Closed
+-             | Reconfigured | Reconfiguring -> fail Xs_protocol.Eagain)
+-          (function
+-            | Xs_protocol.Enoent _ ->
+-              fail (Xs_protocol.Error
+-                      (Printf.sprintf "frontend %s has vanished" frontend))
+-            | e -> fail e))
++    wait_frontend_state id (function
++        | Xen_os.Device_state.Initialising | Initialised | Connected -> true
++        | Unknown | InitWait | Closing | Closed | Reconfigured | Reconfiguring -> false)
++    >|= ignore
+ 
+   (* PATCH (qubes-mirage-firewall): see s.ml, this and the next. *)
+-  let wait_frontend_vanished id =
+-    wait_under (frontend id) (fun h path ->
+-        Lwt.catch
+-          (fun () -> Xs.read h (path / "state") >>= fun _ -> fail Xs_protocol.Eagain)
+-          (function
+-            | Xs_protocol.Enoent _ ->
+-              fail (Xs_protocol.Error
+-                      (Printf.sprintf "frontend %s has vanished" path))
+-            | e -> fail e))
++  let wait_vif_gone id = wait_frontend_state id (fun _ -> false) >|= ignore
+ 
+   let wait_frontend_not_connected id =
+-    frontend id
+-    >>= fun frontend ->
+-    Xs.make ()
+-    >>= fun xsc ->
+-    Xs.wait xsc (fun h ->
+-        Lwt.catch
+-          (fun () ->
+-             Xs.read h (frontend / "state")
+-             >>= fun state ->
+-             match Xen_os.Device_state.of_string state with
+-             | Xen_os.Device_state.Connected -> fail Xs_protocol.Eagain
+-             | _ -> return ())
+-          (function
+-            | Xs_protocol.Enoent _ ->
+-              fail (Xs_protocol.Error
+-                      (Printf.sprintf "frontend %s has vanished" frontend))
+-            | e -> fail e))
++    wait_frontend_state id (fun s -> s <> Xen_os.Device_state.Connected) >|= ignore
+ 
+   let wait_for_frontend_closing id = closing (frontend id)
+   let wait_for_backend_closing id = closing (backend id)

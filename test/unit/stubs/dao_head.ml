@@ -1,5 +1,8 @@
-(* The firewall's Dao, without xenstore and QubesDB: db_root and read_rules
-   are appended from ../dao.ml by the dune rule. *)
+(* The firewall's Dao, without QubesDB and the watch for clients: db_root,
+   read_rules, vif_detaching and finish_vif_removal are appended from ../dao.ml
+   by the dune rule. *)
+open Lwt.Infix
+
 let src = Logs.Src.create "dao" ~doc:"QubesDB data access"
 module Log = (val Logs.src_log src : Logs.LOG)
 
@@ -24,8 +27,6 @@ type network_config = {
 
 let never () = fst (Lwt.wait ())
 let vif_type _ = Lwt.return "vif"
-let vif_detaching _ = Lwt.return false
-let finish_vif_removal _ = Lwt.return_unit
 let watch_clients _ = never ()
 (* what a test says QubesDB has about our netvm *)
 let network_config : network_config option ref = ref None
