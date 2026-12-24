@@ -17,6 +17,15 @@ let send_failed failures pp =
           f "%t (%d more failed sends on this link since the last message)" pp
             suppressed))
 
+(* The same for a packet that is dropped, or an address that is wrong: whoever
+   sends it, a client, the LAN or the Internet, can do so all the time. [drops]
+   is that of the client it came from, or [outside_drops]. *)
+let dropped ?(level = Logs.Warning) drops kind pp =
+  limited_log (of_kind drops kind) ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+      Log.msg level (fun f -> f "%t (%d more since the last such message)" pp suppressed))
+
+let outside_drops = drops ()
+
 (* Ethernet.write refuses any size above the MTU, and an aggregated frame is
    larger than its link on purpose. For those, put the fourteen header bytes in
    ourselves and hand the frame to the device. *)
@@ -35,7 +44,8 @@ let write_frame eth netif ~failures ~where ~dst ~proto ?size ?(gso_size = 0) fil
         (fun frame ->
           match Ethernet.Packet.into_cstruct hdr frame with
           | Error msg ->
-              Log.err (fun f -> f "%s: bad ethernet header: %s" where msg);
+              send_failed failures (fun f ->
+                  Fmt.pf f "%s: bad ethernet header: %s" where msg);
               0
           | Ok () -> header_size + fillfn (Cstruct.shift frame header_size))
       >|= function
@@ -86,7 +96,7 @@ module U = Udp.Make (I)
 class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
   client_link =
   let log_header = Fmt.str "dom%d:%a" domid Ipaddr.V4.pp client_ip in
-  let failures = limited () in
+  let failures = limited () and drops = drops () in
   let my_mac = Macaddr.to_octets (Eth.mac eth) in
   let client_mac_octets = Macaddr.to_octets client_mac in
   (* made once: a handler that refers to [failures] would otherwise be a
@@ -118,6 +128,7 @@ class client_iface eth netif ~domid ~gateway_ip ~client_ip client_mac :
         uncaught
 
     method log_header = log_header
+    method drops = drops
 
     method takes_csum_blank = Netif.peer_takes_csum_blank netif
     method takes_gso_blank = Netif.peer_takes_csum_blank netif
@@ -244,14 +255,20 @@ let target_ip t dst_ip =
           match Client_eth.lookup t.clients t.config.netvm_ip with
           | Some uplink -> Some (uplink :> interface)
           | None ->
-              Log.err (fun f ->
-                  f
+              dropped ~level:Logs.Error outside_drops "no netvm" (fun f ->
+                  Fmt.pf f
                     "We have a command line configuration %a but it's \
                      currently not connected to us (please check its netvm \
-                     property)...%!"
+                     property)..."
                     Ipaddr.V4.pp t.config.netvm_ip);
               None)
       | Some uplink -> Some uplink.interface)
+
+(* The log lines about a packet, by the address it says it is from *)
+let drops_of t (`IPv4 (ip, _) : Nat_packet.t) =
+  match Client_eth.lookup t.clients ip.Ipv4_packet.src with
+  | Some client -> client#drops
+  | None -> outside_drops
 
 (* Once a client has the address, packets for it are not translated any more.
    A connection made before that, when the address was still taken for one
@@ -373,9 +390,9 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
       let fill b =
         match Nat_packet.into_cstruct packet b with
         | Error e ->
-            Log.warn (fun f ->
-                f "Failed to write packet to %a: %a" Ipaddr.V4.pp
-                  iface#other_ip Nat_packet.pp_error e);
+            dropped outside_drops "write" (fun f ->
+                Fmt.pf f "Failed to write packet to %a: %a (%a)" Ipaddr.V4.pp
+                  iface#other_ip Nat_packet.pp_error e pp_packet packet);
             0
         | Ok (n, frags) ->
             fragments := frags;
@@ -392,8 +409,8 @@ let rec transmit_ipv4 ~gso_size packet (iface : #interface) =
               size))
         !fragments)
     (fun ex ->
-      Log.warn (fun f ->
-          f "Failed to write packet to %a: %s" Ipaddr.V4.pp iface#other_ip
+      dropped outside_drops "write failed" (fun f ->
+          Fmt.pf f "Failed to write packet to %a: %s" Ipaddr.V4.pp iface#other_ip
             (Printexc.to_string ex));
       Lwt.return_unit)
 
@@ -406,8 +423,8 @@ let forward_ipv4 ?(target = target_ip) ~gso_size t packet =
       | None -> Lwt.return_unit)
     (fun ex ->
       let dst_ip = ip.Ipv4_packet.dst in
-      Log.warn (fun f ->
-          f "Failed to lookup for target %a: %s" Ipaddr.V4.pp dst_ip
+      dropped outside_drops "target" (fun f ->
+          Fmt.pf f "Failed to lookup for target %a: %s" Ipaddr.V4.pp dst_ip
             (Printexc.to_string ex));
       Lwt.return_unit)
 
@@ -421,15 +438,15 @@ let add_nat_and_forward_ipv4 ~gso_size t packet =
   match My_nat.add_nat_rule_and_translate t.nat ~xl_host `NAT packet with
   | Ok packet -> forward_ipv4 ~gso_size t packet
   | Error e ->
-      Log.warn (fun f ->
-          f "Failed to add NAT rewrite rule: %s (%a)" e Nat_packet.pp packet);
+      dropped (drops_of t packet) e (fun f ->
+          Fmt.pf f "Failed to add NAT rewrite rule: %s (%a)" e pp_packet packet);
       Lwt.return_unit
 
 (* Add a NAT rule to redirect this conversation to [host:port] instead of us. *)
 let nat_to ~gso_size t ~host ~port packet =
   match resolve t host with
   | Ipaddr.V6 _ ->
-      Log.warn (fun f -> f "Cannot NAT with IPv6");
+      dropped (drops_of t packet) "IPv6" (fun f -> Fmt.string f "Cannot NAT with IPv6");
       Lwt.return_unit
   | Ipaddr.V4 target -> (
       let xl_host = t.config.our_ip in
@@ -440,8 +457,8 @@ let nat_to ~gso_size t ~host ~port packet =
       with
       | Ok packet -> forward_ipv4 ~gso_size t packet
       | Error e ->
-          Log.warn (fun f ->
-              f "Failed to add NAT redirect rule: %s (%a)" e Nat_packet.pp
+          dropped (drops_of t packet) e (fun f ->
+              Fmt.pf f "Failed to add NAT redirect rule: %s (%a)" e pp_packet
                 packet);
           Lwt.return_unit)
 
@@ -458,12 +475,12 @@ let apply_rules ~gso_size t (rules : ('a, 'b) Packet.t -> Packet.action Lwt.t) ~
           match Client_eth.lookup t.clients t.config.netvm_ip with
           | Some iface -> transmit_ipv4 ~gso_size packet iface
           | None ->
-              Log.warn (fun f ->
-                  f "No output interface for %a : drop" Nat_packet.pp packet);
+              dropped (drops_of t packet) "no output" (fun f ->
+                  Fmt.pf f "No output interface for %a : drop" pp_packet packet);
               Lwt.return_unit))
   | `Accept, `Firewall ->
-      Log.warn (fun f ->
-          f "Bad rule: firewall can't accept packets %a" Nat_packet.pp packet);
+      dropped (drops_of t packet) "bad rule" (fun f ->
+          Fmt.pf f "Bad rule: firewall can't accept packets %a" pp_packet packet);
       Lwt.return_unit
   | `NAT, _ ->
       Log.debug (fun f -> f "adding NAT rule for %a" Nat_packet.pp packet);
@@ -553,9 +570,9 @@ let ipv4_from_netvm ~gso_size t packet =
       | Some _ -> (
           match src with
           | `Client _ | `Firewall ->
-              Log.warn (fun f ->
-                  f "Frame from NetVM has internal source IP address! %a"
-                    Nat_packet.pp packet);
+              dropped outside_drops "internal source" (fun f ->
+                  Fmt.pf f "Frame from NetVM has internal source IP address! %a"
+                    pp_packet packet);
               Lwt.return_unit
           | (`External _ | `NetVM) as src -> (
               match translate t ~from:Uplink packet with
@@ -649,17 +666,18 @@ let ipv4_from_client ~gso_size resolver dns_servers t ~src packet =
                     ~dst firewall_packet)
           | `NetVM -> ipv4_from_netvm ~gso_size t packet
           | `External _ ->
-              Log.warn (fun f ->
-                  f "Frame from Inside has external source IP address! %a"
-                    Nat_packet.pp packet);
+              dropped (drops_of t packet) "external source" (fun f ->
+                  Fmt.pf f "Frame from Inside has external source IP address! %a"
+                    pp_packet packet);
               Lwt.return_unit))
 
 (** Handle an ARP message from the client. *)
-let client_handle_arp ~fixed_arp ~(iface : #interface) request =
+let client_handle_arp ~fixed_arp ~(iface : #client_link) request =
   match Arp_packet.decode request with
   | Error e ->
-      Log.warn (fun f ->
-          f "Ignored unknown ARP message: %a" Arp_packet.pp_error e);
+      dropped iface#drops "ARP" (fun f ->
+          Fmt.pf f "Ignored unknown ARP message from %a: %a" Ipaddr.V4.pp
+            iface#other_ip Arp_packet.pp_error e);
       Lwt.return_unit
   | Ok arp -> (
       match Client_eth.ARP.input fixed_arp arp with
@@ -671,8 +689,8 @@ let client_handle_arp ~fixed_arp ~(iface : #interface) request =
                   Arp_packet.encode_into response b;
                   Arp_packet.size))
             (fun ex ->
-              Log.warn (fun f ->
-                  f "Failed to write ARP to %a: %s" Ipaddr.V4.pp iface#other_ip
+              dropped iface#drops "ARP reply" (fun f ->
+                  Fmt.pf f "Failed to write ARP to %a: %s" Ipaddr.V4.pp iface#other_ip
                     (Printexc.to_string ex));
               Lwt.return_unit))
 
@@ -684,8 +702,8 @@ let client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_serv
   (* This can occurs when used with *BSD as netvm (and a gateway is set) *)
   and from_netvm = iface#other_ip = router.config.netvm_ip in
   let incorrect_source src =
-    Log.warn (fun f ->
-        f "Incorrect source IP %a in IP packet from %a (dropping)"
+    dropped iface#drops "source" (fun f ->
+        Fmt.pf f "Incorrect source IP %a in IP packet from %a (dropping)"
           Ipaddr.V4.pp src Ipaddr.V4.pp iface#other_ip)
   in
   let accept src =
@@ -694,8 +712,9 @@ let client_handle_ipv4 get_ts cache ~gso_size ~iface ~router dns_client dns_serv
   in
   match Fragment_cache.input cache ~now:(get_ts ()) ~accept packet with
   | Error e ->
-      Log.warn (fun f ->
-          f "Ignored unknown IPv4 message: %a" Nat_packet.pp_error e);
+      dropped iface#drops "unreadable" (fun f ->
+          Fmt.pf f "Ignored unknown IPv4 message from %a: %a" Ipaddr.V4.pp
+            iface#other_ip pp_unreadable (e, packet));
       Lwt.return_unit
   | Ok None -> Lwt.return_unit
   | Ok (Some packet) ->
@@ -792,7 +811,9 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
             | None ->
             match Ethernet.Packet.of_cstruct frame with
             | Error err ->
-                Log.warn (fun f -> f "Invalid Ethernet frame: %s" err);
+                dropped iface#drops "ethernet" (fun f ->
+                    Fmt.pf f "Invalid Ethernet frame from %a: %s" Ipaddr.V4.pp
+                      client_ip err);
                 Lwt.return_unit
             | Ok (eth, payload) -> (
                 match eth.Ethernet.Packet.ethertype with
@@ -1043,7 +1064,8 @@ let send_dns_client_query t ~src_port ~dst ~dst_port buf =
   match t.uplink with
   | None ->
       (* expected while our netvm restarts or changes *)
-      if not t.uplink_lost then Log.err (fun f -> f "No uplink interface");
+      if not t.uplink_lost then
+        dropped ~level:Logs.Error outside_drops "no uplink" (fun f -> Fmt.string f "No uplink interface");
       Lwt.return (Error (`Msg "failure"))
   | Some uplink ->
       Lwt.catch
@@ -1051,12 +1073,13 @@ let send_dns_client_query t ~src_port ~dst ~dst_port buf =
           U.write ~src_port ~dst ~dst_port uplink.udp (Cstruct.of_string buf)
           >|= function
           | Error s ->
-              Log.err (fun f -> f "error sending udp packet: %a" U.pp_error s);
+              dropped ~level:Logs.Error outside_drops "DNS" (fun f ->
+                  Fmt.pf f "error sending udp packet: %a" U.pp_error s);
               Error (`Msg "failure")
           | Ok () -> Ok ())
         (fun ex ->
-          Log.err (fun f ->
-              f
+          dropped ~level:Logs.Error outside_drops "DNS failed" (fun f ->
+              Fmt.pf f
                 "uncaught exception trying to send DNS request to uplink: \
                  @[%s@]"
                 (Printexc.to_string ex));
@@ -1120,14 +1143,23 @@ let rec uplink_listen get_ts dns_responses router =
                 in
                 Eth.input uplink.eth ~arpv4:(Arp.input uplink.arp)
                   ~ipv4:(fun ip ->
-                    let accept src = is_outside router src && check_memory () = `Ok in
+                    let accept src =
+                      if is_outside router src then check_memory () = `Ok
+                      else (
+                        dropped outside_drops "internal source" (fun f ->
+                            Fmt.pf f
+                              "Frame from NetVM has internal source IP address! \
+                               (a fragment from %a)"
+                              Ipaddr.V4.pp src);
+                        false)
+                    in
                     match
                       Fragment_cache.input uplink.fragments ~now:(get_ts ()) ~accept ip
                     with
                     | Error e ->
-                        Log.warn (fun f ->
-                            f "Ignored unknown IPv4 message from uplink: %a"
-                              Nat_packet.pp_error e);
+                        dropped outside_drops "unreadable" (fun f ->
+                            Fmt.pf f "Ignored unknown IPv4 message from uplink: %a"
+                              pp_unreadable (e, ip));
                         Lwt.return ()
                     | Ok None -> Lwt.return_unit
                     | Ok (Some (`IPv4 (header, packet))) -> (

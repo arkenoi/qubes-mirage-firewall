@@ -22,6 +22,7 @@ let () =
     method takes_gso_blank = false
     method other_mac = Macaddr.broadcast
     method log_header = "test"
+    method drops = Fw_utils.drops ()
     method get_rules = [ rule ]
     method set_rules _ = ()
   end in

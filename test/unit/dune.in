@@ -72,10 +72,10 @@
 
 (executables
  (names pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test log_test)
  (enabled_if (= %{context_name} "default"))
  (modules pipeline ring_test netif_test netif_gso_test nat_test fast_path_test segment_test rules_test memory_test gro_replay
-   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test)
+   upload_replay neighbours_test windows_test waiting_test nat_clients_test fragments_test clients_test log_test)
  (ocamlopt_flags (:standard -O3))
  (foreign_stubs
   (language c)
@@ -187,6 +187,7 @@
    (run ./memory_test.exe)
    (run ./fragments_test.exe)
    (run ./clients_test.exe)
+   (run ./log_test.exe)
    (run ./pipeline.exe -test)
    (run ./pipeline.exe -test -gso)
    (run ./pipeline.exe -test -gso -clnogso)

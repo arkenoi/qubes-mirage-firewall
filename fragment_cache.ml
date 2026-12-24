@@ -32,7 +32,19 @@ let total () = !sum
 let held t = t.held
 let packets t = Cache.size t.cache
 
-let create ~dropped = { cache = Cache.empty max_int; held = 0; dropped }
+(* [Fragments] warns of each packet it gives up, however many there are. [dropped]
+   is told of them all, so that is left to whoever turns on its debug log. Not
+   done when the program starts: its levels are set after that. *)
+let quiet =
+  lazy
+    (List.iter (fun src ->
+         if Logs.Src.name src = "ipv4-fragments" && Logs.Src.level src <> Some Logs.Debug then
+           Logs.Src.set_level src (Some Logs.Error))
+       (Logs.Src.list ()))
+
+let create ~dropped =
+  Lazy.force quiet;
+  { cache = Cache.empty max_int; held = 0; dropped }
 
 let weight = function
   | None -> 0
