@@ -59,21 +59,9 @@ let network dns_client dns_responses dns_servers qubesDB router =
       Dispatcher.uplink_listen Mirage_mtime.elapsed_ns dns_responses router;
     ]
 
-(* Main unikernel entry point (called from auto-generated main.ml). *)
-let start () =
+(* The firewall, once both agents are connected. *)
+let run qrexec qubesDB =
   let open Lwt.Syntax in
-  let start_time = Mirage_mtime.elapsed_ns () in
-  (* Start qrexec agent and QubesDB agent in parallel *)
-  let* qrexec = RExec.connect ~domid:0 () in
-  let* qubesDB = DB.connect ~domid:0 () in
-  let startup_time =
-    let ( - ) = Int64.sub in
-    let time_in_ns = Mirage_mtime.elapsed_ns () - start_time in
-    Int64.to_float time_in_ns /. 1e9
-  in
-  Log.info (fun f ->
-      f "QubesDB and qrexec agents connected in %.3f s" startup_time);
-
   (* Set up networking *)
   (* A secret seed for the NAT table's hash, before the first table; main.ml
      has initialised Mirage_crypto_rng by now. *)
@@ -146,3 +134,23 @@ let start () =
   >>= fun () ->
   (* Give the console daemon time to show any final log messages. *)
   Mirage_sleep.ns (1.0 *. 1e9 |> Int64.of_float)
+
+(* Main unikernel entry point (called from auto-generated main.ml). *)
+let start () =
+  let open Lwt.Syntax in
+  Lwt.async_exception_hook :=
+    Fw_utils.async_exception ~previous:!Lwt.async_exception_hook;
+  let start_time = Mirage_mtime.elapsed_ns () in
+  (* Start qrexec agent and QubesDB agent in parallel *)
+  let* qrexec = RExec.connect ~domid:0 () in
+  let* qubesDB = DB.connect ~domid:0 () in
+  let startup_time =
+    let ( - ) = Int64.sub in
+    let time_in_ns = Mirage_mtime.elapsed_ns () - start_time in
+    Int64.to_float time_in_ns /. 1e9
+  in
+  Log.info (fun f ->
+      f "QubesDB and qrexec agents connected in %.3f s" startup_time);
+  (* Without QubesDB the firewall would keep the rules and the netvm it has
+     for ever: it ends instead, and Qubes shows a qube that is not running. *)
+  Lwt.choose [ DB.listener qubesDB; run qrexec qubesDB ]

@@ -120,8 +120,7 @@
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed, as before, but a client whose
-  frame waited for room there goes on at once, not only with the next netvm (patch 28). An
-  answer with a status there is not counts as that; it ended the firewall.
+  frame waited for room there goes on at once, not only with the next netvm (patch 28).
 * Nobody comes to wait any more at a ring that was shut down (shared-memory-ring/05). A client's
   frame that waited for something else when its uplink went, the pages of an aggregated frame
   or a free grant, came to the ring after that and waited there for good: the client could send
@@ -139,6 +138,11 @@
   times a second, and each time left a watch in xenstore behind. Its vif is now served again
   after 1 s, then 2 s, 4 s and so on up to a minute; after a minute without a break it starts at
   1 s again. A client that closes its device and comes back is served at once, as before.
+* A frame that the netvm answers with an error is lost, as on a wire, and the log says so of the
+  first, the tenth, the hundredth and so on (patch 32). It ended the firewall, whether the netvm
+  was short of memory or wrote a status there is not. An exception that nobody was there to
+  catch ended the firewall too: it is logged now, at most one a minute, and only what met it
+  ends. Without QubesDB, or without memory, the firewall still ends.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

@@ -114,6 +114,24 @@
  (modules xs_test)
  (libraries lwt lwt.unix xenstore xenstore.client))
 
+; mirage-qubes, as patched in duniverse/, over vchans in memory
+(subdir agents
+ (copy_files# ../../duniverse/mirage-qubes/lib/{dB,formats,msg_chan,rExec,s}.ml)
+ (copy_files# ../../duniverse/mirage-qubes/lib/{dB,msg_chan,rExec}.mli)
+ (copy_files# ../stubs/vchan_xen.ml)
+ (library
+  (name agents)
+  (enabled_if (= %{context_name} "default"))
+  (flags (:standard -w -a))
+  (modules dB formats msg_chan rExec s vchan_xen)
+  (libraries cstruct ohex io-page vchan lwt logs fmt)))
+
+(executable
+ (name agents_test)
+ (enabled_if (= %{context_name} "default"))
+ (modules agents_test)
+ (libraries agents firewall_sim lwt lwt.unix logs vchan))
+
 ; mirage-xen's grant table stubs, as patched in duniverse/, built for the
 ; host: only the checks they make before a hypercall are run
 (copy_files stubs/gnttab_host.c)
@@ -137,6 +155,7 @@
    (run ./ring_test.exe)
    (run ./gnttab_stub_test.exe)
    (run ./xs_test.exe)
+   (run ./agents_test.exe)
    (run ./vif_test.exe)
    (run ./netif_test.exe)
    (run ./netif_gso_test.exe)

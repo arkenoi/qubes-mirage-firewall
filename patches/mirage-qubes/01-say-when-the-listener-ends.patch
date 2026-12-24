@@ -1,0 +1,41 @@
+diff -ruN a/lib/dB.ml b/lib/dB.ml
+--- a/lib/dB.ml
++++ b/lib/dB.ml
+@@ -33,6 +33,7 @@
+   commit : string Lwt_condition.t;
+   mutable store : string KeyMap.t;
+   mutable committed_store : string KeyMap.t KeyMap.t;
++  mutable listener : unit Lwt.t;
+ }
+ 
+ let update t bindings =
+@@ -134,11 +135,14 @@
+   Log.info (fun f -> f "connecting to server...");
+   QV.client ~domid ~port:qubesdb_vchan_port () >>= fun vchan ->
+   Log.info (fun f -> f "connected");
+-  let t = {vchan; store = KeyMap.empty; committed_store = KeyMap.empty; notify = Lwt_condition.create (); commit = Lwt_condition.create ()} in
++  let t = {vchan; store = KeyMap.empty; committed_store = KeyMap.empty; notify = Lwt_condition.create (); commit = Lwt_condition.create ();
++           listener = Lwt.return_unit} in
+   full_db_sync t >>= fun () ->
+-  Lwt.async (fun () -> listen t);
++  t.listener <- listen t;
+   Lwt.return t
+ 
++let listener t = t.listener
++
+ let disconnect t : unit Lwt.t = QV.disconnect t.vchan
+ 
+ let read t key =
+diff -ruN a/lib/dB.mli b/lib/dB.mli
+--- a/lib/dB.mli
++++ b/lib/dB.mli
+@@ -10,3 +10,9 @@
+ 
+ val disconnect : t -> unit Lwt.t
+ (** Close the underlying vchan. *)
++
++val listener : t -> unit Lwt.t
++(** PATCH (qubes-mirage-firewall): the thread that takes QubesDB's changes.
++    It fails when QubesDB closes the vchan or sends what it should not; no
++    change arrives after that. [connect] used to detach it, and an exception
++    of a detached thread is only logged: whoever connects has to watch it. *)

@@ -79,3 +79,20 @@ let limited_log t ~now f =
     t.suppressed <- 0;
     t.next <- Int64.add now 60_000_000_000L)
   else t.suppressed <- t.suppressed + 1
+
+let async_src = Logs.Src.create "async" ~doc:"Exceptions of detached threads"
+
+(** What becomes of an exception that ends a detached thread ([Lwt.async]).
+    Lwt's own hook prints it and exits, which cuts off every client for what
+    one thread met. This one logs it, at most once a minute, and that thread
+    alone ends: whoever detaches a thread that traffic depends on has to see
+    to its end himself. Out of memory still goes to [previous]. *)
+let async_exception ~previous =
+  let said = limited () in
+  function
+  | Out_of_memory -> previous Out_of_memory
+  | ex ->
+      limited_log said ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
+          Logs.err ~src:async_src (fun f ->
+              f "a thread ended with %s (%d more since the last such line)"
+                (Printexc.to_string ex) suppressed))
