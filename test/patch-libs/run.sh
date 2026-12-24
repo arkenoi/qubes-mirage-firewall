@@ -27,7 +27,7 @@ run() { sh scripts/patch-libs.sh d > out 2>&1; r=$?; }
 fresh() { rm -rf d; mkdir d; cp -r "$1" d/lib; }
 
 patches 01-one 02-two 03-three; fresh v0; run
-ok '[ $r = 0 ] && as v3' "a library as fetched: every patch applied"
+ok '[ $r = 0 ] && as v3 && ! grep -q warning out' "a library as fetched: every patch applied"
 run
 ok '[ $r = 0 ] && as v3 && grep -q "already patched" out' "again: nothing to do"
 sed -i 's/line 7 fixed/line 7/' d/lib/lib/a.ml; cp -r d/lib before; run
@@ -49,6 +49,14 @@ fresh v0; old; run
 ok '[ $r != 0 ] && grep -q "and it is not" out && as v0' "an earlier version's stamp on a library that is not patched: refused"
 fresh v2; patches 01-one 02-two; old; patches 01-one 02-two 03-three; run
 ok '[ $r != 0 ] && grep -q "another set of patches" out && as v2' "an earlier version's stamp for another set: refused"
+fresh v3; run
+ok '[ $r = 0 ] && as v3 && [ -s d/lib/$stamp ] && grep -q "warning: d/lib has no $stamp" out' \
+  "a patched library with no stamp: known, and stamped, with a warning"
+run
+ok '[ $r = 0 ] && ! grep -q warning out' "again, now with its stamp: no warning"
+fresh v3; sed -i 's/^line 20$/line 20 changed/' d/lib/lib/a.ml; run
+ok '[ $r = 0 ] && grep -q "warning: d/lib has no $stamp" out' \
+  "one that carries an older version of a patch, which changed more, no stamp: the warning"
 fresh v1; patches 01-one 02:fuzz; run
 ok '[ $r != 0 ] && as v1' "a patch that fits only with fuzz: refused, the library left as it was"
 echo "SUMMARY $passes passed, $fails failed"

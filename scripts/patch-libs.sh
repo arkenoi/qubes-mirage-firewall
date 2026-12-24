@@ -11,7 +11,8 @@
 # pristine tree (fetch the dependencies again, or reverse the old set with
 # patch -R -p1, last patch first, and delete the stamp). Patches added after
 # the ones a tree carries are applied to it. A library without a stamp is known by
-# the patches that reverse. Everything is tried on a copy first, so a
+# the patches that reverse, and if any does, a warning says that nothing else
+# in it was checked. Everything is tried on a copy first, so a
 # set that does not apply leaves the tree as it was. A patch must apply
 # exactly, with no fuzz (GNU patch otherwise ignores up to two context
 # lines at each end of a hunk, so a changed upstream file could be patched
@@ -104,6 +105,9 @@ apply_patches() {
     else
         # no stamp: a pristine tree, or one patched before there were stamps
         while [ "$applied" -gt 0 ] && ! are_applied "$applied" "$@"; do applied=$((applied - 1)); done
+        # a patch reverses also where an older version of it changed more
+        [ "$applied" = 0 ] ||
+            echo "$label: warning: $dir has no $(basename "$stamp"), and is taken as patched because the patches reverse: another patch in it, or more of an older version of one, would not show. If in doubt: $again" >&2
     fi
     if [ "$applied" -lt $# ]; then
         new_trial
