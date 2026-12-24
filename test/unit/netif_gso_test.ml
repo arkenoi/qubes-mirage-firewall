@@ -344,6 +344,124 @@ let against_linux () =
            pushes !slots_ !skbs !dropped !fatal !wrong !lost)
     (!wrong = 0 && !lost = 0 && !skbs > 10_000 && !dropped > 1_000 && !fatal > 1_000)
 
+(* A client that was not told to send GSO frames, as all are without
+   --client-gso, and that writes what it likes into its requests: each is
+   answered, in its place and once, and what follows is read. One left out
+   is a slot the client never has back. *)
+let without_the_feature () =
+  let lines = ref 0 in
+  Logs.set_reporter { Logs.report = fun _ level ~over k _ -> if level <> Logs.Debug then incr lines; over (); k () };
+  Logs.set_level (Some Logs.Info);
+  let one ?(flags = 0) ?(size = 100) ?(page = 0) offset = Request { page; offset; size; flags } in
+  let c = client ~gso:false () in
+  let good = [ one 0 ~size:60 ] in
+  let expect name slots want =
+    c.got <- [];
+    let at = c.prod in
+    ignore (send c slots);
+    let r = responses c in
+    let answered = r = List.mapi (fun k st -> ((at + k) land 255, st)) want in
+    let nothing = c.got = [] in
+    ignore (send c good);
+    ignore (responses c);
+    check (Printf.sprintf "without the feature, %s: %d of %d slots answered (%s)%s%s" name (List.length r) (List.length slots)
+             (show r) (if nothing then "" else ", HANDED UP") (if List.length c.got = 1 then "" else ", THE NEXT FRAME LOST"))
+      (answered && nothing && List.length c.got = 1 && unanswered c = 0) in
+  expect "a request at 4097 in its page" [ one 4097 ] [ error ];
+  expect "one at 65,535" [ one 65535 ] [ error ];
+  expect "a frame whose first piece begins past its page"
+    [ one 4097 ~size:300 ~flags:more_data; one 0 ~flags:more_data; one 0 ] [ error; error; error ];
+  expect "a frame whose middle piece does"
+    [ one 0 ~size:300 ~flags:more_data; one 5000 ~flags:more_data; one 0 ] [ error; error; error ];
+  expect "a frame whose last piece does" [ one 0 ~size:200 ~flags:more_data; one 4097 ] [ error; error ];
+  (* the page's very end holds no bytes, and none are asked for *)
+  c.got <- [];
+  ignore (send c [ one 0 ~size:100 ~flags:more_data; one 4096 ~size:0 ]);
+  let r = responses c in
+  check (Printf.sprintf "without the feature, a last piece of no bytes at 4096: taken (%s)" (show r))
+    (List.map snd r = [ okay; okay ] && List.map (fun (f, _, _) -> String.length f) c.got = [ 100 ]);
+  let lines0 = !lines in
+  for _ = 1 to 1000 do ignore (send c [ one 4097 ]) done;
+  for _ = 1 to 1000 do ignore (send c [ one 4000 ]) done; (* a copy that fails *)
+  for _ = 1 to 1000 do ignore (send c [ one 0 ~flags:more_data ]) done;
+  c.got <- [];
+  ignore (send c good);
+  check (Printf.sprintf "3000 more bad frames: %d slots never answered, %d log lines, then a good one %s"
+           (unanswered c) (!lines - lines0) (if List.length c.got = 1 then "taken" else "LOST"))
+    (unanswered c = 0 && !lines - lines0 <= 5 && List.length c.got = 1);
+  Logs.set_level None;
+  (* Requests drawn at random, some callbacks waiting: what becomes of each
+     push is worked out here as well. *)
+  let rnd = Random.State.make [| 0x0ff5 |] in
+  let int n = Random.State.int rnd n in
+  let pick l = List.nth l (int (List.length l)) in
+  let sleepers = ref [] in
+  let got = ref [] in
+  let dev = front ~dom:dom_cl ~backend:dom_fw () in
+  St.current := dom_fw;
+  let fc = now (N.test_back ~accepts_gso_v4:false ~domid:dom_cl ~device_id:!next_vif
+                  ~frontend_mac:(mac "00:16:3e:5e:6c:14") ~mac:(mac "fe:ff:ff:ff:ff:ff") ~mtu:1500
+                  ~front:dev ~peer_accepts_gso_v4:false ()) in
+  let listening = N.listen fc ~header_size:14 (fun f ->
+      got := Cstruct.to_string f :: !got;
+      if int 5 = 0 then (let t, u = Lwt.wait () in sleepers := u :: !sleepers; t) else Lwt.return_unit) in
+  drain ();
+  let c = { dev; tx = N.test_tx_sring dev; prod = 0; seen = 0; got = [] } in
+  let refused_page = 31 in
+  St.fail_gref := fst pages_.(refused_page);
+  let pushes = 10_000 in
+  let wrong = ref 0 and lost = ref 0 and slots_ = ref 0 and taken = ref 0 and dropped = ref 0 and past = ref 0 in
+  for _ = 1 to pushes do
+    let slots = List.init (1 + int 40) (fun _ ->
+        Request { page = (if int 12 = 0 then refused_page else int 8);
+                  offset = (match int 16 with 0 -> 4097 + int 61439 | 1 -> 4096 | 2 -> 4000 + int 96 | _ -> int 2048);
+                  size = pick [ 0; 4096; int 65536; 4500; 1 + int 1600; 1 + int 1600; 1 + int 1600; 3000 + int 1600 ];
+                  flags = (if int 3 = 0 then more_data else 0) lor (if int 10 = 0 then extra_info else 0) lor int 4 }) in
+    let rec frames = function (* the slots of each, and whether its last one came *)
+      | [] -> []
+      | slots ->
+        let rec cut acc = function
+          | Request { flags; _ } as s :: rest when flags land more_data <> 0 -> cut (s :: acc) rest
+          | s :: rest -> (List.rev (s :: acc), true), rest
+          | [] -> (List.rev acc, false), [] in
+        let f, rest = cut [] slots in
+        f :: frames rest in
+    let want = List.map (fun (slots, whole) ->
+        let r = List.filter_map (function Request r -> Some (r.page, r.offset, r.size) | Descriptor _ -> None) slots in
+        let total = match r with (_, _, size) :: _ -> size | [] -> 0 in
+        let first = List.fold_left (fun n (_, _, size) -> n - size) (2 * total) r in
+        if List.exists (fun (_, offset, _) -> offset > 4096) r then incr past;
+        if not whole || first < 0 || List.exists (fun (_, offset, _) -> offset > 4096) r then (List.map (fun _ -> error) r, None)
+        else begin
+          let status k (page, offset, size) =
+            if page = refused_page || offset + (if k = 0 then first else size) > 4096 then error else okay in
+          let st = List.mapi status r in
+          (st, if List.mem error st then None else Some (content slots))
+        end) (frames slots) in
+    got := [];
+    let at = c.prod in
+    ignore (send c slots);
+    while !sleepers <> [] do
+      let l = !sleepers in
+      sleepers := [];
+      St.current := dom_fw;
+      List.iter (fun u -> Lwt.wakeup u ()) l;
+      drain ()
+    done;
+    slots_ := !slots_ + List.length slots;
+    let r = responses c in
+    if r <> List.mapi (fun k st -> ((at + k) land 255, st)) (List.concat_map fst want) || unanswered c <> 0 then incr lost;
+    let frames = List.filter_map snd want in
+    taken := !taken + List.length frames;
+    dropped := !dropped + List.length want - List.length frames;
+    if List.rev !got <> frames then incr wrong
+  done;
+  St.fail_gref := -1;
+  check (Printf.sprintf "without the feature, %d pushes at random (%d slots): %d frames, %d dropped, %d of them for a piece that \
+                         begins past its page; %d pushes read otherwise, %d not answered slot by slot, the backend %s"
+           pushes !slots_ !taken !dropped !past !wrong !lost (if Lwt.is_sleeping listening then "listens" else "STOPPED"))
+    (!wrong = 0 && !lost = 0 && Lwt.is_sleeping listening && !taken > 10_000 && !dropped > 10_000 && !past > 5_000)
+
 (* The transmit side: our frontend (the uplink), asked to send GSO frames to
    a netvm that takes them, here played by hand: it reads the slots as they
    stand and answers as Linux's netback does. *)
@@ -686,6 +804,7 @@ let () =
     (List.length r = n + 1 && unanswered c = 0 && c.got = []);
   reader ();
   against_linux ();
+  without_the_feature ();
   sender ();
   pages_when_memory_is_short ();
   let plain up = N.write_csum up ~csum:Netif.Csum.none ~gso_size:0 ~size:60 (fun _ -> 60) in

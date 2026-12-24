@@ -190,6 +190,10 @@
   timeout that is cancelled is dropped soon, not at its deadline.
 * Grants: taking a page back that the netvm begins to use at that very moment is tried again
   later. The firewall stood still until the netvm was done with the page.
+* A client's transmit request that begins past its page's end is answered with an error, and so
+  is the rest of its frame. It got no answer, and the client never had the slot back; the frame
+  it was part of went on without that piece. What a client writes into its slots is no longer
+  worth a log line each time: the first, the tenth, the hundredth frame dropped for it and so on.
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for
