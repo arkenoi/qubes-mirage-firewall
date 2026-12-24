@@ -19,21 +19,25 @@ module Classifier = struct
     | None -> true
     | Some (Q.Range_inclusive (min, max)) -> min <= port && port <= max
 
-  let matches_proto rule dns_servers packet =
-    match (rule.Q.proto, rule.Q.specialtarget) with
-    | None, None -> true
-    | None, Some `dns
-      when List.mem packet.ipv4_header.Ipv4_packet.dst dns_servers -> (
-        (* specialtarget=dns applies only to the specialtarget destination IPs, and
-         specialtarget=dns is also implicitly tcp/udp port 53 *)
+  (* specialtarget=dns: the DNS servers the qubes are given, at port 53. With any
+     other dstports= there is nothing it could match (Qubes' own agent makes no
+     nftables rule of it). *)
+  let matches_target rule dns_servers packet =
+    match (rule.Q.specialtarget, rule.Q.dstports) with
+    | None, _ -> true
+    | Some `dns, (None | Some (Q.Range_inclusive (53, 53))) -> (
+        List.mem packet.ipv4_header.Ipv4_packet.dst dns_servers
+        &&
         match packet.transport_header with
         | `TCP header -> header.Tcp.Tcp_packet.dst_port = dns_port
         | `UDP header -> header.Udp_packet.dst_port = dns_port
-        | _ -> false)
-    (* DNS rules can only match traffic headed to the specialtarget hosts, so any other destination
-   isn't a match for DNS rules *)
-    | None, Some `dns -> false
-    | Some rule_proto, _ -> (
+        | `ICMP _ -> false)
+    | Some `dns, Some _ -> false
+
+  let matches_proto rule packet =
+    match rule.Q.proto with
+    | None -> true
+    | Some rule_proto -> (
         match (rule_proto, packet.transport_header) with
         | `tcp, `TCP header ->
             matches_port rule.Q.dstports header.Tcp.Tcp_packet.dst_port
@@ -81,7 +85,10 @@ end
 let find_first_match dns_client dns_servers packet acc rule =
   match acc with
   | `No_match ->
-      if Classifier.matches_proto rule dns_servers packet then
+      if
+        Classifier.matches_target rule dns_servers packet
+        && Classifier.matches_proto rule packet
+      then
         Classifier.matches_dest dns_client rule packet
       else Lwt.return `No_match
   | q -> Lwt.return q
