@@ -392,8 +392,13 @@ let twice () =
 (* xenstored refuses a request, the kth of its kind of the first connection,
    and with [again] the one after it as well. Some of the reads come when we
    have told the netvm that we are connected: its netback has our rings by
-   then, and those of the next attempt are others. *)
-let one_refused (what, hook, again) =
+   then, and those of the next attempt are others.
+
+   With [hangs] the netvm hangs in just those cases, for half a minute: that is
+   longer than we wait for it to let go of our device. It sees nothing of what
+   we do meanwhile, but only what there is in xenstore afterwards, and must not
+   find rings there that it would never look at. *)
+let one_refused ?(hangs = false) (what, hook, again) =
   Xs.answer := Lwt.pause;
   let bad = ref [] and refused = ref 0 and late = ref 0 and open_before = !Xs.left_open in
   for k = 1 to 60 do
@@ -402,18 +407,19 @@ let one_refused (what, hook, again) =
     let n = arrives ~id:0 () in
     hook := (fun () ->
         decr left;
-        if !left = 0 && get (back n ^ "/state") = Some "4" then incr late;
+        if !left = 0 && get (back n ^ "/state") = Some "4" then (incr late; if hangs then n.connects <- false);
         !left = 0 || (again && !left = -1));
     let router = firewall_starts () in
+    if hangs && not (connects_within 30. router) then n.connects <- true;
     if not (connects_within 60. router) then bad := k :: !bad;
     hook := (fun () -> false);
     if !left <= 0 then incr refused;
     over router
   done;
-  check (Printf.sprintf "xenstored refuses %s as we connect (%d cases, in %d of them the netvm is connected already): connected in the end%s"
-           what !refused !late
+  check (Printf.sprintf "xenstored refuses %s as we connect (%d cases, in %d of them the netvm is connected already%s): connected in the end%s"
+           what !refused !late (if hangs then ", and hangs then for 30 s" else "")
            (match List.rev !bad with [] -> "" | l -> ", but not without number " ^ String.concat " " (List.map string_of_int l)))
-    (!bad = [] && !refused >= 5);
+    (!bad = [] && !refused >= 5 && (not hangs || !late > 0));
   check (Printf.sprintf "and no transaction stays open (%d did)" (!Xs.left_open - open_before)) (!Xs.left_open = open_before)
 
 (* It refuses a read as the netvm says for the last time how our device is. *)
@@ -477,6 +483,8 @@ let () =
   List.iter one_refused
     [ ("one of our writes", Xs.refuse_write, false); ("two of our writes", Xs.refuse_write, true);
       ("one of our reads", Xs.refuse_read, false); ("two of our reads", Xs.refuse_read, true) ];
+  List.iter (one_refused ~hangs:true)
+    [ ("one of our reads", Xs.refuse_read, false); ("two of our reads", Xs.refuse_read, true) ];
   List.iter last_word_refused
     [ ("the netvm closes our device", (fun n -> writes (back n) [ ("state", "5") ])); ("dom0 takes our device away", detached);
       ("the netvm dies", dies) ];
