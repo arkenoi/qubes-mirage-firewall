@@ -67,19 +67,23 @@ module Classifier = struct
         | Ok (_ttl, found_ips) ->
             if Ipaddr.V4.Set.mem ip found_ips then `Match rule else `No_match
         | Error (`Msg m) ->
+            (* Nobody knows whether this packet is one the rule is about. What
+               it was to stop must not get out by a later rule, so a rule that
+               drops matches then, and one that accepts does not. *)
+            let result, so =
+              match rule.Q.action with
+              | Q.Drop -> (`Match rule, "dropping what it may be about")
+              | Q.Accept -> (`No_match, "ignoring the rule")
+            in
             let (`Client client) = packet.src in
             Fw_utils.(limited_log (of_kind client#drops (string_of_int rule.Q.number)))
               ~now:(Mirage_mtime.elapsed_ns ()) (fun suppressed ->
                 Log.warn (fun f ->
                     f
-                      "Ignoring rule %a, could not resolve (%d more since the last \
-                       such message)"
-                      Q.pp_rule rule suppressed));
-            Log.debug (fun f -> f "%s" m);
-            `No_match
-        | Error _ ->
-            assert
-              false (* TODO: fix type of dns_client so that this case can go *))
+                      "Could not resolve the name in rule %a of %a: %s (%S) (%d \
+                       more since the last such message)"
+                      Q.pp_rule rule Ipaddr.V4.pp client#other_ip so m suppressed));
+            result)
 end
 
 let find_first_match dns_client dns_servers packet acc rule =

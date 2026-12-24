@@ -325,6 +325,9 @@
 * Rules: `specialtarget=dns` together with `proto=` matched every destination of that protocol.
   It matches the DNS servers at port 53 now, UDP and TCP or the one `proto=` names, as in
   Qubes' own firewall.
+* Rules: a `drop` rule with a `dsthost=` whose name cannot be resolved was skipped, so what it was
+  to stop could pass by a later rule. It drops what reaches it now, as long as the name does not
+  resolve. An `accept` rule with such a name is skipped, as before.
 
 ### 0.9.5 (2025-10-29)
 

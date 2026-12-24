@@ -188,6 +188,16 @@ let () =
     [ "its first address", tcp "192.0.2.1" 443, drop;
       "its second address", tcp "192.0.2.2" 443, drop;
       "another address", tcp "192.0.2.3" 443, accept ];
+  (* the agent refuses all rules then; here it is only what the rule is about *)
+  table "accept a name that does not resolve"
+    (numbered [ "action=accept dsthost=gone.example"; "action=accept proto=icmp" ])
+    [ "TCP", web, drop; "a ping, accepted by the next rule", ping, accept ];
+  table "drop a name that does not resolve"
+    (numbered [ "action=accept dst4=198.51.100.0/24"; "action=drop dsthost=gone.example proto=tcp";
+                "action=accept" ])
+    [ "TCP", web, drop;
+      "TCP accepted by an earlier rule", tcp "198.51.100.7" 443, accept;
+      "a ping, which the rule is not about", ping, accept ];
   (* dom0 writes an address as dst4= or dst6= *)
   table "dsthost, an address: the rules are refused"
     (numbered [ "action=accept"; "action=drop dsthost=203.0.113.7" ]) none;
