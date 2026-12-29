@@ -104,16 +104,16 @@ let how_much () =
       ("a frame takes what its writer announced", 1514, 60, 1, 1, 1514 + 256) ];
   (* what the other clients hold, set by hand *)
   let before = held () in
-  List.iter (fun left ->
+  List.iter (fun (left, kept) ->
       Netif.Totals.waiting := 4 * 1024 * 1024 - left;
       let _, fc = client () in
       let d = dropped () in
-      let ok = write fc (frame 768 'x') = "Ok" in
-      check (Printf.sprintf "4 MB for all, %d bytes of them left: a frame that takes 1,024 is %s" left
-               (if left >= 1024 then "kept" else "dropped"))
-        (ok && dropped () - d = if left >= 1024 then 0 else 1);
+      let all_ok = List.for_all (fun _ -> write fc (frame 768 'x') = "Ok") (List.init 300 Fun.id) in
+      check (Printf.sprintf "4 MB for all, %d bytes of them left: %d of 300 frames that take 1,024 are kept" left kept)
+        (all_ok && 300 - (dropped () - d) = kept);
       N.test_close fc)
-    [ 1024; 1023 ];
+    (* half of what is left, and two frames of 64 KB in any case *)
+    [ (399 * 1024, 200); (399 * 1024 - 1, 199); (0, 136); (-1024 * 1024, 136) ];
   (* and one whose requests are there does not have to wait *)
   Netif.Totals.waiting := 4 * 1024 * 1024;
   let p, fc = client ~mtu:9000 () in

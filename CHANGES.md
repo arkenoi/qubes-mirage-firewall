@@ -157,6 +157,10 @@
   it, or 16 of 64 KB, and a slow one held them all to its own pace. Two clients on MirageOS'
   own stack with TCP both ways between them stopped each other for good, and then everybody
   else.
+* Clients that stand still leave the others room in that memory (patch 44). Five of them could
+  fill the 4 MB and keep them for as long as they were paused, and a client that needed a moment
+  for its frames then lost them. Each client can now have 136 KB, whatever the others hold, and
+  when one needs more, those that have taken nothing for 5 s lose what waits for them.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed, as before, but a client whose
@@ -332,6 +336,8 @@
   a frame could not be sent or the device was closed.
 * test/unit/two_vifs_test.ml: an HVM's two vifs with one address: which has it, who is served,
   and what is left when dom0 takes them away, with a client that does not finish its close too.
+* test/unit/stands_still_test.ml: up to twelve clients that take nothing, what is left for the
+  next one, when they lose what they hold, and what they get when they come back.
 * test/unit/fragments_test.ml: packets in fragments through the firewall, in any order, and up to
   eight clients that send fragments and never the rest: the memory in use, and that another
   client's packets and the netvm's get through meanwhile.

@@ -120,7 +120,8 @@ https://www.qubes-os.org/doc/software-update-dom0/ says:
 ### Slow and paused clients
 
 A client that does not take its frames, because it is paused or busy, does not hold up the others.
-The firewall keeps up to 1 MB for such a client, and up to 4 MB for all of them together, and drops what goes beyond that. A Linux `sys-firewall` drops frames then too, at limits of its own.
+The firewall keeps up to 1 MB for such a client, and up to 4 MB for all of them together, and drops what goes beyond that.
+However many clients stand still, each other client can have at least 136 KB, room for two frames of 64 KB, on top of the 4 MB. If it needs more, clients that have taken nothing for 5 seconds lose what was kept for them. A Linux `sys-firewall` drops frames then too, at limits of its own.
 The `[net]` line in the firewall's log, once a minute, shows how much is waiting (`client-queues`) and how many frames were dropped since the line before (`dropped`).
 The log also names such a client by its domain number: `dom:12/vif:0 does not take its frames fast enough: 10 dropped`.
 A download that is faster than its client loses a few frames in this way all the time; that is how TCP finds its pace.
