@@ -85,7 +85,7 @@ let the_least () =
 (* the memory of one that takes nothing goes to who needs it, after 5 s *)
 let after_5_s () =
   let still = List.init 5 (fun _ -> client ()) in
-  List.iter (fun c -> ignore (writes c 1100)) still;
+  List.iter (fun c -> ignore (writes c 1100); pass 0.01) still;
   let before = held () in
   let next = client () in
   ignore (writes next 200);
@@ -98,15 +98,15 @@ let after_5_s () =
   let n = !number + 1 in
   let mine = 136 in
   ignore (writes next 1000);
-  check (Printf.sprintf "with the next frame that finds no room they lose what they hold, and it is counted: %d frames; the next client has %s"
+  check (Printf.sprintf "with the next frame that finds no room the first two of them lose what they hold, and it is counted: %d frames; held in all: %s"
            (dropped () - d0) (kb (held ())))
-    (held () = mb && dropped () - d0 = (before / 1024) + 1000 - (1024 - mine));
+    (held () = before - (2 * mb) + mb && dropped () - d0 = 2048 + 1000 - (1024 - mine));
   check "that one gets its frames in order" (
     let got = takes next 1024 in
     let tail = List.filteri (fun i _ -> i >= mine) got in
     (* its ring holds 256 requests *)
     List.length got <= 256 && tail = from n (List.length tail) && tail <> []);
-  (* one of the others wakes up *)
+  (* one that lost its frames wakes up *)
   let c = List.hd still in
   let n = !number + 1 in
   check "one that comes back gets nothing old" (takes c 5 = []);
@@ -129,13 +129,82 @@ let slow () =
   let got = List.concat (List.init 4 (fun _ -> pass 4.; takes slow 1)) in
   let next = client () in
   ignore (writes next 1100);
+  let first = !number - 1099 in
   check (Printf.sprintf "one that takes a frame every 4 s keeps the others: %s are held" (kb (held ())))
-    (got = from n 4 && held () = (mb - (4 * 1024)) + mb && takes slow 3 = from (n + 4) 3);
+    (got = from n 4 && held () <= 4 * mb && takes next 256 = from first 256 && takes slow 3 = from (n + 4) 3);
   close (slow :: next :: still);
+  check (Printf.sprintf "%d bytes are held when all have gone" (held ())) (held () = 0)
+
+(* nobody loses frames for a frame that is dropped as well, and no more than
+   it takes are dropped: those of the one that has stood longest *)
+let no_more_than_needed () =
+  let p = client () in
+  ignore (writes p 1100);
+  pass 6.;
+  let fresh = List.init 40 (fun _ -> client ()) in
+  List.iter (fun c -> ignore (writes c 136)) fresh;
+  let before = held () in
+  let h, d = writes (List.hd fresh) 1 in
+  check (Printf.sprintf "%s are held, 1 MB of it by one that stands still: it would not be enough, and stays" (kb before))
+    (h = 0 && d = 1);
+  close (p :: fresh);
+  let old = List.init 4 (fun _ -> let c = client () in ignore (writes c 1100); pass 1.; c) in
+  let before = held () in
+  pass 5.;
+  let next = client () in
+  let h, d = writes next 1024 in
+  let left = List.map (fun c -> List.length (takes c 256)) old in
+  check (Printf.sprintf "of four that stand still (%s) the first two lose their frames, the others none: %s"
+           (kb before) (String.concat ", " (List.map string_of_int left)))
+    (h = - mb && d = 2048 && left = [ 0; 0; 256; 256 ]);
+  close (next :: old);
+  check (Printf.sprintf "%d bytes are held when all have gone" (held ())) (held () = 0)
+
+(* one that lost its frames does not fill the same room again *)
+let not_again () =
+  let still = List.init 5 (fun _ -> client ()) in
+  List.iter (fun c -> ignore (writes c 1100)) still;
+  pass 6.;
+  let next = client () in
+  ignore (writes next 1024);
+  Netif.Totals.drop_standing ();
+  let again = List.map (fun c -> fst (writes c 1100)) still in
+  check (Printf.sprintf "five that lost their frames can have %s then" (String.concat ", " (List.map kb again)))
+    (List.for_all (fun h -> h > 0 && h <= least) again);
+  let c = List.hd still in
+  let got = List.length (takes c 1) in
+  let h, _ = writes c 1100 in
+  check (Printf.sprintf "and one that has taken %d of them, %s more" got (kb h)) (got = 1 && h > mb - least - 2048);
+  close (next :: still);
+  check (Printf.sprintf "%d bytes are held when all have gone" (held ())) (held () = 0)
+
+(* no frame is taken in while memory is short, so none can ask for the room *)
+let memory_short () =
+  let still = List.init 12 (fun _ -> client ()) in
+  List.iter (fun c -> ignore (writes c 1100)) still;
+  let awake = client () in
+  pass 4.;
+  let before = held () in
+  let plenty = !Xen_os.Memory.now in
+  Xen_os.Memory.(now := is ~free:0);
+  pass 0.2;
+  let ok = Dispatcher.has_memory () in
+  check "memory is short: what has waited for 4 s stays" (not ok && held () = before);
+  ignore (writes awake 10);
+  pass 1.;
+  ignore (Dispatcher.has_memory ());
+  check (Printf.sprintf "after 5 s it goes: %s, then %s" (kb before) (kb (held ()))) (held () = 10 * 1024);
+  Xen_os.Memory.now := plenty;
+  pass 0.2;
+  check "with memory again, frames are taken in" (Dispatcher.has_memory ());
+  close (awake :: still);
   check (Printf.sprintf "%d bytes are held when all have gone" (held ())) (held () = 0)
 
 let () =
   the_least ();
   after_5_s ();
   slow ();
+  no_more_than_needed ();
+  not_again ();
+  memory_short ();
   exit (if !failures = 0 then 0 else 1)

@@ -4,6 +4,8 @@ module Csum = Netif.Csum
 
 exception Vif_removed = Netif.Vif_removed
 
+let drop_standing = Netif.Totals.drop_standing
+
 module Netif = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module Eth = Ethernet.Make (Netif)
 
@@ -308,10 +310,15 @@ let resolve t = function
 
 (* The check made before a frame is taken in, a packet forwarded, or a fragment
    kept. If memory is short, the fragments kept so far go: whoever sends them
-   has to send nothing more to hold on to that memory. *)
+   has to send nothing more to hold on to that memory. So does what waits for
+   clients that take nothing: only a frame that needs their room would drop it,
+   and none is taken in now. *)
 let check_memory () =
   let v = Memory_pressure.check_packet () in
-  if v = `Memory_critical then Fragment_cache.clear_all ();
+  if v = `Memory_critical then begin
+    Fragment_cache.clear_all ();
+    drop_standing ()
+  end;
   v
 
 (* Asked for every frame before there is a buffer for it (Netif.listen_csum).

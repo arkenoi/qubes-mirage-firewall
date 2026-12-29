@@ -20,7 +20,7 @@ module Stats = struct
                   grant_access = 0; end_access = 0 }
   let reset t = t.gnt_copy <- 0; t.gnt_copy_calls <- 0; t.gnt_copy_bytes <- 0; t.notify <- 0;
     t.wakeups <- 0; t.grant_access <- 0; t.end_access <- 0
-  let ndom = 32
+  let ndom = 128
   let per_dom = Array.init ndom (fun _ -> make ())
   (* which simulated domain is running (set by the test) *)
   let current = ref 0

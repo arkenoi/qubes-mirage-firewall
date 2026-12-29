@@ -1,7 +1,7 @@
 diff -ruN a/lib/netif.ml b/lib/netif.ml
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -55,10 +55,13 @@
+@@ -55,10 +55,14 @@
    }
  
    type t = {
@@ -12,10 +12,11 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      mutable dropped : int;
 +    mutable say : int; (* so many dropped are logged next: 1, 10, 100 and so on *)
 +    mutable since : int64; (* the client took one of them last, or the first began to wait *)
++    mutable stood_still : bool; (* it lost its frames for that, and has taken none since *)
    }
  
    (* For one client: what one drain of the uplink's receive ring can bring it.
-@@ -70,21 +73,66 @@
+@@ -70,21 +74,82 @@
  
    (* For all clients together. A client may hold no more than it leaves for
       the others: when three stand still, the next one can have 512 KB, and
@@ -28,7 +29,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +  let some_wait = ref [] (* those with frames. bound: one for each client *)
  
 -  let create () = { frames = Queue.create (); held = 0; sending = false; dropped = 0 }
-+  let create whose = { whose; frames = Queue.create (); held = 0; sending = false; dropped = 0; say = 1; since = 0L }
++  let create whose = { whose; frames = Queue.create (); held = 0; sending = false; dropped = 0; say = 1; since = 0L; stood_still = false }
 +
 +  let lose w n =
 +    w.dropped <- w.dropped + n;
@@ -50,7 +51,9 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +
 +  (* A client that takes nothing for so long is paused, or hangs, and what it
 +     holds is of little use to it: TCP has sent it once more by then. It keeps
-+     that until somebody else needs the room. *)
++     that until somebody else needs the room, or memory is short. From then on
++     it can have no more than [least] until it takes a frame that waited: else
++     the next frames for it would fill the same room again at once. *)
 +  let stands_still = 5_000_000_000L
 +
 +  let not_any_more w = some_wait := List.filter (fun o -> o != w) !some_wait
@@ -64,18 +67,32 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +  let drop_all w =
 +    let n = Queue.length w.frames in
 +    lose w n;
-+    clear w (* its task, if it waits for the client, finds nothing to send *)
++    w.stood_still <- true;
++    clear w (* its task, if there is one, waits on: for the client's next requests, or the end *)
 +
++  let those_that_stand_still () =
++    let now = Mirage_mtime.elapsed_ns () in
++    List.filter (fun w -> Int64.sub now w.since >= stands_still) !some_wait
++
++  let drop_standing () =
++    if !some_wait <> [] then List.iter drop_all (those_that_stand_still ())
++
++  (* Whether [w] can have a frame of [size] bytes more. Those that stand still
++     lose what they hold only if that makes the room, and no more of them than
++     it takes, the one that has stood longest first. *)
 +  let room w size =
 +    let held = w.held + cost size in
-+    let left () = held <= most_in_all - !in_all in
++    let short () = held - (most_in_all - !in_all) in
 +    held <= least
-+    || (held <= most
-+        && (left () || begin
-+              let now = Mirage_mtime.elapsed_ns () in
-+              List.iter (fun o ->
-+                  if o != w && Int64.sub now o.since >= stands_still then drop_all o) !some_wait;
-+              left ()
++    || (held <= most && not w.stood_still
++        && (short () <= 0 || begin
++              let still = List.filter (fun o -> o != w) (those_that_stand_still ()) in
++              List.fold_left (fun n o -> n + o.held) 0 still >= short ()
++              && begin
++                List.iter (fun o -> if short () > 0 then drop_all o)
++                  (List.sort (fun a b -> Int64.compare a.since b.since) still);
++                true
++              end
 +            end))
  
    let add w f =
@@ -86,10 +103,11 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      Queue.add f w.frames;
      w.held <- w.held + f.cost;
      in_all := !in_all + f.cost
-@@ -93,12 +141,9 @@
+@@ -93,12 +158,10 @@
      let f = Queue.take w.frames in
      w.held <- w.held - f.cost;
      in_all := !in_all - f.cost;
++    w.stood_still <- false;
 +    if Queue.is_empty w.frames then not_any_more w
 +    else w.since <- Mirage_mtime.elapsed_ns ();
      f
@@ -101,7 +119,15 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  end
  
  type ending =
-@@ -1215,7 +1260,7 @@
+@@ -311,6 +374,7 @@
+   let copy_hypercalls = ref 0
+   let waiting = Waiting.in_all
+   let waiting_dropped = Waiting.dropped_in_all
++  let drop_standing = Waiting.drop_standing
+ end
+ 
+ (* PATCH (qubes-mirage-firewall): what a peer can make happen any number of
+@@ -1215,7 +1279,7 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -110,7 +136,20 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
        mac; mtu;
-@@ -1682,11 +1727,7 @@
+@@ -1509,8 +1573,10 @@
+      writing, and the client has posted a receive request for it (taken
+      from the ring if need be). Taken without arming req_event, as
+      post_receive does: only send_waiting's task waits for requests. If it
+-     still does while no frame waits any more, the event for the requests it
+-     asked for is on its way, and then it looks again. *)
++     still does while no frame waits any more, either the event for the
++     requests it asked for is on its way, or the frames were dropped because
++     the client stood still (Waiting.drop_all). It looks again when the client
++     posts some, and ends with the device. *)
+   let backend_can_write_now nf ~size =
+     match nf.t.ending with
+     | Front _ -> false
+@@ -1682,11 +1748,7 @@
    (* Puts a frame behind those that wait, or drops it if there is no room. *)
    let keep nf (waiting : Waiting.t) rx_ring rx_grants ~csum ~gso_size ~size fillf =
      if not (Waiting.room waiting size) then begin
@@ -126,13 +165,18 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 diff -ruN a/lib/netif.mli b/lib/netif.mli
 --- a/lib/netif.mli
 +++ b/lib/netif.mli
-@@ -31,7 +31,8 @@
+@@ -31,7 +31,13 @@
        {!Make.write_csum}); not a total. *)
  
    val waiting_dropped : int ref
 -  (** The frames for which there was no room among them. *)
 +  (** The frames for which there was no room among them, and those that a
-+      client which took none for 5 s lost when another needed the room. *)
++      client which took none for 5 s lost when another needed the room, or by
++      {!drop_standing}. *)
++
++  val drop_standing : unit -> unit
++  (** PATCH (qubes-mirage-firewall): drops what waits for clients that have
++      taken nothing for 5 s, for when memory is short. *)
  end
  
  (** PATCH (qubes-mirage-firewall): what the sender of a frame says about
