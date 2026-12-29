@@ -263,7 +263,9 @@
   with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
   netback does. It began at 0, took answered requests for new ones or the ring for a broken one,
   and the client was without a network until its driver was started again. One that broke its ring
-  itself is still served again only once it has reset.
+  itself is still served again only once it has reset. Linux' netfront closes too and does not
+  start anew by itself: after a close that the firewall began, such a client has a network again
+  only when dom0 makes its vif again (the qube restarted, or its netvm set anew).
 * Netback: write a frame that fits one page, when the client has posted a receive request for
   it, without going through Lwt (the mutex, the fragment list, the joins).
 * Netback: a client that goes away with its receive ring full now lets go of whoever waits for

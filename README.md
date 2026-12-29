@@ -127,6 +127,11 @@ The log also names such a client by its domain number: `dom:12/vif:0 does not ta
 A download that is faster than its client loses a few frames in this way all the time; that is how TCP finds its pace.
 A BSD netvm (see the next section) is a client of the firewall as well: an upload that is faster than this netvm takes it loses frames in the same way.
 
+### How many clients
+
+The firewall watches two keys in xenstore for each client. xenstored allows a qube 128 watches by default (oxenstored 100), so about 60 clients are possible (48 with oxenstored).
+A Windows or other HVM qube counts twice: it has a second network device while it starts.
+
 ### Configure firewall with OpenBSD-like netvm
 
 OpenBSD is currently unable to be used as netvm, so if you want to use a BSD as your sys-net VM, you'll need to set its netvm to qubes-mirage-firewall (see https://github.com/mirage/qubes-mirage-firewall/issues/146 for more information).
