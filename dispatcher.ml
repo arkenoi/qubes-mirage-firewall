@@ -287,8 +287,8 @@ let drops_of t (`IPv4 (ip, _) : Nat_packet.t) =
    not be removed yet, or this one was closed and opened again, and nobody has
    followed its rules in between. Not before it has the address: an HVM has two
    vifs with one, and until then the connections are those of the other. *)
-let add_client t iface =
-  Client_eth.add_client t.clients iface >|= fun () ->
+let add_client ?wanted t iface =
+  Client_eth.add_client ?wanted t.clients iface >|= fun () ->
   let ip = iface#other_ip in
   My_nat.remove_connections t.nat ip;
   if Ipaddr.V4.compare ip t.config.netvm_ip <> 0 then
@@ -793,8 +793,8 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
   let qubesdb_updater =
     Lwt.catch
       (fun () ->
-        (* [current_rules] is None until it has read some. No packet of this vif
-           has passed until then, and [add_client] has removed what was there
+        (* [current_rules] is None until it has read some. No connection of
+           this vif was opened until then, and [add_client] has removed what was there
            before, or will: the other vif with this address may be in use. *)
         let rec update current_db current_rules =
           Qubes.DB.got_new_commit qubesDB (Dao.db_root client_ip) current_db
@@ -973,10 +973,13 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
         (* Admission parks while another client holds this IP, so it must be
            cancellable: a stale waiter would otherwise register a dead interface
            once the IP frees. Handlers run last-registered-first, so this cancel
-           precedes remove_client. *)
+           precedes remove_client. If the IP has just been freed, in the same
+           turn, the waiter is awake already and a cancel does nothing any
+           more: then it sees that it has [ended]. *)
+        let ended = ref false in
         let admission =
           Lwt.catch
-            (fun () -> add_client router iface)
+            (fun () -> add_client ~wanted:(fun () -> not !ended) router iface)
             (function
               | Lwt.Canceled -> Lwt.return_unit
               | ex ->
@@ -985,7 +988,7 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
                       (Printexc.to_string ex));
                 Lwt.return_unit)
         in
-        Cleanup.on_cleanup conn_tasks (fun () -> Lwt.cancel admission);
+        Cleanup.on_cleanup conn_tasks (fun () -> ended := true; Lwt.cancel admission);
         Lwt.async (fun () -> admission);
         let* () =
           Lwt.catch

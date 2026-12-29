@@ -25,10 +25,11 @@ let create config =
 
 let client_gw t = t.my_ip
 
-let add_client t iface =
+let add_client ?(wanted = fun () -> true) t iface =
   let ip = iface#other_ip in
   let rec aux () =
-    match Ipaddr.V4.Map.find_opt ip t.iface_of_ip with
+    if not (wanted ()) then Lwt.fail Lwt.Canceled
+    else match Ipaddr.V4.Map.find_opt ip t.iface_of_ip with
     | Some old ->
         (* Wait for old client to disappear before adding one with the same IP address.
          Otherwise, its [remove_client] call will remove the new client instead. *)

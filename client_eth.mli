@@ -20,10 +20,12 @@ val create : Dao.network_config -> t Lwt.t
     configured the client machines to use [client_gw] as their default gateway.
 *)
 
-val add_client : t -> client_link -> unit Lwt.t
+val add_client : ?wanted:(unit -> bool) -> t -> client_link -> unit Lwt.t
 (** [add_client t client] registers a new client. If a client with this IP
     address is already registered, it waits for [remove_client] to be called on
-    that before adding the new client and returning. *)
+    that before adding the new client and returning. When its turn has come and
+    [wanted ()] is false, it is not added, and the promise fails with
+    [Lwt.Canceled]. *)
 
 val remove_client : t -> client_link -> unit
 val client_gw : t -> Ipaddr.V4.t

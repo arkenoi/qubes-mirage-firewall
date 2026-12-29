@@ -161,6 +161,10 @@
   fill the 4 MB and keep them for as long as they were paused, and a client that needed a moment
   for its frames then lost them. Each client can now have 136 KB, whatever the others hold, and
   when one needs more, those that have taken nothing for 5 s lose what waits for them.
+* A vif that waits for an address does not take it any more once it has gone itself. When the
+  one that had the address went in the same turn, as when a qube is killed, the wait was over
+  already and could not be cancelled: the address stayed with a vif that was gone, and the qube,
+  started again, got no answers until the firewall was restarted.
 * A client goes on with the next netvm if one of its frames was waiting for the address of the
   last one, which was replaced before it had said it. That client could send nothing any more.
 * A netvm that breaks the ring protocol has its device closed, as before, but a client whose

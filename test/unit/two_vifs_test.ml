@@ -240,6 +240,28 @@ let stuck name ~first ~second =
   check (Printf.sprintf "%s: taken away: %s (%.1f s) then holder %s, %s; left %s (before %s)" name (fst r1) (snd r1) h2 (fst r2) (show (holds ())) (show nothing))
     (fst r2 = "done" && holds () = nothing)
 
+(* the qube is killed: one look at backend/vif finds both gone, and the
+   firewall gives up both in one turn, in either order. The waiting one must
+   not take the address then. *)
+let both_at_once name ~first ~second ~holder_first =
+  let nothing = holds () in
+  let c1 = attached first in
+  connects first; pass 1.;
+  let c2 = attached second in
+  connects second; pass 1.;
+  let h1 = holder () in
+  let gone, go = Lwt.wait () in
+  Lwt.on_success gone (fun () ->
+      List.iter Cleanup.cleanup (if holder_first then [ c1; c2 ] else [ c2; c1 ]));
+  St.current := dom_fw;
+  Lwt.wakeup go (); idle ();
+  pass 5.;
+  let h2 = holder () in
+  List.iter (fun dom -> ignore (taken_away ~late:false dom)) [ first; second ];
+  pass 2.;
+  check (Printf.sprintf "%s: holder %s, then both gone at once: %s; left %s (before %s)" name h1 h2 (show (holds ())) (show nothing))
+    (h1 = named first && h2 = "nobody" && holds () = nothing)
+
 let () =
   Lwt.async_exception_hook := (fun ex -> check ("an exception that would end the firewall: " ^ Printexc.to_string ex) false);
   addr_of := (fun _ -> x);
@@ -249,7 +271,9 @@ let () =
     cold_boot (name ^ ", Closed at once") ~first:6 ~second:5 ~direct:true;
     one_after_the_other (name ^ ", one after the other") ~first:6 ~second:5;
     one_after_the_other (name ^ ", one after the other, guest first") ~first:5 ~second:6;
-    stuck (name ^ ", stuck") ~first:6 ~second:5 in
+    stuck (name ^ ", stuck") ~first:6 ~second:5;
+    both_at_once (name ^ ", killed, the holder first") ~first:6 ~second:5 ~holder_first:true;
+    both_at_once (name ^ ", killed, the waiting one first") ~first:6 ~second:5 ~holder_first:false in
   all "xenstored answers at once";
   Xs.answer := Lwt.pause;
   all "xenstored takes its time";
