@@ -426,9 +426,9 @@ let gone () =
       let addr = ip "10.137.0.22" in
       let b = w.b in
       (* the address is what wait_clients takes a client up for *)
-      let arrives dom =
+      let arrives ?(rules = []) dom =
         w.b <- client_arrives w.router ~dom ~ip:addr ~mac:(mac "00:16:3e:5e:6c:16") ~gso:true
-            ~serve:(fun _ ip -> xs_write_key (client_back dom ^ "/ip") (Ipaddr.V4.to_string ip); Lwt.return_false) [];
+            ~serve:(fun _ ip -> xs_write_key (client_back dom ^ "/ip") (Ipaddr.V4.to_string ip); Lwt.return_false) rules;
         turn w; forget w;
         w.b in
       let leaves c =
@@ -444,12 +444,27 @@ let gone () =
       List.iter (fun (p, nat) -> ignore (answered w c p 40000 nat)) c's;
       leaves c;
       if My_nat.sizes w.router.nat <> sizes then bad "its connections are still there";
-      let c = arrives dom_b3 in
+      let c = arrives ~rules:[ "action=accept" ] dom_b3 in
       List.iter (fun (p, nat) ->
           from_uplink w ~proto:p.proto (p.back ~src:server ~dst:fw_ip nat);
           nothing w "the answer to the %s of the client that had its address" p.name) c's;
-      let d = arrives dom_b4 in
+      (* An HVM's second vif, or its next one, waits for the address: the
+         connections of the one that has it stay, and go when that goes *)
+      let c's = flows c in
+      let d = arrives ~rules:[ "action=accept" ] dom_b4 in
+      w.b <- c;
+      List.iter (fun (p, nat) -> still_has w c p 40000 nat) c's;
+      leaves c;
+      w.b <- d;
+      forget w;
+      List.iter (fun (p, nat) ->
+          from_uplink w ~proto:p.proto (p.back ~src:server ~dst:fw_ip nat);
+          nothing w "the answer to the %s of the vif that had the address before" p.name) c's;
       let d's = flows d in
+      (* the other one is back, and waits *)
+      let c = arrives ~rules:[ "action=accept" ] dom_b3 in
+      w.b <- d;
+      List.iter (fun (p, nat) -> still_has w d p 40000 nat) d's;
       leaves c;
       forget w;
       List.iter (fun (p, nat) -> still_has w d p 40000 nat) d's;

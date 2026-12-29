@@ -250,6 +250,8 @@
   client's listener.
 * A TCP segment or UDP datagram whose checksum the firewall has made goes out flagged
   data_validated. Without a flag the receiver, Windows' driver above all, summed it once more.
+* An HVM's second vif, its stub domain's or its own, that waits for the address no longer ends the
+  connections of the one that has it. They end when the next vif gets the address.
 * A client that stays connected when the firewall's end closes, as Windows' driver does, goes on
   with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
   netback does. It began at 0, took answered requests for new ones or the ring for a broken one,

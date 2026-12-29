@@ -282,10 +282,15 @@ let drops_of t (`IPv4 (ip, _) : Nat_packet.t) =
    outside (the client starts, or starts again), has its entry in the NAT table
    and must not keep it: its packets would arrive as ours, and the client's
    answers to us match no entry. Connections to the netvm stay as they are if it
-   comes as a client: it is outside. *)
+   comes as a client: it is outside.
+   What the client itself has left from before goes as well: its last vif may
+   not be removed yet, or this one was closed and opened again, and nobody has
+   followed its rules in between. Not before it has the address: an HVM has two
+   vifs with one, and until then the connections are those of the other. *)
 let add_client t iface =
   Client_eth.add_client t.clients iface >|= fun () ->
   let ip = iface#other_ip in
+  My_nat.remove_connections t.nat ip;
   if Ipaddr.V4.compare ip t.config.netvm_ip <> 0 then
     My_nat.remove_connections_to t.nat ip
 
@@ -784,21 +789,19 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
       f "Client %d:%d (IP: %s) ready" domid device_id
         (Ipaddr.V4.to_string client_ip));
 
-  (* What the client has left from before: its last vif may not be removed yet,
-     or this one was closed and opened again, and nobody has followed its rules
-     in between. The updater below removes nothing if there are none now. *)
-  My_nat.remove_connections router.nat client_ip;
-
   (* update the rules whenever QubesDB notices a change for this IP *)
   let qubesdb_updater =
     Lwt.catch
       (fun () ->
+        (* [current_rules] is None until it has read some. No packet of this vif
+           has passed until then, and [add_client] has removed what was there
+           before, or will: the other vif with this address may be in use. *)
         let rec update current_db current_rules =
           Qubes.DB.got_new_commit qubesDB (Dao.db_root client_ip) current_db
           >>= fun new_db ->
           iface#set_rules new_db;
           let new_rules = iface#get_rules in
-          if current_rules = new_rules then
+          if current_rules = Some new_rules then
             Log.info (fun m ->
                 m "Rules did not change for %s" (Ipaddr.V4.to_string client_ip))
           else (
@@ -808,10 +811,11 @@ let conf_vif get_ts vif backend client_eth dns_client dns_servers ~client_ip
                   Fmt.(list ~sep:(any "@.") Pf_qubes.Parse_qubes.pp_rule)
                   new_rules);
             (* empty NAT table if rules are updated: they might deny old connections *)
-            My_nat.remove_connections router.nat client_ip);
-          update new_db new_rules
+            if Option.is_some current_rules then
+              My_nat.remove_connections router.nat client_ip);
+          update new_db (Some new_rules)
         in
-        update Qubes.DB.KeyMap.empty [])
+        update Qubes.DB.KeyMap.empty None)
       (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
   in
   Cleanup.on_cleanup cleanup_tasks (fun () ->
@@ -1056,7 +1060,7 @@ let wait_clients get_ts dns_client dns_servers qubesDB router =
     (* Its connections go too, or the next client with its address gets their
        answers. Not if another vif with that address is there: an HVM has
        two, and a qube's next one can come before its last is gone. That
-       one's connections stay; those it found, conf_vif has removed. *)
+       one's connections stay; those it found, add_client has removed. *)
     if not
         (Dao.VifMap.exists
            (fun other ip' -> other <> key && Ipaddr.V4.compare ip ip' = 0)
