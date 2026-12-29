@@ -1,0 +1,61 @@
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -1385,8 +1385,8 @@
+               transport.peer_domid transport.vif_id (Printexc.to_string ex));
+             Lwt.return_unit)))
+ 
+-  let create_backend_device ?(on_closed = fun () -> Lwt.return_unit) ?(accept_gso = false)
+-      ~switch ~domid ~device_id () =
++  let create_backend_device ?(on_down = ignore) ?(on_closed = fun () -> Lwt.return_unit)
++      ?(accept_gso = false) ~switch ~domid ~device_id () =
+     let id = `Server (domid, device_id) in
+     let cleanup = Cleanup.create () in
+     Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
+@@ -1394,6 +1394,9 @@
+        after the rings are unmapped and the close answered. *)
+     Cleanup.push cleanup on_closed;
+     Cleanup.push cleanup (fun () -> C.disconnect_backend id);
++    (* PATCH (qubes-mirage-firewall): the close can take for ever, if the
++       frontend says Closing and no more. *)
++    Cleanup.push cleanup (fun () -> on_down (); Lwt.return_unit);
+     (* Gate before announcing InitWait; a first connection passes straight through. *)
+     hold_if_broken id (domid, device_id) >>= fun () ->
+     C.wait_frontend_ready id >>= fun () ->
+@@ -1454,10 +1457,10 @@
+             (fun _ -> Lwt.return_unit)));
+     Lwt.return dev
+ 
+-  let make_backend ?on_closed ?accept_gso ~domid ~device_id () =
++  let make_backend ?on_down ?on_closed ?accept_gso ~domid ~device_id () =
+     let switch = Lwt_switch.create () in
+     Lwt.catch
+-      (fun () -> create_backend_device ?on_closed ?accept_gso ~switch ~domid ~device_id ())
++      (fun () -> create_backend_device ?on_down ?on_closed ?accept_gso ~switch ~domid ~device_id ())
+       (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
+ 
+   (* Returns a thread that completes once the peer has answered for every
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -83,7 +83,8 @@
+   (* Fires once the connection is over and torn down. The vif still exists, so the
+      caller may connect again - that is how a guest that closes gets its network back. *)
+   val make_backend :
+-    ?on_closed:(unit -> unit Lwt.t) -> ?accept_gso:bool -> domid:int -> device_id:int -> unit -> t Lwt.t
++    ?on_down:(unit -> unit) -> ?on_closed:(unit -> unit Lwt.t) -> ?accept_gso:bool ->
++    domid:int -> device_id:int -> unit -> t Lwt.t
+   (** PATCH (qubes-mirage-firewall): with [accept_gso] (off by default) the
+       client is told that it may send TCP over IPv4 in frames larger than the
+       link (feature-gso-tcpv4), each with a descriptor saying how to cut it.
+@@ -99,7 +100,9 @@
+       with {!Vif_removed} when the vif goes, with [Failure _] when the driver
+       closes a sixth time, and with what the xenstore answered if that failed.
+       [on_closed] is called once, at the end of the connection or of the
+-      attempt: the backend is Closed then, or its frontend has begun anew. *)
++      attempt: the backend is Closed then, or its frontend has begun anew.
++      [on_down] is called once, before that: as soon as the rings are gone and
++      nothing passes any more, whatever the frontend does about the close. *)
+   val frontend_mac : t -> Macaddr.t
+ 
+   (** {2 Checksum offload}

@@ -252,6 +252,9 @@
   data_validated. Without a flag the receiver, Windows' driver above all, summed it once more.
 * An HVM's second vif, its stub domain's or its own, that waits for the address no longer ends the
   connections of the one that has it. They end when the next vif gets the address.
+* Of an HVM's two vifs, the one that waits for the address gets it as soon as nothing passes over
+  the other any more (patch 43), not only when that client has finished its close. One that said
+  Closing and stopped there kept the address for good.
 * A client that stays connected when the firewall's end closes, as Windows' driver does, goes on
   with the rings it has: the firewall begins where it stopped (shared-memory-ring/06), as Linux's
   netback does. It began at 0, took answered requests for new ones or the ring for a broken one,
@@ -327,6 +330,8 @@
   byte, how many requests a frame takes, the order, the flags and the segment size of a frame
   that waited, what is counted and logged, and what is left after the client broke its ring,
   a frame could not be sent or the device was closed.
+* test/unit/two_vifs_test.ml: an HVM's two vifs with one address: which has it, who is served,
+  and what is left when dom0 takes them away, with a client that does not finish its close too.
 * test/unit/fragments_test.ml: packets in fragments through the firewall, in any order, and up to
   eight clients that send fragments and never the rest: the memory in use, and that another
   client's packets and the netvm's get through meanwhile.

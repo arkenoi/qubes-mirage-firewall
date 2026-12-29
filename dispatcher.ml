@@ -904,8 +904,9 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
   let is_gone () = not (Lwt.is_sleeping gone) in
   (* A connection and a vif have different lifetimes: the vif lives until detach,
      a connection over it can close and reopen many times. Per-connection state
-     lives in [conn_tasks], released on close so the IP frees; [cleanup_tasks]
-     keeps the vif's real lifetime and stops the loop. *)
+     lives in [conn_tasks], released as soon as its rings are gone, so the IP
+     frees even if the client does not finish the close; [cleanup_tasks] keeps
+     the vif's real lifetime and stops the loop. *)
   let current = ref (Cleanup.create ()) in
   Cleanup.on_cleanup cleanup_tasks (fun () ->
       if not (is_gone ()) then Lwt.wakeup_later has_gone ();
@@ -940,6 +941,7 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
     let conn_tasks = Cleanup.create () in
     current := conn_tasks;
     let closed, notify = Lwt.wait () in
+    let down = ref false in
     Lwt.finalize
       (fun () ->
         (* It waits for the client here, a minute if that broke its ring and
@@ -947,6 +949,9 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
            away meanwhile. *)
         let* backend =
           Netif.make_backend ~accept_gso:router.client_gso
+            ~on_down:(fun () ->
+                down := true;
+                Cleanup.cleanup conn_tasks)
             ~on_closed:(fun () ->
                 if Lwt.is_sleeping closed then Lwt.wakeup_later notify ();
                 Lwt.return_unit)
@@ -954,6 +959,10 @@ let add_client get_ts dns_client dns_servers ~router vif client_ip qubesDB
         in
         let since = Mirage_mtime.elapsed_ns () in
         let* eth = Eth.connect backend in
+        (* Closed already: nothing would clean up what is set up from here on
+           until the client has finished the close. Nothing waits below. *)
+        let* () = if !down then closed else Lwt.return_unit in
+        if !down then Lwt.return (Int64.sub (Mirage_mtime.elapsed_ns ()) since) else
         let client_mac = Netif.frontend_mac backend in
         let client_eth = router.clients in
         let gateway_ip = Client_eth.client_gw client_eth in
