@@ -1,5 +1,9 @@
 ## unreleased
 
+* The image's .bss is cleared by Xen's loader. solo5 before 0.13.1 links it into a segment without
+  flags, which that loader skips: static variables started with whatever the memory held, and Solo5
+  could hang before its first message. make unikernel corrects the switch's linker script and fails
+  if the finished image still has such a segment (scripts/loader-clears-bss.sh).
 * --client-gso=true (EXPERIMENTAL, off by default, not yet run on Xen; see the README): take
   aggregated (GSO) TCP frames of up to 64 KB from client qubes, and forward each by one
   decision of the rules and NAT. It goes on in one piece, with the sender's segment size, to a

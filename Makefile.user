@@ -1,6 +1,7 @@
-unikernel: patch-libs build
+unikernel: patch-libs bss-loaded build
 	cp dist/qubes-firewall.xen dist/qubes-firewall.xen.debug
 	strip dist/qubes-firewall.xen
+	./scripts/loader-clears-bss.sh dist/qubes-firewall.xen
 	cp dist/qubes-firewall.xen .
 	sha256sum qubes-firewall.xen
 
@@ -13,3 +14,18 @@ fetchmotron: qubes_firewall.xen
 # no-op once applied.
 patch-libs:
 	./scripts/patch-libs.sh duniverse
+
+# solo5 before 0.13.1 links .bss into a segment without flags. Xen's loader
+# skips such a segment, so nobody clears it: static variables start with
+# whatever that memory held, and Solo5 can hang before its first message.
+# The switch's linker script is corrected (newer ones are as they should be).
+# dune does not link again for a changed linker script: a program that has
+# such a segment is removed first, and dune's shared cache, which would bring
+# it back, is not used. A bare `make build` does it too; "unikernel" also
+# checks the finished image.
+export DUNE_CACHE = disabled
+build:: bss-loaded
+.PHONY: bss-loaded
+bss-loaded:
+	./scripts/loader-clears-bss.sh --fix-linker-script "$(shell opam var lib)/x86_64-solo5-none-static/solo5_xen.lds"
+	@if [ -e _build/solo5/main.exe ] && ! ./scripts/loader-clears-bss.sh _build/solo5/main.exe 2> /dev/null; then rm -f _build/solo5/main.exe; fi
